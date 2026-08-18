@@ -643,11 +643,23 @@ static double
 copy_table_data(Relation fromrel, Relation torel, struct VacuumCutoffs *cutoffs,
 				struct VacuumCutoffs *merged_cutoffs)
 {
+	const TableAmRoutine *tableam = NULL;
 	double num_tuples = 0.0;
 	double tups_vacuumed = 0.0;
 	double tups_recently_dead = 0.0;
 	TupleConversionMap *map =
 		convert_tuples_by_name(RelationGetDescr(fromrel), RelationGetDescr(torel));
+
+	/*
+	 * Read only rowstore (non-compressed) rows from Hypercore relations
+	 * since the compressed data is merged separately through the compressed
+	 * relation.
+	 */
+	if (ts_is_hypercore_am(fromrel->rd_rel->relam))
+	{
+		tableam = fromrel->rd_tableam;
+		fromrel->rd_tableam = GetHeapamTableAmRoutine();
+	}
 
 	if (map != NULL)
 	{
@@ -675,6 +687,11 @@ copy_table_data(Relation fromrel, Relation torel, struct VacuumCutoffs *cutoffs,
 										&num_tuples,
 										&tups_vacuumed,
 										&tups_recently_dead);
+	}
+
+	if (tableam != NULL)
+	{
+		fromrel->rd_tableam = tableam;
 	}
 
 	elog(LOG,
@@ -1336,7 +1353,7 @@ chunk_merge_chunks(PG_FUNCTION_ARGS)
 		 */
 		Oid amoid = rel->rd_rel->relam;
 
-		if (amoid != HEAP_TABLE_AM_OID)
+		if (amoid != HEAP_TABLE_AM_OID && !ts_is_hypercore_am(amoid))
 		{
 			ereport(ERROR,
 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),

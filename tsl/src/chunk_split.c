@@ -14,6 +14,7 @@
 #include <catalog/pg_constraint.h>
 #include <commands/tablecmds.h>
 #include <nodes/lockoptions.h>
+#include <nodes/makefuncs.h>
 #include <storage/bufmgr.h>
 #include <storage/lockdefs.h>
 #include <utils/acl.h>
@@ -28,6 +29,7 @@
 #include "compression/create.h"
 #include "debug_point.h"
 #include "hypercore/hypercore_handler.h"
+#include "hypercore/utils.h"
 #include "hypercube.h"
 #include "hypertable_cache.h"
 #include "partitioning.h"
@@ -35,6 +37,7 @@
 #include "ts_catalog/array_utils.h"
 #include "ts_catalog/catalog.h"
 #include "ts_catalog/compression_chunk_size.h"
+#include "ts_catalog/compression_settings.h"
 #include "utils.h"
 /*
  * The split_chunk() procedure currently only supports two-way split.
@@ -809,9 +812,10 @@ compute_compression_size_stats_fraction(Form_compression_chunk_size ccs, double 
 static void
 update_compression_stats_for_split(const SplitRelationInfo *split_relations,
 								   const SplitRelationInfo *compressed_split_relations,
-								   int split_factor)
+								   int split_factor, Oid amoid)
 {
 	double total_tuples = 0;
+	bool is_hypercore_tam = ts_is_hypercore_am(amoid);
 
 	Assert(split_factor > 1);
 
@@ -864,8 +868,13 @@ update_compression_stats_for_split(const SplitRelationInfo *split_relations,
 		memcpy(&new_ccs, &ccs, sizeof(ccs));
 		compute_compression_size_stats_fraction(&new_ccs, fraction);
 
-		if (sri->heap_swap)
+		if (sri->heap_swap || is_hypercore_tam)
 		{
+			/*
+			 * Hypercore TAM automatically creates compression stats for the
+			 * new chunk when building the HypercoreInfo, so update the
+			 * existing stats instead of inserting new ones.
+			 */
 			ts_compression_chunk_size_update(sri->chunk_id, &new_ccs);
 		}
 		else
@@ -906,13 +915,15 @@ update_compression_stats_for_split(const SplitRelationInfo *split_relations,
  */
 static void
 update_chunk_stats_for_split(const SplitRelationInfo *split_relations,
-							 const SplitRelationInfo *compressed_split_relations, int split_factor)
+							 const SplitRelationInfo *compressed_split_relations, int split_factor,
+							 Oid amoid)
 {
 	if (compressed_split_relations)
 	{
 		update_compression_stats_for_split(split_relations,
 										   compressed_split_relations,
-										   split_factor);
+										   split_factor,
+										   amoid);
 	}
 	/*
 	 * Update reltuples in pg_class. The reltuples are normally updated on
@@ -989,7 +1000,7 @@ chunk_split_chunk(PG_FUNCTION_ARGS)
 
 	Oid amoid = srcrel->rd_rel->relam;
 
-	if (amoid != HEAP_TABLE_AM_OID)
+	if (amoid != HEAP_TABLE_AM_OID && !ts_is_hypercore_am(amoid))
 	{
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -1225,7 +1236,18 @@ chunk_split_chunk(PG_FUNCTION_ARGS)
 
 	Oid new_compressed_relid = InvalidOid;
 
-	if (compress_settings != NULL)
+	if (ts_is_hypercore_am(amoid))
+	{
+		/* Convert the new chunk to Hypercore TAM, which automatically
+		 * creates the internal compressed relation for it. */
+		char *relname = get_rel_name(new_chunk->fd.relid);
+		char *relschema = get_namespace_name(get_rel_namespace(new_chunk->fd.relid));
+		const RangeVar *rv = makeRangeVar(relschema, relname, -1);
+
+		hypercore_set_am(rv, TS_HYPERCORE_TAM_NAME);
+		new_compressed_relid = ts_relation_get_compressed_relid(new_chunk->fd.relid);
+	}
+	else if (compress_settings != NULL)
 	{
 		/* Use the compression settings of the chunk being split */
 		CompressionSettings *new_settings =
@@ -1312,7 +1334,7 @@ chunk_split_chunk(PG_FUNCTION_ARGS)
 	ts_cache_release(&hcache);
 
 	/* Update stats after split is done */
-	update_chunk_stats_for_split(split_relations, compressed_split_relations, SPLIT_FACTOR);
+	update_chunk_stats_for_split(split_relations, compressed_split_relations, SPLIT_FACTOR, amoid);
 
 	DEBUG_WAITPOINT("split_chunk_at_end");
 
