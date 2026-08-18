@@ -69,7 +69,9 @@ match_relvar(Expr *expr, Index relid)
 		Var *v = castNode(Var, expr);
 
 		if ((Index) v->varno == relid)
+		{
 			return true;
+		}
 	}
 	return false;
 }
@@ -106,7 +108,9 @@ static bool
 segmentby_qual_walker(Node *qual, QualProcessState *qpc)
 {
 	if (qual == NULL)
+	{
 		return false;
+	}
 
 	if (IsA(qual, Var) && (Index) castNode(Var, qual)->varno == qpc->relid)
 	{
@@ -120,7 +124,9 @@ segmentby_qual_walker(Node *qual, QualProcessState *qpc)
 			qpc->relvar_found = true;
 
 			if (!ccs->is_segmentby)
+			{
 				return true;
+			}
 		}
 	}
 
@@ -143,9 +149,13 @@ process_segmentby_quals(QualProcessState *qpc, List *quals)
 		Expr *qual = lfirst(lc);
 
 		if (!segmentby_qual_walker((Node *) qual, qpc) && qpc->relvar_found)
+		{
 			qpc->segmentby_quals = lappend(qpc->segmentby_quals, qual);
+		}
 		else
+		{
 			qpc->nonsegmentby_quals = lappend(qpc->nonsegmentby_quals, qual);
+		}
 	}
 }
 
@@ -177,10 +187,14 @@ process_opexpr(QualProcessState *qpi, OpExpr *opexpr)
 		   (list_length(opexpr->args) == 1 || list_length(opexpr->args) == 2));
 
 	if (opexpr->opresulttype != BOOLOID)
+	{
 		return true;
+	}
 
 	if (list_length(opexpr->args) != 2)
+	{
 		return true;
+	}
 
 	leftop = (Expr *) get_leftop(opexpr);
 	rightop = (Expr *) get_rightop(opexpr);
@@ -223,7 +237,9 @@ process_opexpr(QualProcessState *qpi, OpExpr *opexpr)
 	}
 
 	if (!OidIsValid(opno) || !op_strict(opno))
+	{
 		return true;
+	}
 
 	Assert(expr != NULL);
 
@@ -331,7 +347,9 @@ process_scan_key_quals(QualProcessState *qpi, const List *quals)
 		}
 
 		if (keep_qual)
+		{
 			remaining_quals = lappend(remaining_quals, qual);
+		}
 	}
 
 	return remaining_quals;
@@ -363,7 +381,9 @@ classify_quals(QualProcessState *qpi, const VectorQualInfo *vqinfo, List *quals)
 	Assert(qpi->relid > 0);
 
 	if (ts_guc_enable_hypercore_scankey_pushdown)
+	{
 		nonscankey_quals = process_scan_key_quals(qpi, quals);
+	}
 
 	foreach (lc, nonscankey_quals)
 	{
@@ -411,7 +431,9 @@ exec_projection(SimpleProjInfo *spi)
 	if (spi->numprojattrs == 0)
 	{
 		if (TTS_EMPTY(result_slot))
+		{
 			return ExecStoreVirtualTuple(result_slot);
+		}
 
 		return result_slot;
 	}
@@ -463,7 +485,9 @@ static inline bool
 should_check_segmentby_qual(ScanDirection direction, const TupleTableSlot *slot)
 {
 	if (likely(direction == ForwardScanDirection))
+	{
 		return arrow_slot_is_first(slot);
+	}
 
 	Assert(direction == BackwardScanDirection);
 	return arrow_slot_is_last(slot);
@@ -489,7 +513,9 @@ ExecSegmentbyQual(ExprState *qual, ExprContext *econtext)
 	Assert(TTS_IS_ARROWTUPLE(slot));
 
 	if (qual == NULL || !should_check_segmentby_qual(direction, slot))
+	{
 		return true;
+	}
 
 	Assert(!arrow_slot_is_consumed(slot));
 	return ExecQual(qual, econtext);
@@ -579,9 +605,13 @@ arrow_scan_exec(CustomScanState *state)
 			/* Nothing to return, but be careful to use the projection result
 			 * slot so it has correct tupleDesc. */
 			if (projinfo)
+			{
 				return ExecClearTuple(projinfo->pi_state.resultslot);
+			}
 			else
+			{
 				return NULL;
+			}
 		}
 
 		econtext->ecxt_scantuple = slot;
@@ -613,7 +643,9 @@ arrow_scan_exec(CustomScanState *state)
 
 				/* Skip ahead with the amount filtered */
 				if (direction == ForwardScanDirection)
+				{
 					ExecIncrArrowTuple(slot, nfiltered);
+				}
 				else
 				{
 					Assert(direction == BackwardScanDirection);
@@ -631,7 +663,9 @@ arrow_scan_exec(CustomScanState *state)
 
 				/* If the whole segment was consumed, read next segment */
 				if (arrow_slot_is_consumed(slot))
+				{
 					continue;
+				}
 			}
 		}
 
@@ -640,12 +674,16 @@ arrow_scan_exec(CustomScanState *state)
 		if (qual == NULL || ExecQual(qual, econtext))
 		{
 			if (projinfo)
+			{
 				return exec_projection(&cstate->sprojinfo);
+			}
 
 			return slot;
 		}
 		else
+		{
 			InstrCountFiltered1(state, 1);
+		}
 
 		ResetExprContext(econtext);
 	}
@@ -684,7 +722,9 @@ create_simple_projection_state_if_possible(ArrowScanState *cstate)
 
 	/* If there's nothing to projecct, just return */
 	if (sprojinfo->numprojattrs == 0)
+	{
 		return;
+	}
 
 	projmap = palloc(sizeof(int16) * projdesc->natts);
 
@@ -715,7 +755,9 @@ create_simple_projection_state_if_possible(ArrowScanState *cstate)
 				projmap[i++] = attoff;
 
 				if (attoff > sprojinfo->maxprojattoff)
+				{
 					sprojinfo->maxprojattoff = attoff;
+				}
 
 				break;
 			}
@@ -791,7 +833,9 @@ arrow_scan_begin(CustomScanState *state, EState *estate, int eflags)
 	 * projection. If not possible, it will fall back to standard PostgreSQL
 	 * projection. */
 	if (cstate->css.ss.ps.ps_ProjInfo)
+	{
 		create_simple_projection_state_if_possible(cstate);
+	}
 
 	cstate->segmentby_exprstate = ExecInitQual(cstate->segmentby_quals, (PlanState *) state);
 
@@ -801,7 +845,9 @@ arrow_scan_begin(CustomScanState *state, EState *estate, int eflags)
 	 * order for them to show up together in EXPLAINs.
 	 */
 	if (cstate->segmentby_quals != NIL)
+	{
 		state->ss.ps.plan->qual = list_concat(state->ss.ps.plan->qual, cstate->segmentby_quals);
+	}
 }
 
 static void
@@ -820,14 +866,18 @@ arrow_scan_end(CustomScanState *state)
 	 * clean out the tuple table
 	 */
 	if (state->ss.ps.ps_ResultTupleSlot)
+	{
 		ExecClearTuple(state->ss.ps.ps_ResultTupleSlot);
+	}
 	ExecClearTuple(state->ss.ss_ScanTupleSlot);
 
 	/*
 	 * close the scan
 	 */
 	if (scandesc)
+	{
 		table_endscan(scandesc);
+	}
 }
 
 static void
@@ -836,8 +886,10 @@ arrow_scan_rescan(CustomScanState *state)
 	TableScanDesc scandesc = state->ss.ss_currentScanDesc;
 
 	if (NULL != scandesc)
+	{
 		table_rescan(scandesc, /* scan desc */
 					 NULL);	   /* new scan keys */
+	}
 
 	ExecScanReScan((ScanState *) state);
 }
@@ -848,7 +900,9 @@ arrow_scan_explain(CustomScanState *state, List *ancestors, ExplainState *es)
 	ArrowScanState *cstate = (ArrowScanState *) state;
 
 	if (cstate->scankey_quals != NIL)
+	{
 		ts_show_scan_qual(cstate->scankey_quals, "Scankey", &state->ss.ps, ancestors, es);
+	}
 
 	ts_show_scan_qual(cstate->vectorized_quals_orig,
 					  "Vectorized Filter",
@@ -1031,7 +1085,7 @@ arrow_scan_build_vector_attrs(const ColumnCompressionSettings *columns, int numc
 
 static Plan *
 arrow_scan_plan_create(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path, List *tlist,
-						  List *scan_clauses, List *custom_plans)
+					   List *scan_clauses, List *custom_plans)
 {
 	CustomScan *arrow_scan_plan = makeNode(CustomScan);
 	RangeTblEntry *rte = planner_rt_fetch(rel->relid, root);
@@ -1086,7 +1140,7 @@ cost_arrow_scan(Path *path, PlannerInfo *root, RelOptInfo *rel)
 
 ArrowScanPath *
 arrow_scan_path_create(PlannerInfo *root, RelOptInfo *rel, Relids required_outer,
-						  int parallel_workers)
+					   int parallel_workers)
 {
 	ArrowScanPath *cspath;
 	Path *path;

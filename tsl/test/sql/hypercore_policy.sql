@@ -124,6 +124,11 @@ from readings
 group by day, device;
 
 alter materialized view daily set (timescaledb.compress_segmentby = 'device');
+
+-- Refresh synchronously to make the test independent of background refresh
+-- policy timing.
+CALL refresh_continuous_aggregate('daily', NULL, NULL);
+
 select timescaledb_experimental.add_policies('daily',
        refresh_start_offset => '8 days'::interval,
        refresh_end_offset => '1 day'::interval,

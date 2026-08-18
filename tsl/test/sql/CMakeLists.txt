@@ -211,9 +211,7 @@ if(CMAKE_BUILD_TYPE MATCHES Debug)
     hypercore_update.sql
     hypercore_vacuum.sql
     hypercore_vacuum_full.sql
-    # hypercore_vectoragg.sql: VectorAgg on Hypercore TAM is not yet ported
-    # (the vector_agg exec path needs an ArrowTupleTableSlot reader, see
-    # vectoragg_plan_possible() in tsl/src/nodes/vector_agg/plan.c)
+    hypercore_vectoragg.sql
     compression_merge.sql
     compression_indexscan.sql
     compression_aic.sql

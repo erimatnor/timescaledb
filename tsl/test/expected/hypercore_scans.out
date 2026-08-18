@@ -611,79 +611,59 @@ select * from chunk_saved;
 -- no referenced columns, or the referenced column is a segmentby
 -- column
 set timescaledb.debug_enable_columnarscan=true;
-explain (analyze, costs off, timing off, summary off, decompress_cache_stats)
+explain (analyze, buffers off, costs off, timing off, summary off, decompress_cache_stats)
 select count(*) from :chunk where device = 1;
 --- QUERY PLAN ---
- Aggregate (actual rows=1.00 loops=1)
-   Buffers: shared hit=4
-   ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk (actual rows=17.00 loops=1)
-         Scankey: (device = 1)
-         Buffers: shared hit=4
- Planning:
-   Buffers: shared hit=19
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Custom Scan (VectorAgg) (actual rows=1.00 loops=1)
+         ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk (actual rows=25.00 loops=1)
+               Scankey: (device = 1)
 
-explain (analyze, costs off, timing off, summary off, decompress_cache_stats)
+explain (analyze, buffers off, costs off, timing off, summary off, decompress_cache_stats)
 select device from :chunk where device = 1;
 --- QUERY PLAN ---
  Custom Scan (ArrowScan) on _hyper_1_1_chunk (actual rows=17.00 loops=1)
    Scankey: (device = 1)
-   Buffers: shared hit=4
- Planning:
-   Buffers: shared hit=16
 
 -- Using a non-segmentby column will decompress that column
-explain (analyze, costs off, timing off, summary off, decompress_cache_stats)
+explain (analyze, buffers off, costs off, timing off, summary off, decompress_cache_stats)
 select count(*) from :chunk where location = 1::text;
 --- QUERY PLAN ---
- Aggregate (actual rows=1.00 loops=1)
-   Buffers: shared hit=4
-   ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk (actual rows=90.00 loops=1)
-         Scankey: (location = '1'::text)
-         Vectorized Filter: (location = '1'::text)
-         Rows Removed by Filter: 113
-         Buffers: shared hit=4
- Planning:
-   Buffers: shared hit=16
- Array: cache misses=27, decompress count=27 calls=27
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Custom Scan (VectorAgg) (actual rows=1.00 loops=1)
+         ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk (actual rows=131.00 loops=1)
+               Scankey: (location = '1'::text)
+               Vectorized Filter: (location = '1'::text)
+               Rows Removed by Filter: 29
+ Array: cache misses=27, decompress count=27 calls=54
 
 -- Testing same thing with SeqScan. It still decompresses in the
 -- count(*) case, although it shouldn't have to. So, probably an
 -- opportunity to optimize.
 set timescaledb.debug_enable_columnarscan=false;
-explain (analyze, costs off, timing off, summary off, decompress_cache_stats)
+explain (analyze, buffers off, costs off, timing off, summary off, decompress_cache_stats)
 select count(*) from :chunk where device = 1;
 --- QUERY PLAN ---
  Aggregate (actual rows=1.00 loops=1)
-   Buffers: shared hit=4
    ->  Seq Scan on _hyper_1_1_chunk (actual rows=17.00 loops=1)
          Filter: (device = 1)
-         Rows Removed by Filter: 394
-         Buffers: shared hit=4
- Planning:
-   Buffers: shared hit=16
+         Rows Removed by Filter: 392
  Array: cache misses=30, decompress count=62 calls=410
 
-explain (analyze, costs off, timing off, summary off, decompress_cache_stats)
+explain (analyze, buffers off, costs off, timing off, summary off, decompress_cache_stats)
 select device from :chunk where device = 1;
 --- QUERY PLAN ---
  Seq Scan on _hyper_1_1_chunk (actual rows=17.00 loops=1)
    Filter: (device = 1)
-   Rows Removed by Filter: 394
-   Buffers: shared hit=4
- Planning:
-   Buffers: shared hit=16
+   Rows Removed by Filter: 392
 
-explain (analyze, costs off, timing off, summary off, decompress_cache_stats)
+explain (analyze, buffers off, costs off, timing off, summary off, decompress_cache_stats)
 select count(*) from :chunk where location = 1::text;
 --- QUERY PLAN ---
  Aggregate (actual rows=1.00 loops=1)
-   Buffers: shared hit=4
-   ->  Seq Scan on _hyper_1_1_chunk (actual rows=90.00 loops=1)
+   ->  Seq Scan on _hyper_1_1_chunk (actual rows=89.00 loops=1)
          Filter: (location = '1'::text)
-         Rows Removed by Filter: 321
-         Buffers: shared hit=4
- Planning:
-   Buffers: shared hit=16
+         Rows Removed by Filter: 320
  Array: cache misses=30, decompress count=62 calls=410
 
 -- ColumnarScan declares itself as projection capable. This query

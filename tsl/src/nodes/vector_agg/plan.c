@@ -23,6 +23,7 @@
 #include "exec.h"
 #include "expression_utils.h"
 #include "import/list.h"
+#include "nodes/arrow_scan/arrow_scan.h"
 #include "nodes/chunk_append/chunk_append.h"
 #include "nodes/columnar_scan/columnar_scan.h"
 #include "nodes/columnar_scan/vector_quals.h"
@@ -56,6 +57,28 @@ vector_agg_plan_create(Plan *childplan, Agg *agg, List *resolved_targetlist,
 	CustomScan *vector_agg = (CustomScan *) makeNode(CustomScan);
 	vector_agg->custom_plans = list_make1(childplan);
 	vector_agg->methods = &scan_methods;
+
+	/*
+	 * When the child is a Hypercore TAM scan (ArrowScan), it must return
+	 * the raw ArrowTupleTableSlots rather than projected (virtual) slots,
+	 * so clear the projection support flag. The ArrowScan node rechecks
+	 * this flag before it begins execution and ignores any projection if
+	 * the flag is not set. Note that this also means the VectorAgg node
+	 * never sees PostgreSQL quals from the scan: they are all handled by
+	 * the vectorized filters in the ArrowScan itself.
+	 *
+	 * Any remaining non-vectorized quals on the scan (plan.qual) are
+	 * evaluated by the VectorAgg node itself in its columnar pipeline
+	 * (vector_agg_evaluate_postgres_quals), so clear them from the scan to
+	 * keep the batch-at-a-time interface: with quals left, the ArrowScan
+	 * would fall back to row-at-a-time qual evaluation and the VectorAgg
+	 * would see partially-consumed batches.
+	 */
+	if (is_arrow_scan(childplan))
+	{
+		castNode(CustomScan, childplan)->flags &= ~CUSTOMPATH_SUPPORT_PROJECTION;
+		childplan->qual = NIL;
+	}
 
 	vector_agg->custom_scan_tlist = resolved_targetlist;
 
@@ -527,21 +550,22 @@ has_vector_agg_node(Plan *plan, bool *has_some_agg)
  * Returns true if the scan node is a supported child, otherwise false.
  */
 static bool
-vectoragg_plan_possible(Plan *childplan, VectorQualInfo *vqinfo)
+vectoragg_plan_possible(Plan *childplan, List *rtable, VectorQualInfo *vqinfo)
 {
-	if (!ts_is_columnar_scan_plan(childplan))
+	if (ts_is_columnar_scan_plan(childplan))
 	{
-		/*
-		 * TODO: Hypercore TAM vectorized aggregation is not yet
-		 * implemented. The vector_agg exec path needs an arrow slot
-		 * reader (arrow_get_next_slot) to support TAM-based scans that
-		 * return ArrowTupleTableSlots.
-		 */
-		return false;
+		vectoragg_plan_columnar_scan(childplan, vqinfo);
+		return true;
 	}
 
-	vectoragg_plan_columnar_scan(childplan, vqinfo);
-	return true;
+	if (is_arrow_scan(childplan))
+	{
+		/* Hypercore TAM scan (ArrowScan) producing ArrowTupleTableSlots */
+		vectoragg_plan_tam(childplan, rtable, vqinfo);
+		return true;
+	}
+
+	return false;
 }
 
 /*
@@ -649,7 +673,7 @@ insert_vector_agg(Plan *plan, void *context)
 	 * Build supplementary info to determine whether we can vectorize the
 	 * aggregate FILTER clauses.
 	 */
-	if (!vectoragg_plan_possible(aggregation_input, &vqinfo))
+	if (!vectoragg_plan_possible(aggregation_input, (List *) context, &vqinfo))
 	{
 		/* Not a compatible VectorAgg aggregation input */
 		return plan;

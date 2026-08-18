@@ -313,22 +313,22 @@ $$, :'hypertable'));
    ->  Gather
          Workers Planned: 2
          ->  Parallel Append
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Vectorized Filter: (device_id = 1)
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Vectorized Filter: (device_id = 1)
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Vectorized Filter: (device_id = 1)
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Vectorized Filter: (device_id = 1)
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Vectorized Filter: (device_id = 1)
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Vectorized Filter: (device_id = 1)
 
@@ -347,22 +347,22 @@ $$, :'hypertable'));
    ->  Gather
          Workers Planned: 2
          ->  Parallel Append
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Scankey: (owner_id = 1)
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Scankey: (owner_id = 1)
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Scankey: (owner_id = 1)
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Scankey: (owner_id = 1)
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Scankey: (owner_id = 1)
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Scankey: (owner_id = 1)
 
@@ -381,22 +381,22 @@ $$, :'hypertable'));
    ->  Gather
          Workers Planned: 2
          ->  Parallel Append
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Vectorized Filter: (device_id = 1)
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Vectorized Filter: (device_id = 1)
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Vectorized Filter: (device_id = 1)
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Vectorized Filter: (device_id = 1)
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Vectorized Filter: (device_id = 1)
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Vectorized Filter: (device_id = 1)
 
@@ -414,22 +414,22 @@ $$, :'hypertable'));
    ->  Gather
          Workers Planned: 2
          ->  Parallel Append
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Scankey: (owner_id = 1)
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Scankey: (owner_id = 1)
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Scankey: (owner_id = 1)
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Scankey: (owner_id = 1)
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Scankey: (owner_id = 1)
-               ->  Partial HashAggregate
+               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
                            Scankey: (owner_id = 1)
 

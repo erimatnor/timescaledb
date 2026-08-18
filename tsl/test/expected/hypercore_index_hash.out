@@ -236,149 +236,100 @@ select explain_analyze_anonymize(format($$
    select device_id, avg(temp) from %s where device_id = 10
    group by device_id
 $$, :'hypertable'));
-                                 explain_analyze_anonymize                                 
--------------------------------------------------------------------------------------------
- Finalize GroupAggregate (actual rows=1.00 loops=1)
-   Buffers: shared hit=38
-   ->  Append (actual rows=6.00 loops=1)
-         Buffers: shared hit=38
-         ->  Partial GroupAggregate (actual rows=1.00 loops=1)
-               Buffers: shared hit=3
-               ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=4.00 loops=1)
-                     Vectorized Filter: (device_id = 10)
-                     Rows Removed by Filter: 200
-                     Buffers: shared hit=3
-         ->  Partial GroupAggregate (actual rows=1.00 loops=1)
-               Buffers: shared hit=8
-               ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=71.00 loops=1)
-                     Vectorized Filter: (device_id = 10)
-                     Rows Removed by Filter: 1945
-                     Buffers: shared hit=8
-         ->  Partial GroupAggregate (actual rows=1.00 loops=1)
-               Buffers: shared hit=8
-               ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=51.00 loops=1)
-                     Vectorized Filter: (device_id = 10)
-                     Rows Removed by Filter: 1965
-                     Buffers: shared hit=8
-         ->  Partial GroupAggregate (actual rows=1.00 loops=1)
-               Buffers: shared hit=8
-               ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=59.00 loops=1)
-                     Vectorized Filter: (device_id = 10)
-                     Rows Removed by Filter: 1957
-                     Buffers: shared hit=8
-         ->  Partial GroupAggregate (actual rows=1.00 loops=1)
-               Buffers: shared hit=7
-               ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=68.00 loops=1)
-                     Vectorized Filter: (device_id = 10)
-                     Rows Removed by Filter: 1948
-                     Buffers: shared hit=7
-         ->  Partial GroupAggregate (actual rows=1.00 loops=1)
-               Buffers: shared hit=4
-               ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=18.00 loops=1)
-                     Vectorized Filter: (device_id = 10)
-                     Rows Removed by Filter: 355
-                     Buffers: shared hit=4
- Planning:
-   Buffers: shared hit=118
- Array: cache misses=N, decompress count=N calls=N
+                                                explain_analyze_anonymize                                                 
+--------------------------------------------------------------------------------------------------------------------------
+ Finalize GroupAggregate (actual rows=N loops=N)
+   ->  Append (actual rows=N loops=N)
+         ->  Partial GroupAggregate (actual rows=N loops=N)
+               ->  Index Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
+                     Index Cond: (device_id = 10)
+         ->  Partial GroupAggregate (actual rows=N loops=N)
+               ->  Index Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
+                     Index Cond: (device_id = 10)
+         ->  Partial GroupAggregate (actual rows=N loops=N)
+               ->  Index Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
+                     Index Cond: (device_id = 10)
+         ->  Partial GroupAggregate (actual rows=N loops=N)
+               ->  Index Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
+                     Index Cond: (device_id = 10)
+         ->  Partial GroupAggregate (actual rows=N loops=N)
+               ->  Index Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
+                     Index Cond: (device_id = 10)
+         ->  Partial GroupAggregate (actual rows=N loops=N)
+               ->  Index Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
+                     Index Cond: (device_id = 10)
+ Array: cache hits=N misses=N, decompress count=N calls=N
 
 select explain_analyze_anonymize(format($$
    select device_id, avg(temp) from %s where device_id = 10
    group by device_id
 $$, :'chunk1'));
-                          explain_analyze_anonymize                           
-------------------------------------------------------------------------------
- GroupAggregate (actual rows=1.00 loops=1)
-   Buffers: shared hit=3
-   ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=4.00 loops=1)
-         Vectorized Filter: (device_id = 10)
-         Rows Removed by Filter: 200
-         Buffers: shared hit=3
- Planning:
-   Buffers: shared hit=19
+                                          explain_analyze_anonymize                                           
+--------------------------------------------------------------------------------------------------------------
+ GroupAggregate (actual rows=N loops=N)
+   ->  Index Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
+         Index Cond: (device_id = 10)
  Array: cache misses=N, decompress count=N calls=N
 
 -- Test index scan on segmentby column
 select explain_analyze_anonymize(format($$
     select created_at, location_id, temp from %s where location_id = 5
 $$, :'hypertable'));
-                           explain_analyze_anonymize                            
---------------------------------------------------------------------------------
- Append (actual rows=832.00 loops=1)
-   Buffers: shared hit=38
-   ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=23.00 loops=1)
-         Scankey: (location_id = 5)
-         Buffers: shared hit=3
-   ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=186.00 loops=1)
-         Scankey: (location_id = 5)
-         Buffers: shared hit=8
-   ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=212.00 loops=1)
-         Scankey: (location_id = 5)
-         Buffers: shared hit=8
-   ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=186.00 loops=1)
-         Scankey: (location_id = 5)
-         Buffers: shared hit=8
-   ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=195.00 loops=1)
-         Scankey: (location_id = 5)
-         Buffers: shared hit=7
-   ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=30.00 loops=1)
-         Scankey: (location_id = 5)
-         Buffers: shared hit=4
- Planning:
-   Buffers: shared hit=86
+                                           explain_analyze_anonymize                                            
+----------------------------------------------------------------------------------------------------------------
+ Append (actual rows=N loops=N)
+   ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
+         Index Cond: (location_id = 5)
+   ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
+         Index Cond: (location_id = 5)
+   ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
+         Index Cond: (location_id = 5)
+   ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
+         Index Cond: (location_id = 5)
+   ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
+         Index Cond: (location_id = 5)
+   ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
+         Index Cond: (location_id = 5)
  Array: cache misses=N, decompress count=N calls=N
 
 select explain_analyze_anonymize(format($$
     select created_at, location_id, temp from %s where location_id = 5
 $$, :'chunk1'));
-                        explain_analyze_anonymize                        
--------------------------------------------------------------------------
- Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=23.00 loops=1)
-   Scankey: (location_id = 5)
-   Buffers: shared hit=3
- Planning:
-   Buffers: shared hit=16
+                                        explain_analyze_anonymize                                         
+----------------------------------------------------------------------------------------------------------
+ Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
+   Index Cond: (location_id = 5)
  Array: cache misses=N, decompress count=N calls=N
 
 -- These should generate decompressions as above, but for all columns.
 select explain_analyze_anonymize(format($$
     select * from %s where location_id = 5
 $$, :'hypertable'));
-                           explain_analyze_anonymize                            
---------------------------------------------------------------------------------
- Append (actual rows=832.00 loops=1)
-   Buffers: shared hit=38
-   ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=23.00 loops=1)
-         Scankey: (location_id = 5)
-         Buffers: shared hit=3
-   ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=186.00 loops=1)
-         Scankey: (location_id = 5)
-         Buffers: shared hit=8
-   ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=212.00 loops=1)
-         Scankey: (location_id = 5)
-         Buffers: shared hit=8
-   ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=186.00 loops=1)
-         Scankey: (location_id = 5)
-         Buffers: shared hit=8
-   ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=195.00 loops=1)
-         Scankey: (location_id = 5)
-         Buffers: shared hit=7
-   ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=30.00 loops=1)
-         Scankey: (location_id = 5)
-         Buffers: shared hit=4
- Planning:
-   Buffers: shared hit=112
+                                           explain_analyze_anonymize                                            
+----------------------------------------------------------------------------------------------------------------
+ Append (actual rows=N loops=N)
+   ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
+         Index Cond: (location_id = 5)
+   ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
+         Index Cond: (location_id = 5)
+   ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
+         Index Cond: (location_id = 5)
+   ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
+         Index Cond: (location_id = 5)
+   ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
+         Index Cond: (location_id = 5)
+   ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
+         Index Cond: (location_id = 5)
+ Array: cache misses=N, decompress count=N calls=N
 
 select explain_analyze_anonymize(format($$
     select * from %s where location_id = 5
 $$, :'chunk1'));
-                        explain_analyze_anonymize                        
--------------------------------------------------------------------------
- Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=23.00 loops=1)
-   Scankey: (location_id = 5)
-   Buffers: shared hit=3
- Planning:
-   Buffers: shared hit=16
+                                        explain_analyze_anonymize                                         
+----------------------------------------------------------------------------------------------------------
+ Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
+   Index Cond: (location_id = 5)
+ Array: cache misses=N, decompress count=N calls=N
 
 drop table :hypertable cascade;
 NOTICE:  drop cascades to view chunk_indexes

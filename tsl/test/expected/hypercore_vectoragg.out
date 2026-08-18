@@ -1,0 +1,685 @@
+-- This file and its contents are licensed under the Timescale License.
+-- Please see the included NOTICE for copyright information and
+-- LICENSE-TIMESCALE for a copy of the license.
+--
+-- Test VectorAgg on top of scans with Hypercore TAM.
+--
+-- This test is not for the vectorized aggregation functionality
+-- itself, since that is handled by other tests. Here we only test
+-- that VectorAgg is compatible with scans on Hypercore TAM and that
+-- the planning is done correctly.
+--
+-- To run on a larger data set, the vectorized_aggregation and
+-- vector_agg_* tests can be run with TAM enabled by default. This is
+-- also a good way to verify that the output from Hypercore TAM is the
+-- same.
+--
+create table aggdata (time timestamptz, device int, location int, temp float);
+select create_hypertable('aggdata', 'time', create_default_indexes=>false);
+  create_hypertable   
+----------------------
+ (1,public,aggdata,t)
+
+insert into aggdata values ('2024-01-01 01:00', 1, 1, 1.0), ('2024-01-01 01:00', 2, 1, 2.0), ('2024-03-01 01:00', 3, 2, 3.0), ('2024-01-01 02:00', NULL, 1, 0.0), ('2024-01-01 02:00', NULL, 3, NULL);
+select format('%I.%I', chunk_schema, chunk_name)::regclass as chunk
+from timescaledb_information.chunks
+where hypertable_name='aggdata'
+limit 1 \gset
+alter table aggdata set (timescaledb.compress_orderby='time', timescaledb.compress_segmentby='device');
+alter table :chunk set access method hypercore;
+-- Add some non-compressed data to ensure vectoraggs work with both
+-- compressed and non-compressed data.
+insert into aggdata values ('2024-01-01 02:00', 1, 1, 3.0);
+analyze aggdata;
+--
+-- Run a number of queries to compare plans and output with vectorized
+-- aggregation on and off.
+--
+-- This is just to do basic checks to ensure VectorAggs produce the
+-- expected output.
+--
+set timescaledb.debug_require_vector_agg to 'require';
+explain (verbose, costs off)
+select avg(device) from aggdata;
+--- QUERY PLAN ---
+ Finalize Aggregate
+   Output: avg(aggdata.device)
+   ->  Append
+         ->  Custom Scan (VectorAgg)
+               Output: (PARTIAL avg(_hyper_1_1_chunk.device))
+               Grouping Policy: all compressed batches
+               ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
+                     Output: _hyper_1_1_chunk.device
+         ->  Partial Aggregate
+               Output: PARTIAL avg(_hyper_1_2_chunk.device)
+               ->  Seq Scan on _timescaledb_internal._hyper_1_2_chunk
+                     Output: _hyper_1_2_chunk.device
+
+select avg(device) from aggdata;
+        avg         
+--------------------
+ 1.7500000000000000
+
+set timescaledb.enable_vectorized_aggregation=false;
+reset timescaledb.debug_require_vector_agg;
+explain (verbose, costs off)
+select avg(device) from aggdata;
+--- QUERY PLAN ---
+ Finalize Aggregate
+   Output: avg(aggdata.device)
+   ->  Append
+         ->  Partial Aggregate
+               Output: PARTIAL avg(_hyper_1_1_chunk.device)
+               ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
+                     Output: _hyper_1_1_chunk.device
+         ->  Partial Aggregate
+               Output: PARTIAL avg(_hyper_1_2_chunk.device)
+               ->  Seq Scan on _timescaledb_internal._hyper_1_2_chunk
+                     Output: _hyper_1_2_chunk.device
+
+select avg(device) from aggdata;
+        avg         
+--------------------
+ 1.7500000000000000
+
+--
+-- Test agg filter on segmentby column
+--
+set timescaledb.enable_vectorized_aggregation=true;
+explain (verbose, costs off)
+select avg(temp) filter (where device > 1) from aggdata;
+--- QUERY PLAN ---
+ Finalize Aggregate
+   Output: avg(aggdata.temp) FILTER (WHERE (aggdata.device > 1))
+   ->  Append
+         ->  Custom Scan (VectorAgg)
+               Output: (PARTIAL avg(_hyper_1_1_chunk.temp) FILTER (WHERE (_hyper_1_1_chunk.device > 1)))
+               Grouping Policy: all compressed batches
+               ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
+                     Output: _hyper_1_1_chunk.temp, _hyper_1_1_chunk.device
+         ->  Partial Aggregate
+               Output: PARTIAL avg(_hyper_1_2_chunk.temp) FILTER (WHERE (_hyper_1_2_chunk.device > 1))
+               ->  Seq Scan on _timescaledb_internal._hyper_1_2_chunk
+                     Output: _hyper_1_2_chunk.temp, _hyper_1_2_chunk.device
+
+set timescaledb.debug_require_vector_agg to 'require';
+select avg(temp) filter (where device > 1) from aggdata;
+ avg 
+-----
+ 2.5
+
+set timescaledb.enable_vectorized_aggregation=false;
+reset timescaledb.debug_require_vector_agg;
+explain (verbose, costs off)
+select avg(temp) filter (where device > 1) from aggdata;
+--- QUERY PLAN ---
+ Finalize Aggregate
+   Output: avg(aggdata.temp) FILTER (WHERE (aggdata.device > 1))
+   ->  Append
+         ->  Partial Aggregate
+               Output: PARTIAL avg(_hyper_1_1_chunk.temp) FILTER (WHERE (_hyper_1_1_chunk.device > 1))
+               ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
+                     Output: _hyper_1_1_chunk.temp, _hyper_1_1_chunk.device
+         ->  Partial Aggregate
+               Output: PARTIAL avg(_hyper_1_2_chunk.temp) FILTER (WHERE (_hyper_1_2_chunk.device > 1))
+               ->  Seq Scan on _timescaledb_internal._hyper_1_2_chunk
+                     Output: _hyper_1_2_chunk.temp, _hyper_1_2_chunk.device
+
+select avg(temp) filter (where device > 1) from aggdata;
+ avg 
+-----
+ 2.5
+
+--
+-- Test agg filter on non-segmentby column
+--
+set timescaledb.enable_vectorized_aggregation=true;
+explain (verbose, costs off)
+select count(*) filter (where location < 3) from aggdata;
+--- QUERY PLAN ---
+ Finalize Aggregate
+   Output: count(*) FILTER (WHERE (aggdata.location < 3))
+   ->  Append
+         ->  Custom Scan (VectorAgg)
+               Output: (PARTIAL count(*) FILTER (WHERE (_hyper_1_1_chunk.location < 3)))
+               Grouping Policy: all compressed batches
+               ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
+                     Output: _hyper_1_1_chunk.location
+         ->  Partial Aggregate
+               Output: PARTIAL count(*) FILTER (WHERE (_hyper_1_2_chunk.location < 3))
+               ->  Seq Scan on _timescaledb_internal._hyper_1_2_chunk
+                     Output: _hyper_1_2_chunk.location
+
+set timescaledb.debug_require_vector_agg to 'require';
+select count(*) filter (where location < 3) from aggdata;
+ count 
+-------
+     5
+
+set timescaledb.enable_vectorized_aggregation=false;
+reset timescaledb.debug_require_vector_agg;
+explain (verbose, costs off)
+select count(*) filter (where location < 3) from aggdata;
+--- QUERY PLAN ---
+ Finalize Aggregate
+   Output: count(*) FILTER (WHERE (aggdata.location < 3))
+   ->  Append
+         ->  Partial Aggregate
+               Output: PARTIAL count(*) FILTER (WHERE (_hyper_1_1_chunk.location < 3))
+               ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
+                     Output: _hyper_1_1_chunk.location
+         ->  Partial Aggregate
+               Output: PARTIAL count(*) FILTER (WHERE (_hyper_1_2_chunk.location < 3))
+               ->  Seq Scan on _timescaledb_internal._hyper_1_2_chunk
+                     Output: _hyper_1_2_chunk.location
+
+select count(*) filter (where location < 3) from aggdata;
+ count 
+-------
+     5
+
+--
+-- Test grouping on non-segmentby column
+--
+set timescaledb.enable_vectorized_aggregation=true;
+explain (verbose, costs off)
+select location, avg(temp) from aggdata where location=1 group by location;
+--- QUERY PLAN ---
+ Finalize GroupAggregate
+   Output: aggdata.location, avg(aggdata.temp)
+   ->  Append
+         ->  Custom Scan (VectorAgg)
+               Output: _hyper_1_1_chunk.location, (PARTIAL avg(_hyper_1_1_chunk.temp))
+               Grouping Policy: hashed with single 4-byte key
+               ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
+                     Output: _hyper_1_1_chunk.location, _hyper_1_1_chunk.temp
+                     Vectorized Filter: (_hyper_1_1_chunk.location = 1)
+         ->  Partial GroupAggregate
+               Output: _hyper_1_2_chunk.location, PARTIAL avg(_hyper_1_2_chunk.temp)
+               ->  Seq Scan on _timescaledb_internal._hyper_1_2_chunk
+                     Output: _hyper_1_2_chunk.location, _hyper_1_2_chunk.temp
+                     Filter: (_hyper_1_2_chunk.location = 1)
+
+set timescaledb.debug_require_vector_agg to 'require';
+select location, avg(temp) from aggdata where location=1 group by location;
+ location | avg 
+----------+-----
+        1 | 1.5
+
+set timescaledb.enable_vectorized_aggregation=false;
+reset timescaledb.debug_require_vector_agg;
+explain (verbose, costs off)
+select location, avg(temp) from aggdata where location=1 group by location;
+--- QUERY PLAN ---
+ Finalize GroupAggregate
+   Output: aggdata.location, avg(aggdata.temp)
+   ->  Append
+         ->  Partial GroupAggregate
+               Output: _hyper_1_1_chunk.location, PARTIAL avg(_hyper_1_1_chunk.temp)
+               ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
+                     Output: _hyper_1_1_chunk.location, _hyper_1_1_chunk.temp
+                     Vectorized Filter: (_hyper_1_1_chunk.location = 1)
+         ->  Partial GroupAggregate
+               Output: _hyper_1_2_chunk.location, PARTIAL avg(_hyper_1_2_chunk.temp)
+               ->  Seq Scan on _timescaledb_internal._hyper_1_2_chunk
+                     Output: _hyper_1_2_chunk.location, _hyper_1_2_chunk.temp
+                     Filter: (_hyper_1_2_chunk.location = 1)
+
+select location, avg(temp) from aggdata where location=1 group by location;
+ location | avg 
+----------+-----
+        1 | 1.5
+
+set timescaledb.enable_vectorized_aggregation=true;
+explain (verbose, costs off)
+select location, count(*) from aggdata where location=1 group by location;
+--- QUERY PLAN ---
+ Finalize GroupAggregate
+   Output: aggdata.location, count(*)
+   ->  Append
+         ->  Custom Scan (VectorAgg)
+               Output: _hyper_1_1_chunk.location, (PARTIAL count(*))
+               Grouping Policy: hashed with single 4-byte key
+               ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
+                     Output: _hyper_1_1_chunk.location
+                     Vectorized Filter: (_hyper_1_1_chunk.location = 1)
+         ->  Partial GroupAggregate
+               Output: _hyper_1_2_chunk.location, PARTIAL count(*)
+               ->  Seq Scan on _timescaledb_internal._hyper_1_2_chunk
+                     Output: _hyper_1_2_chunk.location
+                     Filter: (_hyper_1_2_chunk.location = 1)
+
+set timescaledb.debug_require_vector_agg to 'require';
+select location, count(*) from aggdata where location=1 group by location;
+ location | count 
+----------+-------
+        1 |     4
+
+set timescaledb.enable_vectorized_aggregation=false;
+reset timescaledb.debug_require_vector_agg;
+explain (verbose, costs off)
+select location, count(*) from aggdata where location=1 group by location;
+--- QUERY PLAN ---
+ Finalize GroupAggregate
+   Output: aggdata.location, count(*)
+   ->  Append
+         ->  Partial GroupAggregate
+               Output: _hyper_1_1_chunk.location, PARTIAL count(*)
+               ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
+                     Output: _hyper_1_1_chunk.location
+                     Vectorized Filter: (_hyper_1_1_chunk.location = 1)
+         ->  Partial GroupAggregate
+               Output: _hyper_1_2_chunk.location, PARTIAL count(*)
+               ->  Seq Scan on _timescaledb_internal._hyper_1_2_chunk
+                     Output: _hyper_1_2_chunk.location
+                     Filter: (_hyper_1_2_chunk.location = 1)
+
+select location, count(*) from aggdata where location=1 group by location;
+ location | count 
+----------+-------
+        1 |     4
+
+--
+-- Test ordering/grouping on segmentby, orderby columns
+--
+set timescaledb.enable_vectorized_aggregation=true;
+explain (verbose, costs off)
+select time, device, sum(temp) from aggdata where device is not null group by time, device order by time, device limit 10;
+--- QUERY PLAN ---
+ Limit
+   Output: aggdata."time", aggdata.device, (sum(aggdata.temp))
+   ->  Sort
+         Output: aggdata."time", aggdata.device, (sum(aggdata.temp))
+         Sort Key: aggdata."time", aggdata.device
+         ->  Finalize HashAggregate
+               Output: aggdata."time", aggdata.device, sum(aggdata.temp)
+               Group Key: aggdata."time", aggdata.device
+               ->  Append
+                     ->  Custom Scan (VectorAgg)
+                           Output: _hyper_1_1_chunk."time", _hyper_1_1_chunk.device, (PARTIAL sum(_hyper_1_1_chunk.temp))
+                           Grouping Policy: hashed with serialized key
+                           ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
+                                 Output: _hyper_1_1_chunk."time", _hyper_1_1_chunk.device, _hyper_1_1_chunk.temp
+                                 Filter: (_hyper_1_1_chunk.device IS NOT NULL)
+                     ->  Partial HashAggregate
+                           Output: _hyper_1_2_chunk."time", _hyper_1_2_chunk.device, PARTIAL sum(_hyper_1_2_chunk.temp)
+                           Group Key: _hyper_1_2_chunk."time", _hyper_1_2_chunk.device
+                           ->  Seq Scan on _timescaledb_internal._hyper_1_2_chunk
+                                 Output: _hyper_1_2_chunk."time", _hyper_1_2_chunk.device, _hyper_1_2_chunk.temp
+                                 Filter: (_hyper_1_2_chunk.device IS NOT NULL)
+
+select time, device, sum(temp) from aggdata where device is not null group by time, device order by time, device limit 10;
+             time             | device | sum 
+------------------------------+--------+-----
+ Mon Jan 01 01:00:00 2024 PST |      1 |   1
+ Mon Jan 01 01:00:00 2024 PST |      2 |   2
+ Mon Jan 01 02:00:00 2024 PST |      1 |   3
+ Fri Mar 01 01:00:00 2024 PST |      3 |   3
+
+set timecaledb.enable_vectorized_aggregation=false;
+explain (verbose, costs off)
+select time, device, sum(temp) from aggdata where device is not null group by time, device order by time, device limit 10;
+--- QUERY PLAN ---
+ Limit
+   Output: aggdata."time", aggdata.device, (sum(aggdata.temp))
+   ->  Sort
+         Output: aggdata."time", aggdata.device, (sum(aggdata.temp))
+         Sort Key: aggdata."time", aggdata.device
+         ->  Finalize HashAggregate
+               Output: aggdata."time", aggdata.device, sum(aggdata.temp)
+               Group Key: aggdata."time", aggdata.device
+               ->  Append
+                     ->  Custom Scan (VectorAgg)
+                           Output: _hyper_1_1_chunk."time", _hyper_1_1_chunk.device, (PARTIAL sum(_hyper_1_1_chunk.temp))
+                           Grouping Policy: hashed with serialized key
+                           ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
+                                 Output: _hyper_1_1_chunk."time", _hyper_1_1_chunk.device, _hyper_1_1_chunk.temp
+                                 Filter: (_hyper_1_1_chunk.device IS NOT NULL)
+                     ->  Partial HashAggregate
+                           Output: _hyper_1_2_chunk."time", _hyper_1_2_chunk.device, PARTIAL sum(_hyper_1_2_chunk.temp)
+                           Group Key: _hyper_1_2_chunk."time", _hyper_1_2_chunk.device
+                           ->  Seq Scan on _timescaledb_internal._hyper_1_2_chunk
+                                 Output: _hyper_1_2_chunk."time", _hyper_1_2_chunk.device, _hyper_1_2_chunk.temp
+                                 Filter: (_hyper_1_2_chunk.device IS NOT NULL)
+
+select time, device, sum(temp) from aggdata where device is not null group by time, device order by time, device limit 10;
+             time             | device | sum 
+------------------------------+--------+-----
+ Mon Jan 01 01:00:00 2024 PST |      1 |   1
+ Mon Jan 01 01:00:00 2024 PST |      2 |   2
+ Mon Jan 01 02:00:00 2024 PST |      1 |   3
+ Fri Mar 01 01:00:00 2024 PST |      3 |   3
+
+set timescaledb.enable_vectorized_aggregation=true;
+explain (verbose, costs off)
+select time, device, sum(temp) filter (where device is not null) from aggdata group by time, device order by time, device desc limit 10;
+--- QUERY PLAN ---
+ Limit
+   Output: aggdata."time", aggdata.device, (sum(aggdata.temp) FILTER (WHERE (aggdata.device IS NOT NULL)))
+   ->  Sort
+         Output: aggdata."time", aggdata.device, (sum(aggdata.temp) FILTER (WHERE (aggdata.device IS NOT NULL)))
+         Sort Key: aggdata."time", aggdata.device DESC
+         ->  Finalize HashAggregate
+               Output: aggdata."time", aggdata.device, sum(aggdata.temp) FILTER (WHERE (aggdata.device IS NOT NULL))
+               Group Key: aggdata."time", aggdata.device
+               ->  Append
+                     ->  Custom Scan (VectorAgg)
+                           Output: _hyper_1_1_chunk."time", _hyper_1_1_chunk.device, (PARTIAL sum(_hyper_1_1_chunk.temp) FILTER (WHERE (_hyper_1_1_chunk.device IS NOT NULL)))
+                           Grouping Policy: hashed with serialized key
+                           ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
+                                 Output: _hyper_1_1_chunk."time", _hyper_1_1_chunk.device, _hyper_1_1_chunk.temp
+                     ->  Partial HashAggregate
+                           Output: _hyper_1_2_chunk."time", _hyper_1_2_chunk.device, PARTIAL sum(_hyper_1_2_chunk.temp) FILTER (WHERE (_hyper_1_2_chunk.device IS NOT NULL))
+                           Group Key: _hyper_1_2_chunk."time", _hyper_1_2_chunk.device
+                           ->  Seq Scan on _timescaledb_internal._hyper_1_2_chunk
+                                 Output: _hyper_1_2_chunk."time", _hyper_1_2_chunk.device, _hyper_1_2_chunk.temp
+
+select time, device, sum(temp) filter (where device is not null) from aggdata group by time, device order by time, device desc limit 10;
+             time             | device | sum 
+------------------------------+--------+-----
+ Mon Jan 01 01:00:00 2024 PST |      2 |   2
+ Mon Jan 01 01:00:00 2024 PST |      1 |   1
+ Mon Jan 01 02:00:00 2024 PST |        |    
+ Mon Jan 01 02:00:00 2024 PST |      1 |   3
+ Fri Mar 01 01:00:00 2024 PST |      3 |   3
+
+set timescaledb.enable_vectorized_aggregation=false;
+explain (verbose, costs off)
+select time, device, sum(temp) filter (where device is not null) from aggdata group by time, device order by time, device desc limit 10;
+--- QUERY PLAN ---
+ Limit
+   Output: aggdata."time", aggdata.device, (sum(aggdata.temp) FILTER (WHERE (aggdata.device IS NOT NULL)))
+   ->  Sort
+         Output: aggdata."time", aggdata.device, (sum(aggdata.temp) FILTER (WHERE (aggdata.device IS NOT NULL)))
+         Sort Key: aggdata."time", aggdata.device DESC
+         ->  Finalize HashAggregate
+               Output: aggdata."time", aggdata.device, sum(aggdata.temp) FILTER (WHERE (aggdata.device IS NOT NULL))
+               Group Key: aggdata."time", aggdata.device
+               ->  Append
+                     ->  Partial HashAggregate
+                           Output: _hyper_1_1_chunk."time", _hyper_1_1_chunk.device, PARTIAL sum(_hyper_1_1_chunk.temp) FILTER (WHERE (_hyper_1_1_chunk.device IS NOT NULL))
+                           Group Key: _hyper_1_1_chunk."time", _hyper_1_1_chunk.device
+                           ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
+                                 Output: _hyper_1_1_chunk."time", _hyper_1_1_chunk.device, _hyper_1_1_chunk.temp
+                     ->  Partial HashAggregate
+                           Output: _hyper_1_2_chunk."time", _hyper_1_2_chunk.device, PARTIAL sum(_hyper_1_2_chunk.temp) FILTER (WHERE (_hyper_1_2_chunk.device IS NOT NULL))
+                           Group Key: _hyper_1_2_chunk."time", _hyper_1_2_chunk.device
+                           ->  Seq Scan on _timescaledb_internal._hyper_1_2_chunk
+                                 Output: _hyper_1_2_chunk."time", _hyper_1_2_chunk.device, _hyper_1_2_chunk.temp
+
+select time, device, sum(temp) filter (where device is not null) from aggdata group by time, device order by time, device desc limit 10;
+             time             | device | sum 
+------------------------------+--------+-----
+ Mon Jan 01 01:00:00 2024 PST |      2 |   2
+ Mon Jan 01 01:00:00 2024 PST |      1 |   1
+ Mon Jan 01 02:00:00 2024 PST |        |    
+ Mon Jan 01 02:00:00 2024 PST |      1 |   3
+ Fri Mar 01 01:00:00 2024 PST |      3 |   3
+
+--
+-- Test ordering on time (orderby), ASC as well as DESC
+--
+set timescaledb.enable_vectorized_aggregation=true;
+explain (verbose, costs off)
+select time, sum(temp) from aggdata group by time order by time limit 10;
+--- QUERY PLAN ---
+ Limit
+   Output: aggdata."time", (sum(aggdata.temp))
+   ->  Sort
+         Output: aggdata."time", (sum(aggdata.temp))
+         Sort Key: aggdata."time"
+         ->  Finalize HashAggregate
+               Output: aggdata."time", sum(aggdata.temp)
+               Group Key: aggdata."time"
+               ->  Append
+                     ->  Custom Scan (VectorAgg)
+                           Output: _hyper_1_1_chunk."time", (PARTIAL sum(_hyper_1_1_chunk.temp))
+                           Grouping Policy: hashed with single 8-byte key
+                           ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
+                                 Output: _hyper_1_1_chunk."time", _hyper_1_1_chunk.temp
+                     ->  Partial HashAggregate
+                           Output: _hyper_1_2_chunk."time", PARTIAL sum(_hyper_1_2_chunk.temp)
+                           Group Key: _hyper_1_2_chunk."time"
+                           ->  Seq Scan on _timescaledb_internal._hyper_1_2_chunk
+                                 Output: _hyper_1_2_chunk."time", _hyper_1_2_chunk.temp
+
+set timescaledb.debug_require_vector_agg to 'require';
+select time, sum(temp) from aggdata group by time order by time limit 10;
+             time             | sum 
+------------------------------+-----
+ Mon Jan 01 01:00:00 2024 PST |   3
+ Mon Jan 01 02:00:00 2024 PST |   3
+ Fri Mar 01 01:00:00 2024 PST |   3
+
+set timescaledb.enable_vectorized_aggregation=false;
+reset timescaledb.debug_require_vector_agg;
+explain (verbose, costs off)
+select time, sum(temp) from aggdata group by time order by time limit 10;
+--- QUERY PLAN ---
+ Limit
+   Output: aggdata."time", (sum(aggdata.temp))
+   ->  Sort
+         Output: aggdata."time", (sum(aggdata.temp))
+         Sort Key: aggdata."time"
+         ->  Finalize HashAggregate
+               Output: aggdata."time", sum(aggdata.temp)
+               Group Key: aggdata."time"
+               ->  Append
+                     ->  Partial HashAggregate
+                           Output: _hyper_1_1_chunk."time", PARTIAL sum(_hyper_1_1_chunk.temp)
+                           Group Key: _hyper_1_1_chunk."time"
+                           ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
+                                 Output: _hyper_1_1_chunk."time", _hyper_1_1_chunk.temp
+                     ->  Partial HashAggregate
+                           Output: _hyper_1_2_chunk."time", PARTIAL sum(_hyper_1_2_chunk.temp)
+                           Group Key: _hyper_1_2_chunk."time"
+                           ->  Seq Scan on _timescaledb_internal._hyper_1_2_chunk
+                                 Output: _hyper_1_2_chunk."time", _hyper_1_2_chunk.temp
+
+select time, sum(temp) from aggdata group by time order by time limit 10;
+             time             | sum 
+------------------------------+-----
+ Mon Jan 01 01:00:00 2024 PST |   3
+ Mon Jan 01 02:00:00 2024 PST |   3
+ Fri Mar 01 01:00:00 2024 PST |   3
+
+set timescaledb.enable_vectorized_aggregation=true;
+explain (verbose, costs off)
+select time, sum(temp) from aggdata group by time order by time desc limit 10;
+--- QUERY PLAN ---
+ Limit
+   Output: aggdata."time", (sum(aggdata.temp))
+   ->  Sort
+         Output: aggdata."time", (sum(aggdata.temp))
+         Sort Key: aggdata."time" DESC
+         ->  Finalize HashAggregate
+               Output: aggdata."time", sum(aggdata.temp)
+               Group Key: aggdata."time"
+               ->  Append
+                     ->  Partial HashAggregate
+                           Output: _hyper_1_2_chunk."time", PARTIAL sum(_hyper_1_2_chunk.temp)
+                           Group Key: _hyper_1_2_chunk."time"
+                           ->  Seq Scan on _timescaledb_internal._hyper_1_2_chunk
+                                 Output: _hyper_1_2_chunk."time", _hyper_1_2_chunk.temp
+                     ->  Custom Scan (VectorAgg)
+                           Output: _hyper_1_1_chunk."time", (PARTIAL sum(_hyper_1_1_chunk.temp))
+                           Grouping Policy: hashed with single 8-byte key
+                           ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
+                                 Output: _hyper_1_1_chunk."time", _hyper_1_1_chunk.temp
+
+set timescaledb.debug_require_vector_agg to 'require';
+select time, sum(temp) from aggdata group by time order by time desc limit 10;
+             time             | sum 
+------------------------------+-----
+ Fri Mar 01 01:00:00 2024 PST |   3
+ Mon Jan 01 02:00:00 2024 PST |   3
+ Mon Jan 01 01:00:00 2024 PST |   3
+
+set timescaledb.enable_vectorized_aggregation=false;
+reset timescaledb.debug_require_vector_agg;
+explain (verbose, costs off)
+select time, sum(temp) from aggdata group by time order by time desc limit 10;
+--- QUERY PLAN ---
+ Limit
+   Output: aggdata."time", (sum(aggdata.temp))
+   ->  Sort
+         Output: aggdata."time", (sum(aggdata.temp))
+         Sort Key: aggdata."time" DESC
+         ->  Finalize HashAggregate
+               Output: aggdata."time", sum(aggdata.temp)
+               Group Key: aggdata."time"
+               ->  Append
+                     ->  Partial HashAggregate
+                           Output: _hyper_1_2_chunk."time", PARTIAL sum(_hyper_1_2_chunk.temp)
+                           Group Key: _hyper_1_2_chunk."time"
+                           ->  Seq Scan on _timescaledb_internal._hyper_1_2_chunk
+                                 Output: _hyper_1_2_chunk."time", _hyper_1_2_chunk.temp
+                     ->  Partial HashAggregate
+                           Output: _hyper_1_1_chunk."time", PARTIAL sum(_hyper_1_1_chunk.temp)
+                           Group Key: _hyper_1_1_chunk."time"
+                           ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
+                                 Output: _hyper_1_1_chunk."time", _hyper_1_1_chunk.temp
+
+select time, sum(temp) from aggdata group by time order by time desc limit 10;
+             time             | sum 
+------------------------------+-----
+ Fri Mar 01 01:00:00 2024 PST |   3
+ Mon Jan 01 02:00:00 2024 PST |   3
+ Mon Jan 01 01:00:00 2024 PST |   3
+
+--
+-- Test ordering on time (orderby), ASC as well as DESC with no segmentby
+--
+create table aggdata_timeorder (like aggdata);
+select create_hypertable('aggdata_timeorder', 'time', create_default_indexes=>false);
+       create_hypertable        
+--------------------------------
+ (2,public,aggdata_timeorder,t)
+
+insert into aggdata_timeorder select * from aggdata;
+select format('%I.%I', chunk_schema, chunk_name)::regclass as chunk
+from timescaledb_information.chunks
+where hypertable_name='aggdata_timeorder'
+limit 1 \gset
+alter table aggdata_timeorder set (timescaledb.compress_orderby='time', timescaledb.compress_segmentby='');
+alter table :chunk set access method hypercore;
+analyze aggdata_timeorder;
+set timescaledb.enable_vectorized_aggregation=true;
+explain (verbose, costs off)
+select time, sum(temp) from aggdata_timeorder group by time order by time limit 10;
+--- QUERY PLAN ---
+ Limit
+   Output: aggdata_timeorder."time", (sum(aggdata_timeorder.temp))
+   ->  Sort
+         Output: aggdata_timeorder."time", (sum(aggdata_timeorder.temp))
+         Sort Key: aggdata_timeorder."time"
+         ->  Finalize HashAggregate
+               Output: aggdata_timeorder."time", sum(aggdata_timeorder.temp)
+               Group Key: aggdata_timeorder."time"
+               ->  Append
+                     ->  Custom Scan (VectorAgg)
+                           Output: _hyper_2_3_chunk."time", (PARTIAL sum(_hyper_2_3_chunk.temp))
+                           Grouping Policy: hashed with single 8-byte key
+                           ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_2_3_chunk
+                                 Output: _hyper_2_3_chunk."time", _hyper_2_3_chunk.temp
+                     ->  Partial HashAggregate
+                           Output: _hyper_2_4_chunk."time", PARTIAL sum(_hyper_2_4_chunk.temp)
+                           Group Key: _hyper_2_4_chunk."time"
+                           ->  Seq Scan on _timescaledb_internal._hyper_2_4_chunk
+                                 Output: _hyper_2_4_chunk."time", _hyper_2_4_chunk.temp
+
+set timescaledb.debug_require_vector_agg to 'require';
+select time, sum(temp) from aggdata_timeorder group by time order by time limit 10;
+             time             | sum 
+------------------------------+-----
+ Mon Jan 01 01:00:00 2024 PST |   3
+ Mon Jan 01 02:00:00 2024 PST |   3
+ Fri Mar 01 01:00:00 2024 PST |   3
+
+explain (verbose, costs off)
+select time, sum(temp) from aggdata_timeorder group by time order by time desc limit 10;
+--- QUERY PLAN ---
+ Limit
+   Output: aggdata_timeorder."time", (sum(aggdata_timeorder.temp))
+   ->  Sort
+         Output: aggdata_timeorder."time", (sum(aggdata_timeorder.temp))
+         Sort Key: aggdata_timeorder."time" DESC
+         ->  Finalize HashAggregate
+               Output: aggdata_timeorder."time", sum(aggdata_timeorder.temp)
+               Group Key: aggdata_timeorder."time"
+               ->  Append
+                     ->  Partial HashAggregate
+                           Output: _hyper_2_4_chunk."time", PARTIAL sum(_hyper_2_4_chunk.temp)
+                           Group Key: _hyper_2_4_chunk."time"
+                           ->  Seq Scan on _timescaledb_internal._hyper_2_4_chunk
+                                 Output: _hyper_2_4_chunk."time", _hyper_2_4_chunk.temp
+                     ->  Custom Scan (VectorAgg)
+                           Output: _hyper_2_3_chunk."time", (PARTIAL sum(_hyper_2_3_chunk.temp))
+                           Grouping Policy: hashed with single 8-byte key
+                           ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_2_3_chunk
+                                 Output: _hyper_2_3_chunk."time", _hyper_2_3_chunk.temp
+
+select time, sum(temp) from aggdata_timeorder group by time order by time desc limit 10;
+             time             | sum 
+------------------------------+-----
+ Fri Mar 01 01:00:00 2024 PST |   3
+ Mon Jan 01 02:00:00 2024 PST |   3
+ Mon Jan 01 01:00:00 2024 PST |   3
+
+--
+-- Test non-vectorizable quals that VectorAgg evaluates on top of the
+-- Hypercore scan. The quals filter out entire batches, including the
+-- non-compressed row, and reference columns that are not otherwise
+-- referenced by the query.
+--
+reset timescaledb.debug_require_vector_agg;
+select format('%I.%I', chunk_schema, chunk_name)::regclass as aggchunk
+from timescaledb_information.chunks
+where hypertable_name='aggdata'
+order by range_start
+limit 1 \gset
+set timescaledb.enable_vectorized_aggregation=true;
+explain (verbose, costs off)
+select count(*), sum(location) from :aggchunk where location * 2 > 2;
+--- QUERY PLAN ---
+ Finalize Aggregate
+   Output: count(*), sum(location)
+   ->  Custom Scan (VectorAgg)
+         Output: (PARTIAL count(*)), (PARTIAL sum(location))
+         Grouping Policy: all compressed batches
+         ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
+               Output: location
+
+set timescaledb.debug_require_vector_agg to 'require';
+select count(*), sum(location) from :aggchunk where location * 2 > 2;
+ count | sum 
+-------+-----
+     1 |   3
+
+select count(*) from :aggchunk where temp * 2 > 1;
+ count 
+-------
+     3
+
+select count(*) from :aggchunk where temp * 2 > 100;
+ count 
+-------
+     0
+
+set timescaledb.enable_vectorized_aggregation=false;
+reset timescaledb.debug_require_vector_agg;
+select count(*), sum(location) from :aggchunk where location * 2 > 2;
+ count | sum 
+-------+-----
+     1 |   3
+
+select count(*) from :aggchunk where temp * 2 > 1;
+ count 
+-------
+     3
+
+select count(*) from :aggchunk where temp * 2 > 100;
+ count 
+-------
+     0
+

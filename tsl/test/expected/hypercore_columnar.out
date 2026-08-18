@@ -132,16 +132,13 @@ where lhs.metric_id is null or rhs.metric_id is null;
 select explain_analyze_anonymize(format($$
        select count(*) from %s where humidity > 110
 $$, :'chunk'));
-                          explain_analyze_anonymize                           
-------------------------------------------------------------------------------
- Aggregate (actual rows=1.00 loops=1)
-   Buffers: shared hit=2
-   ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=0.00 loops=1)
-         Vectorized Filter: (humidity > '110'::double precision)
-         Rows Removed by Filter: 204
-         Buffers: shared hit=2
- Planning:
-   Buffers: shared hit=19
+                            explain_analyze_anonymize                            
+---------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=N loops=N)
+   ->  Custom Scan (VectorAgg) (actual rows=N loops=N)
+         ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=N loops=N)
+               Vectorized Filter: (humidity > '110'::double precision)
+               Rows Removed by Filter: 204
  Array: cache misses=N, decompress count=N calls=N
 
 select count(*) from :chunk where humidity > 110;
@@ -154,16 +151,13 @@ select count(*) from :chunk where humidity > 110;
 select explain_analyze_anonymize(format($$
        select count(*) from %s where humidity > 50
 $$, :'chunk'));
-                           explain_analyze_anonymize                            
---------------------------------------------------------------------------------
- Aggregate (actual rows=1.00 loops=1)
-   Buffers: shared hit=2
-   ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=117.00 loops=1)
-         Vectorized Filter: (humidity > '50'::double precision)
-         Rows Removed by Filter: 87
-         Buffers: shared hit=2
- Planning:
-   Buffers: shared hit=16
+                            explain_analyze_anonymize                            
+---------------------------------------------------------------------------------
+ Finalize Aggregate (actual rows=N loops=N)
+   ->  Custom Scan (VectorAgg) (actual rows=N loops=N)
+         ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=N loops=N)
+               Vectorized Filter: (humidity > '50'::double precision)
+               Rows Removed by Filter: 17
  Array: cache misses=N, decompress count=N calls=N
 
 select lhs.count, rhs.count

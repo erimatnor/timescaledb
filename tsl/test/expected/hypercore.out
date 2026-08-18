@@ -112,11 +112,14 @@ EXPLAIN (verbose, costs off)
 SELECT count(*) FROM :chunk
 WHERE time = '2022-06-01'::timestamptz;
 --- QUERY PLAN ---
- Aggregate
+ Finalize Aggregate
    Output: count(*)
-   ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
-         Scankey: (_hyper_1_1_chunk."time" = 'Wed Jun 01 00:00:00 2022 PDT'::timestamp with time zone)
-         Vectorized Filter: (_hyper_1_1_chunk."time" = 'Wed Jun 01 00:00:00 2022 PDT'::timestamp with time zone)
+   ->  Custom Scan (VectorAgg)
+         Output: (PARTIAL count(*))
+         Grouping Policy: all compressed batches
+         ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
+               Scankey: (_hyper_1_1_chunk."time" = 'Wed Jun 01 00:00:00 2022 PDT'::timestamp with time zone)
+               Vectorized Filter: (_hyper_1_1_chunk."time" = 'Wed Jun 01 00:00:00 2022 PDT'::timestamp with time zone)
 
 SELECT count(*) FROM :chunk
 WHERE time = '2022-06-01'::timestamptz;
