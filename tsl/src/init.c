@@ -46,6 +46,7 @@
 #include "hypercore/attr_capture.h"
 #include "hypercore/hypercore_handler.h"
 #include "hypercore/hypercore_proxy.h"
+#include "hypercore/zonemap.h"
 #include "hypertable.h"
 #include "license_guc.h"
 #include "nodes/arrow_scan/arrow_scan.h"
@@ -210,6 +211,7 @@ CrossModuleFunctions tsl_cm_functions = {
 		tsl_get_compressed_chunk_index_for_recompression,
 	.hypercore_handler = hypercore_handler,
 	.hypercore_proxy_handler = hypercore_proxy_handler,
+	.zonemap_handler = ts_zonemap_handler,
 	.is_compressed_tid = tsl_is_compressed_tid,
 	.hypercore_decompress_update_segment = hypercore_decompress_update_segment,
 

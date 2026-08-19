@@ -123,16 +123,28 @@ DO $$
 BEGIN
   IF EXISTS (SELECT FROM pg_catalog.pg_class c
              JOIN pg_catalog.pg_am am ON c.relam = am.oid
-             WHERE am.amname IN ('hypercore', 'hypercore_proxy')) THEN
+             WHERE am.amname IN ('hypercore', 'hypercore_proxy', 'zonemap')) THEN
     RAISE EXCEPTION 'cannot downgrade while relations use the hypercore access method'
       USING HINT = 'Convert all tables to the heap access method and drop hypercore indexes before downgrading.';
   END IF;
 END
 $$;
 
+DROP OPERATOR CLASS IF EXISTS int2_ops USING zonemap;
+DROP OPERATOR CLASS IF EXISTS int4_ops USING zonemap;
+DROP OPERATOR CLASS IF EXISTS int8_ops USING zonemap;
+DROP OPERATOR CLASS IF EXISTS float4_ops USING zonemap;
+DROP OPERATOR CLASS IF EXISTS float8_ops USING zonemap;
+DROP OPERATOR CLASS IF EXISTS timestamptz_ops USING zonemap;
+DROP OPERATOR CLASS IF EXISTS timestamp_ops USING zonemap;
+DROP OPERATOR CLASS IF EXISTS bool_ops USING zonemap;
+DROP OPERATOR CLASS IF EXISTS date_ops USING zonemap;
+DROP OPERATOR CLASS IF EXISTS uuid_ops USING zonemap;
 DROP OPERATOR CLASS IF EXISTS int4_ops USING hypercore_proxy;
+DROP ACCESS METHOD IF EXISTS zonemap;
 DROP ACCESS METHOD IF EXISTS hypercore_proxy;
 DROP ACCESS METHOD IF EXISTS hypercore;
+DROP FUNCTION IF EXISTS ts_zonemap_handler(internal);
 DROP FUNCTION IF EXISTS ts_hypercore_proxy_handler(internal);
 DROP FUNCTION IF EXISTS ts_hypercore_handler(internal);
 DROP FUNCTION IF EXISTS _timescaledb_debug.is_compressed_tid(tid);

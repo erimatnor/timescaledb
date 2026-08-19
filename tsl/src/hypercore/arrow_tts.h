@@ -77,6 +77,7 @@ typedef struct ArrowTupleTableSlot
 	bool *segmentby_attrs;
 	bool *valid_attrs;		 /* Per-column validity up to "tts_nvalid" */
 	Bitmapset *index_attrs;	 /* Columns in index during index scan */
+	bool index_is_segment;	 /* Index entries reference whole segments (e.g., zonemap) */
 	int16 *attrs_offset_map; /* Offset number mappings between the
 							  * non-compressed and compressed
 							  * relation */
@@ -90,12 +91,27 @@ typedef struct ArrowTupleTableSlot
 									  * filtering over arrow_array. NULL if
 									  * no filtering has been applied. */
 
-	/* Struct to hold values for one column. Necessary for compatibility with
-	 * vector aggs. */
-	struct CompressedColumnValues ccvalues;
+	/*
+	 * Per-column values for vector aggs, allocated lazily on first use and
+	 * freed when the slot is freed. One CompressedColumnValues per column,
+	 * so multiple columns can be read without overwriting each other.
+	 */
+	struct CompressedColumnValues *ccvalues;
+
+	/*
+	 * Cached HypercoreInfo for the relation being scanned, resolved lazily
+	 * from tts_tableOid. The pointer is stable for the duration of a scan
+	 * (the scan holds the relcache entry open and no DDL can happen).
+	 */
+	struct HypercoreInfo *hcinfo;
 } ArrowTupleTableSlot;
 
+struct HypercoreInfo;
+
 extern const TupleTableSlotOps TTSOpsArrowTuple;
+
+extern void arrow_slot_get_column_minmax(TupleTableSlot *slot, AttrNumber attno, Datum *minval,
+										  Datum *maxval, bool *isnull);
 
 extern const int16 *arrow_slot_get_attribute_offset_map_slow(TupleTableSlot *slot);
 
@@ -427,5 +443,6 @@ extern const ArrowArray *arrow_slot_get_array(TupleTableSlot *slot, AttrNumber a
 extern bool is_compressed_col(const TupleDesc tupdesc, AttrNumber attno);
 extern void arrow_slot_set_referenced_attrs(TupleTableSlot *slot, Bitmapset *attrs);
 extern void arrow_slot_set_index_attrs(TupleTableSlot *slot, Bitmapset *attrs);
+extern void arrow_slot_set_index_is_segment(TupleTableSlot *slot, bool is_segment);
 
 extern Datum tsl_is_compressed_tid(PG_FUNCTION_ARGS);

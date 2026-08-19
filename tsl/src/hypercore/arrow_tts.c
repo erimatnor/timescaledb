@@ -96,6 +96,7 @@ tts_arrow_init(TupleTableSlot *slot)
 	aslot->total_row_count = 0;
 	aslot->referenced_attrs = NULL;
 	aslot->arrow_qual_result = NULL;
+	aslot->hcinfo = NULL;
 
 	/*
 	 * Set up child slots, one for the non-compressed relation and one for the
@@ -842,6 +843,209 @@ tts_arrow_copy_minimal_tuple(TupleTableSlot *slot
 	return tuple;
 }
 
+/*
+ * Compute min/max over an arrow array of batch values. Returns allnull=true
+ * if the array has no non-NULL values.
+ *
+ * The per-type loops are deliberately simple so the compiler can
+ * auto-vectorize them. NaN follows PostgreSQL semantics: it is greater than
+ * any non-NaN value.
+ */
+static void
+arrow_column_minmax(const ArrowArray *arr, Oid typid, Datum *minval, Datum *maxval, bool *allnull)
+{
+	const uint64 *validity = (const uint64 *) arr->buffers[0];
+	const int n = arr->length;
+	const int16 typlen = get_typlen(typid);
+	bool found = false;
+	Datum minv = 0, maxv = 0;
+
+#define ARROW_MINMAX_LOOP(CTYPE, GETDATUM, IS_FLOAT)                                               \
+	do                                                                                             \
+	{                                                                                              \
+		CTYPE mn = 0, mx = 0;                                                                      \
+		bool has_nan = false;                                                                      \
+		for (int i = 0; i < n; i++)                                                                \
+		{                                                                                          \
+			if (!arrow_row_is_valid(validity, i))                                                  \
+				continue;                                                                          \
+			const CTYPE v = ((const CTYPE *) arr->buffers[1])[i];                                  \
+			if (IS_FLOAT && isnan((double) v))                                                     \
+			{                                                                                      \
+				has_nan = true;                                                                    \
+				continue;                                                                          \
+			}                                                                                      \
+			if (!found)                                                                            \
+			{                                                                                      \
+				mn = mx = v;                                                                       \
+				found = true;                                                                      \
+			}                                                                                      \
+			else                                                                                   \
+			{                                                                                      \
+				mn = v < mn ? v : mn;                                                              \
+				mx = v > mx ? v : mx;                                                              \
+			}                                                                                      \
+		}                                                                                          \
+		if (found)                                                                                 \
+		{                                                                                          \
+			minv = GETDATUM(mn);                                                                   \
+			maxv = GETDATUM(mx);                                                                   \
+		}                                                                                          \
+		if (has_nan)                                                                               \
+		{ /* NaN sorts above all non-NaN values */                                                 \
+			maxv = GETDATUM((CTYPE) NAN);                                                          \
+			if (!found)                                                                            \
+				minv = GETDATUM((CTYPE) NAN);                                                      \
+			found = true;                                                                          \
+		}                                                                                          \
+	} while (0)
+
+	switch (typlen)
+	{
+		case 1:
+			ARROW_MINMAX_LOOP(uint8, BoolGetDatum, false);
+			break;
+		case 2:
+			ARROW_MINMAX_LOOP(int16, Int16GetDatum, false);
+			break;
+		case 4:
+			if (typid == FLOAT4OID)
+			{
+				ARROW_MINMAX_LOOP(float4, Float4GetDatum, true);
+			}
+			else
+			{
+				ARROW_MINMAX_LOOP(int32, Int32GetDatum, false);
+			}
+			break;
+		case 8:
+			if (typid == FLOAT8OID)
+			{
+				ARROW_MINMAX_LOOP(float8, Float8GetDatum, true);
+			}
+			else
+			{
+				ARROW_MINMAX_LOOP(int64, Int64GetDatum, false);
+			}
+			break;
+		case 16:
+		{
+			/* 16-byte values (e.g., UUID): lexicographic comparison */
+			const char *values = (const char *) arr->buffers[1];
+
+			for (int i = 0; i < n; i++)
+			{
+				if (!arrow_row_is_valid(validity, i))
+				{
+					continue;
+				}
+				const char *v = values + i * 16;
+				if (!found)
+				{
+					minv = maxv = PointerGetDatum(v);
+					found = true;
+				}
+				else
+				{
+					if (memcmp(v, DatumGetPointer(minv), 16) < 0)
+					{
+						minv = PointerGetDatum(v);
+					}
+					if (memcmp(v, DatumGetPointer(maxv), 16) > 0)
+					{
+						maxv = PointerGetDatum(v);
+					}
+				}
+			}
+			break;
+		}
+		default:
+			elog(ERROR, "unsupported value length %d for arrow min/max", typlen);
+	}
+
+#undef ARROW_MINMAX_LOOP
+
+	*allnull = !found;
+	*minval = minv;
+	*maxval = maxv;
+}
+
+/*
+ * Get the (min, max) value range for a column of the compressed batch
+ * backing the arrow slot.
+ *
+ * For segmentby columns, the (single) segment value is returned as both min
+ * and max. For orderby columns, the segment's min/max sparse-index metadata
+ * is used. For other columns, the batch's values are decompressed (via the
+ * arrow cache) and min/max is computed from them.
+ *
+ * Returns the value range in minval/maxval, and sets isnull if the column
+ * has no non-NULL values in the batch.
+ */
+void
+arrow_slot_get_column_minmax(TupleTableSlot *slot, AttrNumber attno, Datum *minval, Datum *maxval,
+							 bool *isnull)
+{
+	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
+
+	Assert(TTS_IS_ARROWTUPLE(slot));
+	Assert(arrow_slot_is_compressed(slot));
+
+	/*
+	 * Resolve HypercoreInfo lazily. The pointer is stable for the duration
+	 * of the scan since the scan holds the relation (and its relcache entry)
+	 * open.
+	 */
+	if (aslot->hcinfo == NULL)
+	{
+		if (!OidIsValid(slot->tts_tableOid))
+		{
+			elog(ERROR, "cannot get column metadata without a relation");
+		}
+
+		Relation rel = RelationIdGetRelation(slot->tts_tableOid);
+
+		Assert(rel != NULL && REL_IS_HYPERCORE(rel));
+		aslot->hcinfo = RelationGetHypercoreInfo(rel);
+		RelationClose(rel);
+	}
+
+	const HypercoreInfo *hcinfo = aslot->hcinfo;
+
+	Assert(attno > 0 && attno <= hcinfo->num_columns);
+
+	const ColumnCompressionSettings *column = &hcinfo->columns[AttrNumberGetAttrOffset(attno)];
+	TupleTableSlot *cslot = aslot->compressed_slot;
+
+	Assert(cslot != NULL && !TTS_EMPTY(cslot));
+
+	if (column->is_segmentby)
+	{
+		/* Segmentby columns have the same value for the whole segment */
+		*minval = *maxval = slot_getattr(cslot, column->cattnum, isnull);
+		return;
+	}
+
+	if (hypercore_column_has_minmax(column))
+	{
+		bool maxnull;
+
+		*minval = slot_getattr(cslot, column->cattnum_min, isnull);
+		*maxval = slot_getattr(cslot, column->cattnum_max, &maxnull);
+		*isnull = *isnull || maxnull;
+		return;
+	}
+
+	/*
+	 * No segment metadata for this column (it is neither segmentby nor
+	 * orderby): fall back to decompressing the batch's values and computing
+	 * min/max.
+	 */
+	const ArrowArray *arr = arrow_slot_get_array(slot, attno);
+
+	arrow_column_minmax(arr, column->typid, minval, maxval, isnull);
+}
+
 const ArrowArray *
 arrow_slot_get_array(TupleTableSlot *slot, AttrNumber attno)
 {
@@ -902,6 +1106,13 @@ arrow_slot_set_referenced_attrs(TupleTableSlot *slot, Bitmapset *attrs)
 			aslot->referenced_attrs[i] = bms_is_member(AttrOffsetGetAttrNumber(i), attrs);
 		}
 	}
+}
+
+void
+arrow_slot_set_index_is_segment(TupleTableSlot *slot, bool is_segment)
+{
+	Assert(TTS_IS_ARROWTUPLE(slot));
+	((ArrowTupleTableSlot *) slot)->index_is_segment = is_segment;
 }
 
 void

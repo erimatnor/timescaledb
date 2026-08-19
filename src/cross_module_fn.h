@@ -191,6 +191,7 @@ typedef struct CrossModuleFunctions
 
 	PGFunction hypercore_handler;
 	PGFunction hypercore_proxy_handler;
+	PGFunction zonemap_handler;
 	PGFunction is_compressed_tid;
 	int (*hypercore_decompress_update_segment)(Relation relation, const ItemPointer ctid,
 											   TupleTableSlot *slot, Snapshot snapshot,

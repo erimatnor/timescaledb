@@ -115,7 +115,16 @@ vector_slot_get_compressed_column_values(TupleTableSlot *slot, const AttrNumber 
 	{
 		ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
 		const ArrowArray *arrow = arrow_slot_get_array(slot, attnum);
-		CompressedColumnValues *values = &aslot->ccvalues;
+
+		/* Allocate the per-column ccvalues array lazily on first use. */
+		if (aslot->ccvalues == NULL)
+		{
+			aslot->ccvalues = MemoryContextAllocZero(slot->tts_mcxt,
+													 sizeof(CompressedColumnValues) *
+														 slot->tts_tupleDescriptor->natts);
+		}
+
+		CompressedColumnValues *values = &aslot->ccvalues[offset];
 		int16 attlen = TupleDescAttr(slot->tts_tupleDescriptor, offset)->attlen;
 
 		MemSet(values, 0, sizeof(CompressedColumnValues));

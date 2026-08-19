@@ -69,6 +69,7 @@
 #include "extension.h"
 #include "guc.h"
 #include "hypercore_handler.h"
+#include "zonemap.h"
 #include "relstats.h"
 #include "trigger.h"
 #include "ts_catalog/array_utils.h"
@@ -1198,6 +1199,17 @@ is_segmentby_index_scan(IndexFetchComprData *cscan, TupleTableSlot *slot)
 		ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
 		const HypercoreInfo *hcinfo = RelationGetHypercoreInfo(cscan->h_base.rel);
 		int16 attno = -1;
+
+		/*
+		 * Some indexes (e.g., zonemap) reference whole segments regardless of
+		 * the columns they cover. Such indexes are marked as segment indexes
+		 * when the scan starts.
+		 */
+		if (aslot->index_is_segment)
+		{
+			cscan->segindex = SEGMENTBY_INDEX_TRUE;
+			return true;
+		}
 
 		if (bms_is_empty(aslot->index_attrs))
 		{
@@ -4035,6 +4047,18 @@ convert_index_only_scans(Relation rel, List *pathlist)
 			IndexPath *ipath = (IndexPath *) path;
 			Relation irel = relation_open(ipath->indexinfo->indexoid, AccessShareLock);
 			const int2vector *indkeys = &irel->rd_index->indkey;
+
+			/*
+			 * A zonemap index stores one entry per segment (or rowstore row),
+			 * not one per row, so it cannot satisfy index-only scans. Treat
+			 * it like a segmentby index.
+			 */
+			if (ts_is_zonemap_am(irel->rd_rel->relam))
+			{
+				path->pathtype = T_IndexScan;
+				relation_close(irel, AccessShareLock);
+				continue;
+			}
 
 			for (int i = 0; i < indkeys->dim1; i++)
 			{

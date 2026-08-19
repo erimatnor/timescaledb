@@ -5,7 +5,7 @@
 show timescaledb.hypercore_indexam_whitelist;
  timescaledb.hypercore_indexam_whitelist 
 -----------------------------------------
- btree, hash
+ btree, hash, zonemap
 
 -- We need this to be able to create an index for a chunk as a default
 -- user.

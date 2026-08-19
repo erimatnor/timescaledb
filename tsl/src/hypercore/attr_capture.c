@@ -18,6 +18,7 @@
 
 #include "arrow_tts.h"
 #include "attr_capture.h"
+#include "hypercore/zonemap.h"
 #include <utils.h>
 
 struct CaptureAttributesContext
@@ -141,6 +142,14 @@ capture_index_attributes(ScanState *state, Relation indexrel)
 	}
 
 	arrow_slot_set_index_attrs(state->ss_ScanTupleSlot, attrs);
+
+	/*
+	 * Zonemap indexes reference whole segments (and rowstore rows) regardless
+	 * of which columns they cover, so mark them as segment indexes to enable
+	 * segment unwrapping during index scans.
+	 */
+	if (ts_is_zonemap_am(indexrel->rd_rel->relam))
+		arrow_slot_set_index_is_segment(state->ss_ScanTupleSlot, true);
 }
 
 static void
@@ -153,6 +162,18 @@ collect_refs_and_targets(ScanState *state, struct CaptureAttributesContext *cont
 
 	collect_references(state->ps.plan->qual, context);
 	collect_targets(state->ps.plan->targetlist, context);
+
+	/*
+	 * For index scans, the rechecked index quals are stored in indexqualorig
+	 * rather than plan->qual, so collect any attributes referenced there as
+	 * well. Otherwise, a rechecked qual on a column that is not otherwise
+	 * referenced would read a stale (never decompressed) value.
+	 */
+	if (IsA(state->ps.plan, IndexScan))
+	{
+		IndexScan *iscan = castNode(IndexScan, state->ps.plan);
+		collect_references(iscan->indexqualorig, context);
+	}
 
 	/* For custom scan nodes, qualifiers are removed and stored into
 	 * custom_exprs when setting up the custom scan node, so we include any

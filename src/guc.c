@@ -1807,7 +1807,7 @@ _guc_init(void)
 							   gettext_noop(
 								   "List of index access method names supported by hypercore."),
 							   /* valueAddr= */ &ts_guc_hypercore_indexam_whitelist,
-							   /* bootValue= */ "btree, hash",
+							   /* bootValue= */ "btree, hash, zonemap",
 							   PGC_USERSET,
 							   GUC_LIST_INPUT,
 							   NULL,

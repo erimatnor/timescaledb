@@ -25,7 +25,7 @@ test_rescan_hypercore(Oid relid)
 	Relation rel = table_open(relid, AccessShareLock);
 	TupleTableSlot *slot = table_slot_create(rel, NULL);
 	TableScanDesc scan;
-	Snapshot snapshot = GetTransactionSnapshot();
+	Snapshot snapshot = RegisterSnapshot(GetTransactionSnapshot());
 	unsigned int compressed_tuple_count = 0;
 	unsigned int noncompressed_tuple_count = 0;
 	unsigned int prev_noncompressed_tuple_count = 0;
@@ -100,6 +100,7 @@ test_rescan_hypercore(Oid relid)
 	TestAssertTrue(compressed_tuple_count > 0);
 
 	table_endscan(scan);
+	UnregisterSnapshot(snapshot);
 	table_close(rel, NoLock);
 	ExecDropSingleTupleTableSlot(slot);
 }

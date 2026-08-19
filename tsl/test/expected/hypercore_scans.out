@@ -80,452 +80,310 @@ explain (analyze, costs off, timing off, summary off, decopress_cache_stats)
 select * from :chunk where device between 5 and 10;
 ERROR:  unrecognized EXPLAIN option "decopress_cache_stats" at character 55
 \set ON_ERROR_STOP 1
-explain (analyze, costs off, timing off, summary off, decompress_cache_stats)
+explain (analyze, buffers off, costs off, timing off, summary off, decompress_cache_stats)
 select time, temp + humidity from readings where device between 5 and 10 and humidity > 5;
 --- QUERY PLAN ---
  Result (actual rows=1624.00 loops=1)
-   Buffers: shared hit=385
    ->  Append (actual rows=1624.00 loops=1)
-         Buffers: shared hit=385
-         ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk (actual rows=34.00 loops=1)
-               Scankey: ((device >= 5) AND (device <= 10))
-               Vectorized Filter: (humidity > '5'::double precision)
+         ->  Index Scan using _hyper_1_1_chunk_readings_device_idx on _hyper_1_1_chunk (actual rows=34.00 loops=1)
+               Index Cond: ((device >= 5) AND (device <= 10))
+               Filter: (humidity > '5'::double precision)
                Rows Removed by Filter: 1
-               Buffers: shared hit=3
          ->  Index Scan using _hyper_1_2_chunk_readings_device_idx on _hyper_1_2_chunk (actual rows=404.00 loops=1)
                Index Cond: ((device >= 5) AND (device <= 10))
                Filter: (humidity > '5'::double precision)
                Rows Removed by Filter: 17
-               Buffers: shared hit=91
          ->  Index Scan using _hyper_1_3_chunk_readings_device_idx on _hyper_1_3_chunk (actual rows=380.00 loops=1)
                Index Cond: ((device >= 5) AND (device <= 10))
                Filter: (humidity > '5'::double precision)
                Rows Removed by Filter: 23
-               Buffers: shared hit=92
          ->  Index Scan using _hyper_1_4_chunk_readings_device_idx on _hyper_1_4_chunk (actual rows=359.00 loops=1)
                Index Cond: ((device >= 5) AND (device <= 10))
                Filter: (humidity > '5'::double precision)
                Rows Removed by Filter: 18
-               Buffers: shared hit=90
          ->  Index Scan using _hyper_1_5_chunk_readings_device_idx on _hyper_1_5_chunk (actual rows=379.00 loops=1)
                Index Cond: ((device >= 5) AND (device <= 10))
                Filter: (humidity > '5'::double precision)
                Rows Removed by Filter: 16
-               Buffers: shared hit=90
          ->  Index Scan using _hyper_1_6_chunk_readings_device_idx on _hyper_1_6_chunk (actual rows=68.00 loops=1)
                Index Cond: ((device >= 5) AND (device <= 10))
                Filter: (humidity > '5'::double precision)
                Rows Removed by Filter: 6
-               Buffers: shared hit=19
- Planning:
-   Buffers: shared hit=185
- Array: cache misses=6, decompress count=18 calls=102
+ Array: cache misses=6, decompress count=18 calls=105
 
 -- Testing JSON format to make sure it works and to get coverage for
 -- those parts of the code.
-explain (analyze, costs off, timing off, summary off, decompress_cache_stats, format json)
+explain (analyze, buffers off, costs off, timing off, summary off, decompress_cache_stats, format json)
 select time, temp + humidity from readings where device between 5 and 10 and humidity > 5;
 --- QUERY PLAN ---
- [                                                                       +
-   {                                                                     +
-     "Plan": {                                                           +
-       "Node Type": "Result",                                            +
-       "Parallel Aware": false,                                          +
-       "Async Capable": false,                                           +
-       "Actual Rows": 1624.00,                                           +
-       "Actual Loops": 1,                                                +
-       "Disabled": false,                                                +
-       "Shared Hit Blocks": 385,                                         +
-       "Shared Read Blocks": 0,                                          +
-       "Shared Dirtied Blocks": 0,                                       +
-       "Shared Written Blocks": 0,                                       +
-       "Local Hit Blocks": 0,                                            +
-       "Local Read Blocks": 0,                                           +
-       "Local Dirtied Blocks": 0,                                        +
-       "Local Written Blocks": 0,                                        +
-       "Temp Read Blocks": 0,                                            +
-       "Temp Written Blocks": 0,                                         +
-       "Plans": [                                                        +
-         {                                                               +
-           "Node Type": "Append",                                        +
-           "Parent Relationship": "Outer",                               +
-           "Parallel Aware": false,                                      +
-           "Async Capable": false,                                       +
-           "Actual Rows": 1624.00,                                       +
-           "Actual Loops": 1,                                            +
-           "Disabled": false,                                            +
-           "Shared Hit Blocks": 385,                                     +
-           "Shared Read Blocks": 0,                                      +
-           "Shared Dirtied Blocks": 0,                                   +
-           "Shared Written Blocks": 0,                                   +
-           "Local Hit Blocks": 0,                                        +
-           "Local Read Blocks": 0,                                       +
-           "Local Dirtied Blocks": 0,                                    +
-           "Local Written Blocks": 0,                                    +
-           "Temp Read Blocks": 0,                                        +
-           "Temp Written Blocks": 0,                                     +
-           "Subplans Removed": 0,                                        +
-           "Plans": [                                                    +
-             {                                                           +
-               "Node Type": "Custom Scan",                               +
-               "Parent Relationship": "Member",                          +
-               "Custom Plan Provider": "ArrowScan",                      +
-               "Parallel Aware": false,                                  +
-               "Async Capable": false,                                   +
-               "Relation Name": "_hyper_1_1_chunk",                      +
-               "Alias": "_hyper_1_1_chunk",                              +
-               "Actual Rows": 34.00,                                     +
-               "Actual Loops": 1,                                        +
-               "Disabled": false,                                        +
-               "Scankey": "((device >= 5) AND (device <= 10))",          +
-               "Vectorized Filter": "(humidity > '5'::double precision)",+
-               "Rows Removed by Filter": 1,                              +
-               "Shared Hit Blocks": 3,                                   +
-               "Shared Read Blocks": 0,                                  +
-               "Shared Dirtied Blocks": 0,                               +
-               "Shared Written Blocks": 0,                               +
-               "Local Hit Blocks": 0,                                    +
-               "Local Read Blocks": 0,                                   +
-               "Local Dirtied Blocks": 0,                                +
-               "Local Written Blocks": 0,                                +
-               "Temp Read Blocks": 0,                                    +
-               "Temp Written Blocks": 0                                  +
-             },                                                          +
-             {                                                           +
-               "Node Type": "Index Scan",                                +
-               "Parent Relationship": "Member",                          +
-               "Parallel Aware": false,                                  +
-               "Async Capable": false,                                   +
-               "Scan Direction": "Forward",                              +
-               "Index Name": "_hyper_1_2_chunk_readings_device_idx",     +
-               "Relation Name": "_hyper_1_2_chunk",                      +
-               "Alias": "_hyper_1_2_chunk",                              +
-               "Actual Rows": 404.00,                                    +
-               "Actual Loops": 1,                                        +
-               "Disabled": false,                                        +
-               "Index Cond": "((device >= 5) AND (device <= 10))",       +
-               "Rows Removed by Index Recheck": 0,                       +
-               "Filter": "(humidity > '5'::double precision)",           +
-               "Rows Removed by Filter": 17,                             +
-               "Index Searches": 1,                                      +
-               "Shared Hit Blocks": 91,                                  +
-               "Shared Read Blocks": 0,                                  +
-               "Shared Dirtied Blocks": 0,                               +
-               "Shared Written Blocks": 0,                               +
-               "Local Hit Blocks": 0,                                    +
-               "Local Read Blocks": 0,                                   +
-               "Local Dirtied Blocks": 0,                                +
-               "Local Written Blocks": 0,                                +
-               "Temp Read Blocks": 0,                                    +
-               "Temp Written Blocks": 0                                  +
-             },                                                          +
-             {                                                           +
-               "Node Type": "Index Scan",                                +
-               "Parent Relationship": "Member",                          +
-               "Parallel Aware": false,                                  +
-               "Async Capable": false,                                   +
-               "Scan Direction": "Forward",                              +
-               "Index Name": "_hyper_1_3_chunk_readings_device_idx",     +
-               "Relation Name": "_hyper_1_3_chunk",                      +
-               "Alias": "_hyper_1_3_chunk",                              +
-               "Actual Rows": 380.00,                                    +
-               "Actual Loops": 1,                                        +
-               "Disabled": false,                                        +
-               "Index Cond": "((device >= 5) AND (device <= 10))",       +
-               "Rows Removed by Index Recheck": 0,                       +
-               "Filter": "(humidity > '5'::double precision)",           +
-               "Rows Removed by Filter": 23,                             +
-               "Index Searches": 1,                                      +
-               "Shared Hit Blocks": 92,                                  +
-               "Shared Read Blocks": 0,                                  +
-               "Shared Dirtied Blocks": 0,                               +
-               "Shared Written Blocks": 0,                               +
-               "Local Hit Blocks": 0,                                    +
-               "Local Read Blocks": 0,                                   +
-               "Local Dirtied Blocks": 0,                                +
-               "Local Written Blocks": 0,                                +
-               "Temp Read Blocks": 0,                                    +
-               "Temp Written Blocks": 0                                  +
-             },                                                          +
-             {                                                           +
-               "Node Type": "Index Scan",                                +
-               "Parent Relationship": "Member",                          +
-               "Parallel Aware": false,                                  +
-               "Async Capable": false,                                   +
-               "Scan Direction": "Forward",                              +
-               "Index Name": "_hyper_1_4_chunk_readings_device_idx",     +
-               "Relation Name": "_hyper_1_4_chunk",                      +
-               "Alias": "_hyper_1_4_chunk",                              +
-               "Actual Rows": 359.00,                                    +
-               "Actual Loops": 1,                                        +
-               "Disabled": false,                                        +
-               "Index Cond": "((device >= 5) AND (device <= 10))",       +
-               "Rows Removed by Index Recheck": 0,                       +
-               "Filter": "(humidity > '5'::double precision)",           +
-               "Rows Removed by Filter": 18,                             +
-               "Index Searches": 1,                                      +
-               "Shared Hit Blocks": 90,                                  +
-               "Shared Read Blocks": 0,                                  +
-               "Shared Dirtied Blocks": 0,                               +
-               "Shared Written Blocks": 0,                               +
-               "Local Hit Blocks": 0,                                    +
-               "Local Read Blocks": 0,                                   +
-               "Local Dirtied Blocks": 0,                                +
-               "Local Written Blocks": 0,                                +
-               "Temp Read Blocks": 0,                                    +
-               "Temp Written Blocks": 0                                  +
-             },                                                          +
-             {                                                           +
-               "Node Type": "Index Scan",                                +
-               "Parent Relationship": "Member",                          +
-               "Parallel Aware": false,                                  +
-               "Async Capable": false,                                   +
-               "Scan Direction": "Forward",                              +
-               "Index Name": "_hyper_1_5_chunk_readings_device_idx",     +
-               "Relation Name": "_hyper_1_5_chunk",                      +
-               "Alias": "_hyper_1_5_chunk",                              +
-               "Actual Rows": 379.00,                                    +
-               "Actual Loops": 1,                                        +
-               "Disabled": false,                                        +
-               "Index Cond": "((device >= 5) AND (device <= 10))",       +
-               "Rows Removed by Index Recheck": 0,                       +
-               "Filter": "(humidity > '5'::double precision)",           +
-               "Rows Removed by Filter": 16,                             +
-               "Index Searches": 1,                                      +
-               "Shared Hit Blocks": 90,                                  +
-               "Shared Read Blocks": 0,                                  +
-               "Shared Dirtied Blocks": 0,                               +
-               "Shared Written Blocks": 0,                               +
-               "Local Hit Blocks": 0,                                    +
-               "Local Read Blocks": 0,                                   +
-               "Local Dirtied Blocks": 0,                                +
-               "Local Written Blocks": 0,                                +
-               "Temp Read Blocks": 0,                                    +
-               "Temp Written Blocks": 0                                  +
-             },                                                          +
-             {                                                           +
-               "Node Type": "Index Scan",                                +
-               "Parent Relationship": "Member",                          +
-               "Parallel Aware": false,                                  +
-               "Async Capable": false,                                   +
-               "Scan Direction": "Forward",                              +
-               "Index Name": "_hyper_1_6_chunk_readings_device_idx",     +
-               "Relation Name": "_hyper_1_6_chunk",                      +
-               "Alias": "_hyper_1_6_chunk",                              +
-               "Actual Rows": 68.00,                                     +
-               "Actual Loops": 1,                                        +
-               "Disabled": false,                                        +
-               "Index Cond": "((device >= 5) AND (device <= 10))",       +
-               "Rows Removed by Index Recheck": 0,                       +
-               "Filter": "(humidity > '5'::double precision)",           +
-               "Rows Removed by Filter": 6,                              +
-               "Index Searches": 1,                                      +
-               "Shared Hit Blocks": 19,                                  +
-               "Shared Read Blocks": 0,                                  +
-               "Shared Dirtied Blocks": 0,                               +
-               "Shared Written Blocks": 0,                               +
-               "Local Hit Blocks": 0,                                    +
-               "Local Read Blocks": 0,                                   +
-               "Local Dirtied Blocks": 0,                                +
-               "Local Written Blocks": 0,                                +
-               "Temp Read Blocks": 0,                                    +
-               "Temp Written Blocks": 0                                  +
-             }                                                           +
-           ]                                                             +
-         }                                                               +
-       ]                                                                 +
-     },                                                                  +
-     "Planning": {                                                       +
-       "Shared Hit Blocks": 43,                                          +
-       "Shared Read Blocks": 0,                                          +
-       "Shared Dirtied Blocks": 0,                                       +
-       "Shared Written Blocks": 0,                                       +
-       "Local Hit Blocks": 0,                                            +
-       "Local Read Blocks": 0,                                           +
-       "Local Dirtied Blocks": 0,                                        +
-       "Local Written Blocks": 0,                                        +
-       "Temp Read Blocks": 0,                                            +
-       "Temp Written Blocks": 0                                          +
-     },                                                                  +
-     "Triggers": [                                                       +
-     ]                                                                   +
-   },                                                                    +
-   "Arrow Array Cache": {                                                +
-     "hits": 0,                                                          +
-     "misses": 6,                                                        +
-     "evictions": 0                                                      +
-   },                                                                    +
-   "Arrow Array Decompress": {                                           +
-     "count": 18,                                                        +
-     "calls": 102                                                        +
-   }                                                                     +
+ [                                                                  +
+   {                                                                +
+     "Plan": {                                                      +
+       "Node Type": "Result",                                       +
+       "Parallel Aware": false,                                     +
+       "Async Capable": false,                                      +
+       "Actual Rows": 1624.00,                                      +
+       "Actual Loops": 1,                                           +
+       "Disabled": false,                                           +
+       "Plans": [                                                   +
+         {                                                          +
+           "Node Type": "Append",                                   +
+           "Parent Relationship": "Outer",                          +
+           "Parallel Aware": false,                                 +
+           "Async Capable": false,                                  +
+           "Actual Rows": 1624.00,                                  +
+           "Actual Loops": 1,                                       +
+           "Disabled": false,                                       +
+           "Subplans Removed": 0,                                   +
+           "Plans": [                                               +
+             {                                                      +
+               "Node Type": "Index Scan",                           +
+               "Parent Relationship": "Member",                     +
+               "Parallel Aware": false,                             +
+               "Async Capable": false,                              +
+               "Scan Direction": "Forward",                         +
+               "Index Name": "_hyper_1_1_chunk_readings_device_idx",+
+               "Relation Name": "_hyper_1_1_chunk",                 +
+               "Alias": "_hyper_1_1_chunk",                         +
+               "Actual Rows": 34.00,                                +
+               "Actual Loops": 1,                                   +
+               "Disabled": false,                                   +
+               "Index Cond": "((device >= 5) AND (device <= 10))",  +
+               "Rows Removed by Index Recheck": 0,                  +
+               "Filter": "(humidity > '5'::double precision)",      +
+               "Rows Removed by Filter": 1,                         +
+               "Index Searches": 1                                  +
+             },                                                     +
+             {                                                      +
+               "Node Type": "Index Scan",                           +
+               "Parent Relationship": "Member",                     +
+               "Parallel Aware": false,                             +
+               "Async Capable": false,                              +
+               "Scan Direction": "Forward",                         +
+               "Index Name": "_hyper_1_2_chunk_readings_device_idx",+
+               "Relation Name": "_hyper_1_2_chunk",                 +
+               "Alias": "_hyper_1_2_chunk",                         +
+               "Actual Rows": 404.00,                               +
+               "Actual Loops": 1,                                   +
+               "Disabled": false,                                   +
+               "Index Cond": "((device >= 5) AND (device <= 10))",  +
+               "Rows Removed by Index Recheck": 0,                  +
+               "Filter": "(humidity > '5'::double precision)",      +
+               "Rows Removed by Filter": 17,                        +
+               "Index Searches": 1                                  +
+             },                                                     +
+             {                                                      +
+               "Node Type": "Index Scan",                           +
+               "Parent Relationship": "Member",                     +
+               "Parallel Aware": false,                             +
+               "Async Capable": false,                              +
+               "Scan Direction": "Forward",                         +
+               "Index Name": "_hyper_1_3_chunk_readings_device_idx",+
+               "Relation Name": "_hyper_1_3_chunk",                 +
+               "Alias": "_hyper_1_3_chunk",                         +
+               "Actual Rows": 380.00,                               +
+               "Actual Loops": 1,                                   +
+               "Disabled": false,                                   +
+               "Index Cond": "((device >= 5) AND (device <= 10))",  +
+               "Rows Removed by Index Recheck": 0,                  +
+               "Filter": "(humidity > '5'::double precision)",      +
+               "Rows Removed by Filter": 23,                        +
+               "Index Searches": 1                                  +
+             },                                                     +
+             {                                                      +
+               "Node Type": "Index Scan",                           +
+               "Parent Relationship": "Member",                     +
+               "Parallel Aware": false,                             +
+               "Async Capable": false,                              +
+               "Scan Direction": "Forward",                         +
+               "Index Name": "_hyper_1_4_chunk_readings_device_idx",+
+               "Relation Name": "_hyper_1_4_chunk",                 +
+               "Alias": "_hyper_1_4_chunk",                         +
+               "Actual Rows": 359.00,                               +
+               "Actual Loops": 1,                                   +
+               "Disabled": false,                                   +
+               "Index Cond": "((device >= 5) AND (device <= 10))",  +
+               "Rows Removed by Index Recheck": 0,                  +
+               "Filter": "(humidity > '5'::double precision)",      +
+               "Rows Removed by Filter": 18,                        +
+               "Index Searches": 1                                  +
+             },                                                     +
+             {                                                      +
+               "Node Type": "Index Scan",                           +
+               "Parent Relationship": "Member",                     +
+               "Parallel Aware": false,                             +
+               "Async Capable": false,                              +
+               "Scan Direction": "Forward",                         +
+               "Index Name": "_hyper_1_5_chunk_readings_device_idx",+
+               "Relation Name": "_hyper_1_5_chunk",                 +
+               "Alias": "_hyper_1_5_chunk",                         +
+               "Actual Rows": 379.00,                               +
+               "Actual Loops": 1,                                   +
+               "Disabled": false,                                   +
+               "Index Cond": "((device >= 5) AND (device <= 10))",  +
+               "Rows Removed by Index Recheck": 0,                  +
+               "Filter": "(humidity > '5'::double precision)",      +
+               "Rows Removed by Filter": 16,                        +
+               "Index Searches": 1                                  +
+             },                                                     +
+             {                                                      +
+               "Node Type": "Index Scan",                           +
+               "Parent Relationship": "Member",                     +
+               "Parallel Aware": false,                             +
+               "Async Capable": false,                              +
+               "Scan Direction": "Forward",                         +
+               "Index Name": "_hyper_1_6_chunk_readings_device_idx",+
+               "Relation Name": "_hyper_1_6_chunk",                 +
+               "Alias": "_hyper_1_6_chunk",                         +
+               "Actual Rows": 68.00,                                +
+               "Actual Loops": 1,                                   +
+               "Disabled": false,                                   +
+               "Index Cond": "((device >= 5) AND (device <= 10))",  +
+               "Rows Removed by Index Recheck": 0,                  +
+               "Filter": "(humidity > '5'::double precision)",      +
+               "Rows Removed by Filter": 6,                         +
+               "Index Searches": 1                                  +
+             }                                                      +
+           ]                                                        +
+         }                                                          +
+       ]                                                            +
+     },                                                             +
+     "Triggers": [                                                  +
+     ]                                                              +
+   },                                                               +
+   "Arrow Array Cache": {                                           +
+     "hits": 0,                                                     +
+     "misses": 6,                                                   +
+     "evictions": 0                                                 +
+   },                                                               +
+   "Arrow Array Decompress": {                                      +
+     "count": 18,                                                   +
+     "calls": 105                                                   +
+   }                                                                +
  ]
 
 -- Check the explain cache information output.
 --
 -- Query 1 and 3 should show the same explain plan, and the plan in
 -- the middle should not include decompress stats:
-explain (analyze, costs off, timing off, summary off, decompress_cache_stats)
+explain (analyze, buffers off, costs off, timing off, summary off, decompress_cache_stats)
 select time, temp + humidity from readings where device between 5 and 10 and humidity > 5;
 --- QUERY PLAN ---
  Result (actual rows=1624.00 loops=1)
-   Buffers: shared hit=385
    ->  Append (actual rows=1624.00 loops=1)
-         Buffers: shared hit=385
-         ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk (actual rows=34.00 loops=1)
-               Scankey: ((device >= 5) AND (device <= 10))
-               Vectorized Filter: (humidity > '5'::double precision)
+         ->  Index Scan using _hyper_1_1_chunk_readings_device_idx on _hyper_1_1_chunk (actual rows=34.00 loops=1)
+               Index Cond: ((device >= 5) AND (device <= 10))
+               Filter: (humidity > '5'::double precision)
                Rows Removed by Filter: 1
-               Buffers: shared hit=3
          ->  Index Scan using _hyper_1_2_chunk_readings_device_idx on _hyper_1_2_chunk (actual rows=404.00 loops=1)
                Index Cond: ((device >= 5) AND (device <= 10))
                Filter: (humidity > '5'::double precision)
                Rows Removed by Filter: 17
-               Buffers: shared hit=91
          ->  Index Scan using _hyper_1_3_chunk_readings_device_idx on _hyper_1_3_chunk (actual rows=380.00 loops=1)
                Index Cond: ((device >= 5) AND (device <= 10))
                Filter: (humidity > '5'::double precision)
                Rows Removed by Filter: 23
-               Buffers: shared hit=92
          ->  Index Scan using _hyper_1_4_chunk_readings_device_idx on _hyper_1_4_chunk (actual rows=359.00 loops=1)
                Index Cond: ((device >= 5) AND (device <= 10))
                Filter: (humidity > '5'::double precision)
                Rows Removed by Filter: 18
-               Buffers: shared hit=90
          ->  Index Scan using _hyper_1_5_chunk_readings_device_idx on _hyper_1_5_chunk (actual rows=379.00 loops=1)
                Index Cond: ((device >= 5) AND (device <= 10))
                Filter: (humidity > '5'::double precision)
                Rows Removed by Filter: 16
-               Buffers: shared hit=90
          ->  Index Scan using _hyper_1_6_chunk_readings_device_idx on _hyper_1_6_chunk (actual rows=68.00 loops=1)
                Index Cond: ((device >= 5) AND (device <= 10))
                Filter: (humidity > '5'::double precision)
                Rows Removed by Filter: 6
-               Buffers: shared hit=19
- Planning:
-   Buffers: shared hit=43
- Array: cache misses=6, decompress count=18 calls=102
+ Array: cache misses=6, decompress count=18 calls=105
 
 -- Check the explain cache information output. Query 1 and 3 should
 -- show the same explain plan, and the plan in the middle should not
 -- include decompress stats:
-explain (analyze, costs off, timing off, summary off, decompress_cache_stats)
+explain (analyze, buffers off, costs off, timing off, summary off, decompress_cache_stats)
 select * from :chunk where device between 5 and 10;
 --- QUERY PLAN ---
- Custom Scan (ArrowScan) on _hyper_1_1_chunk (actual rows=35.00 loops=1)
-   Scankey: ((device >= 5) AND (device <= 10))
-   Buffers: shared hit=3
- Planning:
-   Buffers: shared hit=16
+ Index Scan using _hyper_1_1_chunk_readings_device_idx on _hyper_1_1_chunk (actual rows=35.00 loops=1)
+   Index Cond: ((device >= 5) AND (device <= 10))
 
-explain (analyze, costs off, timing off, summary off, decompress_cache_stats)
+explain (analyze, buffers off, costs off, timing off, summary off, decompress_cache_stats)
 select * from :chunk where device between 5 and 10;
 --- QUERY PLAN ---
- Custom Scan (ArrowScan) on _hyper_1_1_chunk (actual rows=35.00 loops=1)
-   Scankey: ((device >= 5) AND (device <= 10))
-   Buffers: shared hit=3
- Planning:
-   Buffers: shared hit=16
+ Index Scan using _hyper_1_1_chunk_readings_device_idx on _hyper_1_1_chunk (actual rows=35.00 loops=1)
+   Index Cond: ((device >= 5) AND (device <= 10))
 
 -- Queries that will select just a few columns
 set max_parallel_workers_per_gather to 0;
-explain (analyze, costs off, timing off, summary off, decompress_cache_stats)
+explain (analyze, buffers off, costs off, timing off, summary off, decompress_cache_stats)
 select device, humidity from readings where device between 5 and 10;
 --- QUERY PLAN ---
  Append (actual rows=1705.00 loops=1)
-   Buffers: shared hit=385
-   ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk (actual rows=35.00 loops=1)
-         Scankey: ((device >= 5) AND (device <= 10))
-         Buffers: shared hit=3
+   ->  Index Scan using _hyper_1_1_chunk_readings_device_idx on _hyper_1_1_chunk (actual rows=35.00 loops=1)
+         Index Cond: ((device >= 5) AND (device <= 10))
    ->  Index Scan using _hyper_1_2_chunk_readings_device_idx on _hyper_1_2_chunk (actual rows=421.00 loops=1)
          Index Cond: ((device >= 5) AND (device <= 10))
-         Buffers: shared hit=91
    ->  Index Scan using _hyper_1_3_chunk_readings_device_idx on _hyper_1_3_chunk (actual rows=403.00 loops=1)
          Index Cond: ((device >= 5) AND (device <= 10))
-         Buffers: shared hit=92
    ->  Index Scan using _hyper_1_4_chunk_readings_device_idx on _hyper_1_4_chunk (actual rows=377.00 loops=1)
          Index Cond: ((device >= 5) AND (device <= 10))
-         Buffers: shared hit=90
    ->  Index Scan using _hyper_1_5_chunk_readings_device_idx on _hyper_1_5_chunk (actual rows=395.00 loops=1)
          Index Cond: ((device >= 5) AND (device <= 10))
-         Buffers: shared hit=90
    ->  Index Scan using _hyper_1_6_chunk_readings_device_idx on _hyper_1_6_chunk (actual rows=74.00 loops=1)
          Index Cond: ((device >= 5) AND (device <= 10))
-         Buffers: shared hit=19
- Planning:
-   Buffers: shared hit=43
  Array: cache misses=6, decompress count=6 calls=35
 
-explain (analyze, costs off, timing off, summary off, decompress_cache_stats)
+explain (analyze, buffers off, costs off, timing off, summary off, decompress_cache_stats)
 select device, avg(humidity) from readings where device between 5 and 10
 group by device;
 --- QUERY PLAN ---
  HashAggregate (actual rows=6.00 loops=1)
    Group Key: readings.device
-   Buffers: shared hit=385
    ->  Append (actual rows=1705.00 loops=1)
-         Buffers: shared hit=385
-         ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk (actual rows=35.00 loops=1)
-               Scankey: ((device >= 5) AND (device <= 10))
-               Buffers: shared hit=3
+         ->  Index Scan using _hyper_1_1_chunk_readings_device_idx on _hyper_1_1_chunk (actual rows=35.00 loops=1)
+               Index Cond: ((device >= 5) AND (device <= 10))
          ->  Index Scan using _hyper_1_2_chunk_readings_device_idx on _hyper_1_2_chunk (actual rows=421.00 loops=1)
                Index Cond: ((device >= 5) AND (device <= 10))
-               Buffers: shared hit=91
          ->  Index Scan using _hyper_1_3_chunk_readings_device_idx on _hyper_1_3_chunk (actual rows=403.00 loops=1)
                Index Cond: ((device >= 5) AND (device <= 10))
-               Buffers: shared hit=92
          ->  Index Scan using _hyper_1_4_chunk_readings_device_idx on _hyper_1_4_chunk (actual rows=377.00 loops=1)
                Index Cond: ((device >= 5) AND (device <= 10))
-               Buffers: shared hit=90
          ->  Index Scan using _hyper_1_5_chunk_readings_device_idx on _hyper_1_5_chunk (actual rows=395.00 loops=1)
                Index Cond: ((device >= 5) AND (device <= 10))
-               Buffers: shared hit=90
          ->  Index Scan using _hyper_1_6_chunk_readings_device_idx on _hyper_1_6_chunk (actual rows=74.00 loops=1)
                Index Cond: ((device >= 5) AND (device <= 10))
-               Buffers: shared hit=19
- Planning:
-   Buffers: shared hit=63
  Array: cache misses=6, decompress count=6 calls=35
 
 -- Test on conflict: insert the same data as before, but throw away
 -- the updates.
-explain (analyze, costs off, timing off, summary off, decompress_cache_stats)
+explain (analyze, buffers off, costs off, timing off, summary off, decompress_cache_stats)
 insert into readings (time, location, device, temp, humidity)
 select t, ceil(random()*10), ceil(random()*30), random()*40, random()*100
 from generate_series('2022-06-01'::timestamptz, '2022-07-01', '5m') t
 on conflict (location, device, time) do nothing;
 --- QUERY PLAN ---
  Custom Scan (ModifyHypertable) (actual rows=0.00 loops=1)
-   Buffers: shared hit=100790 dirtied=136 written=139
    ->  Insert on readings (actual rows=0.00 loops=1)
          Conflict Resolution: NOTHING
          Conflict Arbiter Indexes: readings_device_location_time_key
-         Tuples Inserted: 8610
-         Conflicting Tuples: 31
-         Buffers: shared hit=100790 dirtied=136 written=139
+         Tuples Inserted: 8608
+         Conflicting Tuples: 33
          ->  Subquery Scan on "*SELECT*" (actual rows=8641.00 loops=1)
                ->  Function Scan on generate_series t (actual rows=8641.00 loops=1)
+ Array: cache misses=2, decompress count=4 calls=4
 
 -- This should show values for all columns
-explain (analyze, costs off, timing off, summary off, decompress_cache_stats)
+explain (analyze, buffers off, costs off, timing off, summary off, decompress_cache_stats)
 select time, temp + humidity from readings where device between 5 and 10 and humidity > 5 limit 5;
 --- QUERY PLAN ---
  Limit (actual rows=5.00 loops=1)
-   Buffers: shared hit=28
    ->  Result (actual rows=5.00 loops=1)
-         Buffers: shared hit=28
          ->  Custom Scan (DeferredChunkAppend) on readings (actual rows=5.00 loops=1)
                Filter: ((device >= 5)) AND ((device <= 10)) AND ((humidity > '5'::double precision))
                Chunks Visited: 1
                ->  Limit (actual rows=5.00 loops=1)
-                     Buffers: shared hit=2
                      ->  Seq Scan on _hyper_1_6_chunk (actual rows=5.00 loops=1)
                            Filter: ((device >= 5) AND (device <= 10) AND (humidity > '5'::double precision))
                            Rows Removed by Filter: 14
-                           Buffers: shared hit=2
-               Buffers: shared hit=28
- Planning:
-   Buffers: shared hit=5
 
 select time, temp + humidity from readings where device between 5 and 10 and humidity > 5 limit 5;
              time             |     ?column?     
@@ -548,22 +406,18 @@ select (_timescaledb_functions.compressed_data_info(location)).* from :cchunk li
 
 -- Test that vectorized filtering on text column works
 set enable_indexscan=off;
-explain (analyze, costs off, timing off, summary off, decompress_cache_stats)
+explain (analyze, buffers off, costs off, timing off, summary off, decompress_cache_stats)
 select time, location, temp from :chunk
 where location = 1::text
 order by time desc;
 --- QUERY PLAN ---
- Sort (actual rows=89.00 loops=1)
+ Sort (actual rows=88.00 loops=1)
    Sort Key: "time" DESC
    Sort Method: quicksort 
-   Buffers: shared hit=16
-   ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk (actual rows=89.00 loops=1)
+   ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk (actual rows=88.00 loops=1)
          Scankey: (location = '1'::text)
          Vectorized Filter: (location = '1'::text)
          Rows Removed by Filter: 113
-         Buffers: shared hit=16
- Planning:
-   Buffers: shared hit=25
  Array: cache misses=27, decompress count=81 calls=239
 
 --  Save the data for comparison with seqscan
