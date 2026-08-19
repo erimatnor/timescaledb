@@ -537,103 +537,75 @@ select explain_analyze_anonymize(format($$
     select location_id, avg(humidity) from %s where location_id between 5 and 10
     group by location_id order by location_id
 $$, :'hypertable'));
-                                                            explain_analyze_anonymize                                                            
--------------------------------------------------------------------------------------------------------------------------------------------------
- GroupAggregate (actual rows=6.00 loops=1)
-   Buffers: shared hit=29 read=5
-   ->  Merge Append (actual rows=5126.00 loops=1)
+                                                         explain_analyze_anonymize                                                          
+--------------------------------------------------------------------------------------------------------------------------------------------
+ GroupAggregate (actual rows=N loops=N)
+   ->  Merge Append (actual rows=N loops=N)
          Sort Key: readings.location_id
-         Buffers: shared hit=29 read=5
-         ->  Index Only Scan using _hyper_I_N_chunk_hypertable_location_id_include_humidity_idx on _hyper_I_N_chunk (actual rows=129.00 loops=1)
+         ->  Index Only Scan using _hyper_I_N_chunk_hypertable_location_id_include_humidity_idx on _hyper_I_N_chunk (actual rows=N loops=N)
                Index Cond: ((location_id >= 5) AND (location_id <= 10))
                Heap Fetches: N
-               Buffers: shared hit=2 read=1
-         ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=1211.00 loops=1)
+         ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
                Index Cond: ((location_id >= 5) AND (location_id <= 10))
-               Buffers: shared hit=7
-         ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=1205.00 loops=1)
+         ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
                Index Cond: ((location_id >= 5) AND (location_id <= 10))
-               Buffers: shared hit=6 read=1
-         ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=1179.00 loops=1)
+         ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
                Index Cond: ((location_id >= 5) AND (location_id <= 10))
-               Buffers: shared hit=6 read=1
-         ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=1185.00 loops=1)
+         ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
                Index Cond: ((location_id >= 5) AND (location_id <= 10))
-               Buffers: shared hit=5 read=1
-         ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=217.00 loops=1)
+         ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
                Index Cond: ((location_id >= 5) AND (location_id <= 10))
-               Buffers: shared hit=3 read=1
- Planning:
-   Buffers: shared hit=495 read=7
  Array: cache misses=N, decompress count=N calls=N
 
 select explain_analyze_anonymize(format($$
     select device_id, avg(humidity) from %s where device_id between 5 and 10
     group by device_id order by device_id
 $$, :'hypertable'));
-                                                  explain_analyze_anonymize                                                   
-------------------------------------------------------------------------------------------------------------------------------
- GroupAggregate (actual rows=6.00 loops=1)
-   Buffers: shared hit=228 read=12
-   ->  Merge Append (actual rows=1715.00 loops=1)
+                                                explain_analyze_anonymize                                                
+-------------------------------------------------------------------------------------------------------------------------
+ GroupAggregate (actual rows=N loops=N)
+   ->  Merge Append (actual rows=N loops=N)
          Sort Key: readings.device_id
-         Buffers: shared hit=228 read=12
-         ->  Index Only Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=42.00 loops=1)
+         ->  Index Only Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
                Index Cond: ((device_id >= 5) AND (device_id <= 10))
                Heap Fetches: N
-               Buffers: shared hit=17 read=1
-         ->  Index Only Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=418.00 loops=1)
+         ->  Index Only Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
                Index Cond: ((device_id >= 5) AND (device_id <= 10))
                Heap Fetches: N
-               Buffers: shared hit=51
-         ->  Index Only Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=391.00 loops=1)
+         ->  Index Only Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
                Index Cond: ((device_id >= 5) AND (device_id <= 10))
                Heap Fetches: N
-               Buffers: shared hit=47 read=3
-         ->  Index Only Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=349.00 loops=1)
+         ->  Index Only Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
                Index Cond: ((device_id >= 5) AND (device_id <= 10))
                Heap Fetches: N
-               Buffers: shared hit=48 read=3
-         ->  Index Only Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=432.00 loops=1)
+         ->  Index Only Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
                Index Cond: ((device_id >= 5) AND (device_id <= 10))
                Heap Fetches: N
-               Buffers: shared hit=42 read=3
-         ->  Index Only Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=83.00 loops=1)
+         ->  Index Only Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
                Index Cond: ((device_id >= 5) AND (device_id <= 10))
                Heap Fetches: N
-               Buffers: shared hit=23 read=2
- Planning:
-   Buffers: shared hit=48
 
 select explain_analyze_anonymize(format($$
     select location_id, avg(humidity) from %s where location_id between 5 and 10
     group by location_id order by location_id
 $$, :'chunk1'));
-                                                         explain_analyze_anonymize                                                         
--------------------------------------------------------------------------------------------------------------------------------------------
- GroupAggregate (actual rows=6.00 loops=1)
-   Buffers: shared hit=3
-   ->  Index Only Scan using _hyper_I_N_chunk_hypertable_location_id_include_humidity_idx on _hyper_I_N_chunk (actual rows=129.00 loops=1)
+                                                      explain_analyze_anonymize                                                       
+--------------------------------------------------------------------------------------------------------------------------------------
+ GroupAggregate (actual rows=N loops=N)
+   ->  Index Only Scan using _hyper_I_N_chunk_hypertable_location_id_include_humidity_idx on _hyper_I_N_chunk (actual rows=N loops=N)
          Index Cond: ((location_id >= 5) AND (location_id <= 10))
          Heap Fetches: N
-         Buffers: shared hit=3
- Planning:
-   Buffers: shared hit=19
 
 select explain_analyze_anonymize(format($$
     select device_id, avg(humidity) from %s where device_id between 5 and 10
     group by device_id order by device_id
 $$, :'chunk1'));
-                                               explain_analyze_anonymize                                               
------------------------------------------------------------------------------------------------------------------------
- GroupAggregate (actual rows=6.00 loops=1)
-   Buffers: shared hit=15
-   ->  Index Only Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=42.00 loops=1)
+                                             explain_analyze_anonymize                                             
+-------------------------------------------------------------------------------------------------------------------
+ GroupAggregate (actual rows=N loops=N)
+   ->  Index Only Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
          Index Cond: ((device_id >= 5) AND (device_id <= 10))
          Heap Fetches: N
-         Buffers: shared hit=15
- Planning:
-   Buffers: shared hit=16
 
 -------------------------------------
 -- Test UNIQUE and Partial indexes --

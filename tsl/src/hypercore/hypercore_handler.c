@@ -1287,9 +1287,21 @@ hypercore_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid, S
 
 	bool is_segmentby_index = is_segmentby_index_scan(cscan, slot);
 
-	/* Fast path for segmentby index scans. If the compressed tuple is still
-	 * being consumed, just increment the tuple index and return. */
-	if (is_segmentby_index && cscan->call_again)
+	/* Recreate the original TID for the compressed table */
+	uint16 tuple_index = hypercore_tid_decode(&decoded_tid, tid);
+	Assert(tuple_index != InvalidTupleIndex);
+
+	/*
+	 * Fast path for segmentby index scans. If the compressed tuple is still
+	 * being consumed, just increment the tuple index and return.
+	 *
+	 * The fast path is only valid when the caller is continuing the batch
+	 * currently held in the slot: the TID must match the current batch and
+	 * the slot must not have been consumed meanwhile (e.g., by vectorized
+	 * quals skipping ahead in the batch).
+	 */
+	if (is_segmentby_index && cscan->call_again && !arrow_slot_is_consumed(slot) &&
+		ItemPointerIsValid(&cscan->tid) && ItemPointerEquals(&cscan->tid, &decoded_tid))
 	{
 		ExecStoreNextArrowTuple(slot);
 		slot->tts_tableOid = RelationGetRelid(scan->rel);
@@ -1299,9 +1311,6 @@ hypercore_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid, S
 		return true;
 	}
 
-	/* Recreate the original TID for the compressed table */
-	uint16 tuple_index = hypercore_tid_decode(&decoded_tid, tid);
-	Assert(tuple_index != InvalidTupleIndex);
 	child_slot = arrow_slot_get_compressed_slot(slot, RelationGetDescr(cscan->compr_rel));
 
 	/*

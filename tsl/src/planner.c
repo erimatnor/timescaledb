@@ -19,6 +19,7 @@
 #include "guc.h"
 #include "hypercore/hypercore_handler.h"
 #include "hypertable.h"
+#include "nodes/arrow_index_scan/arrow_index_scan.h"
 #include "nodes/arrow_scan/arrow_scan.h"
 #include "nodes/columnar_index_scan/columnar_index_scan.h"
 #include "nodes/columnar_scan/columnar_scan.h"
@@ -162,6 +163,8 @@ tsl_set_rel_pathlist_query(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeT
 		{
 			arrow_scan_set_rel_pathlist(root, rel, ht);
 		}
+
+		arrow_index_scan_set_rel_pathlist(root, rel, ht);
 
 		hypercore_set_rel_pathlist(root, rel, ht);
 	}

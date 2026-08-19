@@ -17,8 +17,11 @@
 #include <utils/ruleutils.h>
 
 #include "arrow_tts.h"
+#include "annotations.h"
 #include "attr_capture.h"
+#include "nodes/arrow_index_scan/arrow_index_scan.h"
 #include "hypercore/zonemap.h"
+#include "nodes/vector_agg/plan.h"
 #include <utils.h>
 
 struct CaptureAttributesContext
@@ -196,6 +199,50 @@ collect_refs_and_targets(ScanState *state, struct CaptureAttributesContext *cont
 	context->rel = 0;
 }
 
+/*
+ * Capture the attributes referenced by the Postgres quals of a VectorAgg
+ * node on top of a Hypercore scan.
+ *
+ * When VectorAgg is placed on top of an Arrow scan, the non-vectorized quals
+ * are moved from the scan to the VectorAgg node, which evaluates them in its
+ * columnar pipeline. The columns referenced by these quals are then no
+ * longer referenced by the scan itself, so they need to be captured here
+ * to be made available in the arrow slot of the scan.
+ */
+static void
+collect_vector_agg_quals(CustomScanState *state, struct CaptureAttributesContext *context)
+{
+	CustomScan *cscan = castNode(CustomScan, state->ss.ps.plan);
+	ScanState *child;
+	List *pg_quals;
+
+	if (state->custom_ps == NIL)
+	{
+		return;
+	}
+
+	child = linitial(state->custom_ps);
+
+	if (child == NULL || child->ss_ScanTupleSlot == NULL ||
+		!TTS_IS_ARROWTUPLE(child->ss_ScanTupleSlot) || child->ss_currentRelation == NULL)
+	{
+		return;
+	}
+
+	pg_quals = list_nth(cscan->custom_private, VASI_PostgresQuals);
+
+	if (pg_quals == NIL)
+	{
+		return;
+	}
+
+	context->tupdesc = child->ss_ScanTupleSlot->tts_tupleDescriptor;
+	context->rel = child->ss_currentRelation;
+	collect_references(pg_quals, context);
+	context->tupdesc = 0;
+	context->rel = 0;
+}
+
 static bool
 capture_attributes(PlanState *planstate, void *ptr)
 {
@@ -227,6 +274,29 @@ capture_attributes(PlanState *planstate, void *ptr)
 			}
 			break;
 		case T_CustomScanState:
+		{
+			/*
+			 * VectorAgg evaluates the non-vectorized quals of its child scan,
+			 * so capture the attributes they reference before walking into
+			 * the child, which sets the referenced attributes on its slot.
+			 */
+			if (ts_is_vector_agg_plan(planstate->plan))
+			{
+				collect_vector_agg_quals(castNode(CustomScanState, planstate), context);
+				break;
+			}
+
+			/*
+			 * ArrowIndexScan drives its scan from an index (e.g., a zonemap
+			 * index), so capture the index attributes for segment
+			 * unwrapping.
+			 */
+			if (TTS_IS_ARROWTUPLE(state->ss_ScanTupleSlot) && is_arrow_index_scan(state->ps.plan))
+			{
+				capture_index_attributes(state, arrow_index_scan_index_relation(planstate));
+			}
+			TS_FALLTHROUGH;
+		}
 		case T_SeqScanState:
 		case T_BitmapHeapScanState:
 			/* If this is an Arrow TTS, update the attributes that are referenced so that

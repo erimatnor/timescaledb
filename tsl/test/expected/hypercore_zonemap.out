@@ -51,9 +51,12 @@ SET enable_seqscan = false;
 EXPLAIN (COSTS OFF)
 SELECT count(*) FROM readings WHERE time = '2022-01-03 12:00';
 --- QUERY PLAN ---
- Aggregate
-   ->  Index Scan using _hyper_1_1_chunk_readings_time_zonemap on _hyper_1_1_chunk
-         Index Cond: ("time" = 'Mon Jan 03 12:00:00 2022 PST'::timestamp with time zone)
+ Finalize Aggregate
+   ->  Custom Scan (VectorAgg)
+         ->  Custom Scan (ArrowIndexScan) on _hyper_1_1_chunk
+               Index: _hyper_1_1_chunk_readings_time_zonemap
+               Pruning Cond: ("time" = 'Mon Jan 03 12:00:00 2022 PST'::timestamp with time zone)
+               Vectorized Filter: ("time" = 'Mon Jan 03 12:00:00 2022 PST'::timestamp with time zone)
 
 SELECT count(*) FROM readings WHERE time = '2022-01-03 12:00';
  count 
@@ -63,9 +66,12 @@ SELECT count(*) FROM readings WHERE time = '2022-01-03 12:00';
 EXPLAIN (COSTS OFF)
 SELECT count(*) FROM readings WHERE time BETWEEN '2022-01-03' AND '2022-01-04';
 --- QUERY PLAN ---
- Aggregate
-   ->  Index Scan using _hyper_1_1_chunk_readings_time_zonemap on _hyper_1_1_chunk
-         Index Cond: (("time" >= 'Mon Jan 03 00:00:00 2022 PST'::timestamp with time zone) AND ("time" <= 'Tue Jan 04 00:00:00 2022 PST'::timestamp with time zone))
+ Finalize Aggregate
+   ->  Custom Scan (VectorAgg)
+         ->  Custom Scan (ArrowIndexScan) on _hyper_1_1_chunk
+               Index: _hyper_1_1_chunk_readings_time_zonemap
+               Pruning Cond: (("time" >= 'Mon Jan 03 00:00:00 2022 PST'::timestamp with time zone) AND ("time" <= 'Tue Jan 04 00:00:00 2022 PST'::timestamp with time zone))
+               Vectorized Filter: (("time" >= 'Mon Jan 03 00:00:00 2022 PST'::timestamp with time zone) AND ("time" <= 'Tue Jan 04 00:00:00 2022 PST'::timestamp with time zone))
 
 SELECT count(*) FROM readings WHERE time BETWEEN '2022-01-03' AND '2022-01-04';
  count 
@@ -119,9 +125,11 @@ SET enable_seqscan = false;
 EXPLAIN (COSTS OFF)
 SELECT count(*) FROM readings WHERE device = 3;
 --- QUERY PLAN ---
- Aggregate
-   ->  Index Scan using _hyper_1_1_chunk_readings_device_zonemap on _hyper_1_1_chunk
-         Index Cond: (device = 3)
+ Finalize Aggregate
+   ->  Custom Scan (VectorAgg)
+         ->  Custom Scan (ArrowIndexScan) on _hyper_1_1_chunk
+               Index: _hyper_1_1_chunk_readings_device_zonemap
+               Pruning Cond: (device = 3)
 
 SELECT count(*) FROM readings WHERE device = 3;
  count 
@@ -141,9 +149,12 @@ SET enable_seqscan = false;
 EXPLAIN (COSTS OFF)
 SELECT count(*) FROM readings WHERE temp BETWEEN 3500 AND 3600;
 --- QUERY PLAN ---
- Aggregate
-   ->  Index Scan using _hyper_1_1_chunk_readings_temp_zonemap on _hyper_1_1_chunk
-         Index Cond: ((temp >= '3500'::double precision) AND (temp <= '3600'::double precision))
+ Finalize Aggregate
+   ->  Custom Scan (VectorAgg)
+         ->  Custom Scan (ArrowIndexScan) on _hyper_1_1_chunk
+               Index: _hyper_1_1_chunk_readings_temp_zonemap
+               Pruning Cond: ((temp >= '3500'::double precision) AND (temp <= '3600'::double precision))
+               Vectorized Filter: ((temp >= '3500'::double precision) AND (temp <= '3600'::double precision))
 
 SELECT count(*) FROM readings WHERE temp BETWEEN 3500 AND 3600;
  count 

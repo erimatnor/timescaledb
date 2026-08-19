@@ -23,6 +23,7 @@
 #include "exec.h"
 #include "expression_utils.h"
 #include "import/list.h"
+#include "nodes/arrow_index_scan/arrow_index_scan.h"
 #include "nodes/arrow_scan/arrow_scan.h"
 #include "nodes/chunk_append/chunk_append.h"
 #include "nodes/columnar_scan/columnar_scan.h"
@@ -74,7 +75,7 @@ vector_agg_plan_create(Plan *childplan, Agg *agg, List *resolved_targetlist,
 	 * would fall back to row-at-a-time qual evaluation and the VectorAgg
 	 * would see partially-consumed batches.
 	 */
-	if (is_arrow_scan(childplan))
+	if (is_arrow_scan(childplan) || is_arrow_index_scan(childplan))
 	{
 		castNode(CustomScan, childplan)->flags &= ~CUSTOMPATH_SUPPORT_PROJECTION;
 		childplan->qual = NIL;
@@ -558,9 +559,9 @@ vectoragg_plan_possible(Plan *childplan, List *rtable, VectorQualInfo *vqinfo)
 		return true;
 	}
 
-	if (is_arrow_scan(childplan))
+	if (is_arrow_scan(childplan) || is_arrow_index_scan(childplan))
 	{
-		/* Hypercore TAM scan (ArrowScan) producing ArrowTupleTableSlots */
+		/* Hypercore TAM scan (ArrowScan/ArrowIndexScan) producing ArrowTupleTableSlots */
 		vectoragg_plan_tam(childplan, rtable, vqinfo);
 		return true;
 	}

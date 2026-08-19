@@ -49,6 +49,7 @@
 #include "hypercore/zonemap.h"
 #include "hypertable.h"
 #include "license_guc.h"
+#include "nodes/arrow_index_scan/arrow_index_scan.h"
 #include "nodes/arrow_scan/arrow_scan.h"
 #include "nodes/columnar_index_scan/columnar_index_scan.h"
 #include "nodes/columnar_scan/planner.h"
@@ -246,6 +247,7 @@ ts_module_init(PG_FUNCTION_ARGS)
 	_continuous_aggs_cache_inval_init();
 	_tenant_tracker_init();
 	_arrow_scan_init();
+	_arrow_index_scan_init();
 	_arrow_cache_explain_init();
 	_attr_capture_init();
 	_columnar_index_scan_init();

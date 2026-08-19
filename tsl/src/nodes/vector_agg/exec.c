@@ -23,6 +23,7 @@
 
 #include "compat/compat.h"
 #include "compression/arrow_c_data_interface.h"
+#include "nodes/arrow_index_scan/arrow_index_scan.h"
 #include "nodes/arrow_scan/arrow_scan.h"
 #include "nodes/columnar_scan/columnar_scan.h"
 #include "nodes/columnar_scan/compressed_batch.h"
@@ -992,10 +993,11 @@ vector_agg_begin(CustomScanState *node, EState *estate, int eflags)
 	 * format, so create the adapter that presents these slots as compressed
 	 * batches to the aggregation machinery.
 	 */
-	if (is_arrow_scan(linitial(cscan->custom_plans)))
+	if (is_arrow_scan(linitial(cscan->custom_plans)) ||
+		is_arrow_index_scan(linitial(cscan->custom_plans)))
 	{
 		/*
-		 * The ArrowScan returns raw (non-projected) slots with the base
+		 * The ArrowScan/ArrowIndexScan returns raw (non-projected) slots with the base
 		 * relation's rowtype, so use the scan slot's tuple descriptor and
 		 * not the (possibly projected) result tuple descriptor.
 		 */
@@ -1746,7 +1748,8 @@ vector_agg_state_create(CustomScan *cscan)
 	VectorAggState *state = (VectorAggState *) newNode(sizeof(VectorAggState), T_CustomScanState);
 	Plan *childplan = (Plan *) linitial(cscan->custom_plans);
 
-	Assert(ts_is_columnar_scan_plan(childplan) || is_arrow_scan(childplan));
+	Assert(ts_is_columnar_scan_plan(childplan) || is_arrow_scan(childplan) ||
+		   is_arrow_index_scan(childplan));
 
 	state->custom.methods = &exec_methods;
 
@@ -1768,8 +1771,9 @@ vector_agg_state_create(CustomScan *cscan)
 	 * aggregate function FILTER clauses for arrow tuple table slots and
 	 * compressed batches, respectively.
 	 */
-	state->get_next_slot =
-		is_arrow_scan(childplan) ? tam_get_next_slot : compressed_batch_get_next_slot;
+	state->get_next_slot = is_arrow_scan(childplan) || is_arrow_index_scan(childplan) ?
+							   tam_get_next_slot :
+							   compressed_batch_get_next_slot;
 
 	return (Node *) state;
 }

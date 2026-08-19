@@ -1,0 +1,623 @@
+/*
+ * This file and its contents are licensed under the Timescale License.
+ * Please see the included NOTICE for copyright information and
+ * LICENSE-TIMESCALE for a copy of the license.
+ */
+
+/*
+ * ArrowIndexScan: an index-driven, vectorized scan node for Hypercore.
+ *
+ * ArrowIndexScan is the index-driven sibling of ArrowScan: instead of
+ * scanning all segments of a chunk via the table access method and pruning
+ * them with pushed-down scankeys, it reads candidate segment (and rowstore)
+ * TIDs from a sparse index (e.g., zonemap) through the regular index scan
+ * interface. Everything downstream of fetching an arrow slot is shared with
+ * ArrowScan (see arrow_scan_common.c): segmentby quals, vectorized quals,
+ * regular quals, and projection.
+ *
+ * The index returns one TID per matching segment (a compressed TID pointing
+ * at the batch) or rowstore row; the Hypercore TAM's index fetch unwraps
+ * batches into arrow slots. Quals pushed to the index only guarantee
+ * overlap, so they are also applied as (vectorized) quals on the fetched
+ * batches, which is more efficient than the per-row recheck a regular index
+ * scan would perform.
+ */
+
+#include <postgres.h>
+
+#include <access/genam.h>
+#include <access/relscan.h>
+#include <access/tableam.h>
+#include <executor/executor.h>
+#include <nodes/extensible.h>
+#include <nodes/makefuncs.h>
+#include <nodes/nodeFuncs.h>
+#include <optimizer/optimizer.h>
+#include <optimizer/pathnode.h>
+#include <optimizer/paths.h>
+#include <optimizer/restrictinfo.h>
+#include <utils/lsyscache.h>
+#include <utils/typcache.h>
+
+#include "arrow_index_scan.h"
+#include "guc.h"
+#include "hypercore/arrow_tts.h"
+#include "hypercore/hypercore_handler.h"
+#include "hypercore/vector_quals.h"
+#include "hypercore/zonemap.h"
+#include "import/commands/explain.h"
+#include <commands/explain.h>
+#include <commands/explain_format.h>
+#include "nodes/arrow_scan/arrow_scan_common.h"
+#include <optimizer/planmain.h>
+#include "nodes/columnar_scan/vector_quals.h"
+
+#define ARROW_INDEX_SCAN_NODE_NAME "ArrowIndexScan"
+
+/* ------------------------------------------------------------------------
+ * Path
+ * ------------------------------------------------------------------------
+ */
+
+typedef struct ArrowIndexScanPath
+{
+	CustomPath custom_path;
+	Oid indexoid;		   /* OID of the index driving the scan */
+	List *indexquals;	   /* RestrictInfos pushed to the index for pruning */
+	List *indexqual_exprs; /* The qual exprs (scan-var form) pushed to the index */
+} ArrowIndexScanPath;
+
+/* ------------------------------------------------------------------------
+ * State
+ * ------------------------------------------------------------------------
+ */
+
+typedef struct ArrowIndexScanState
+{
+	CustomScanState css;
+	ArrowScanQualState aqstate;
+	List *vectorized_quals_orig;
+	List *segmentby_quals;
+	List *indexqual_exprs;
+
+	/* Index scan state */
+	Oid indexoid;
+	Relation index_rel;
+	ScanKey scankeys;
+	int nscankeys;
+	IndexScanDesc index_scandesc;
+} ArrowIndexScanState;
+
+/* ------------------------------------------------------------------------
+ * Exec
+ * ------------------------------------------------------------------------
+ */
+
+/*
+ * Build ScanKeys for the index from the index qual exprs. The exprs are
+ * constified first, so params and stable expressions are folded to constants.
+ *
+ * Returns the number of scankeys created (0 if a qual couldn't be
+ * transformed, e.g., a non-constant argument).
+ */
+static int
+arrow_index_scan_build_scankeys(ArrowIndexScanState *cstate, const List *qual_exprs)
+{
+	Relation rel = cstate->css.ss.ss_currentRelation;
+	Relation index_rel = cstate->index_rel;
+	const int2vector *indkeys = &index_rel->rd_index->indkey;
+	ListCell *lc;
+	int nkeys = 0;
+
+	cstate->scankeys = palloc0(list_length(qual_exprs) * sizeof(ScanKeyData));
+
+	foreach (lc, qual_exprs)
+	{
+		Expr *qual = lfirst(lc);
+
+		if (!IsA(qual, OpExpr) || list_length(((OpExpr *) qual)->args) != 2)
+		{
+			continue;
+		}
+
+		OpExpr *opexpr = (OpExpr *) qual;
+		Expr *leftop = linitial(opexpr->args);
+		Expr *rightop = lsecond(opexpr->args);
+		Var *var = NULL;
+		Expr *arg = NULL;
+		Oid opno = opexpr->opno;
+
+		if (IsA(leftop, Var) && IsA(rightop, Const))
+		{
+			var = (Var *) leftop;
+			arg = rightop;
+		}
+		else if (IsA(rightop, Var) && IsA(leftop, Const))
+		{
+			var = (Var *) rightop;
+			arg = leftop;
+			opno = get_commutator(opno);
+		}
+		else
+		{
+			continue;
+		}
+
+		/* Map the chunk attno to the index column number */
+		int index_attno = 0;
+
+		for (int i = 0; i < indkeys->dim1; i++)
+		{
+			if (indkeys->values[i] == var->varattno)
+			{
+				index_attno = i + 1;
+				break;
+			}
+		}
+
+		if (index_attno == 0)
+		{
+			continue;
+		}
+
+		TypeCacheEntry *tce = lookup_type_cache(var->vartype, TYPECACHE_BTREE_OPFAMILY);
+		int strategy = get_op_opfamily_strategy(opno, tce->btree_opf);
+
+		if (strategy == InvalidStrategy)
+		{
+			continue;
+		}
+
+		ScanKeyEntryInitialize(&cstate->scankeys[nkeys++],
+							   0,
+							   index_attno,
+							   strategy,
+							   ((Const *) arg)->consttype,
+							   opexpr->inputcollid,
+							   opexpr->opfuncid,
+							   ((Const *) arg)->constvalue);
+		(void) rel;
+	}
+
+	return nkeys;
+}
+
+static bool
+arrow_index_scan_fetch(void *fetch_state, ScanDirection direction, TupleTableSlot *slot)
+{
+	ArrowIndexScanState *cstate = fetch_state;
+
+	/*
+	 * Continue consuming the current batch directly from the slot
+	 * (slot-driven unwrapping, as in ArrowScan). Only fetch a new batch
+	 * from the index once the current one is consumed.
+	 */
+	if (arrow_slot_try_getnext(slot, direction))
+	{
+		slot->tts_tableOid = RelationGetRelid(cstate->css.ss.ss_currentRelation);
+		return true;
+	}
+
+	/*
+	 * Need a new batch from the index. The index fetch machinery's
+	 * continuation state (xs_heap_continue) may be stale since the
+	 * slot was consumed outside of it, so force a fresh TID fetch.
+	 */
+	cstate->index_scandesc->xs_heap_continue = false;
+	return index_getnext_slot(cstate->index_scandesc, direction, slot);
+}
+
+static TupleTableSlot *
+arrow_index_scan_exec(CustomScanState *node)
+{
+	ArrowIndexScanState *cstate = (ArrowIndexScanState *) node;
+	EState *estate = node->ss.ps.state;
+
+	if (estate->es_direction != ForwardScanDirection)
+	{
+		elog(ERROR, "ArrowIndexScan does not support backward scans");
+	}
+
+	if (cstate->index_scandesc == NULL)
+	{
+		cstate->index_scandesc = index_beginscan(node->ss.ss_currentRelation,
+												 cstate->index_rel,
+												 estate->es_snapshot,
+												 NULL,
+												 cstate->nscankeys,
+												 0);
+		index_rescan(cstate->index_scandesc, cstate->scankeys, cstate->nscankeys, NULL, 0);
+	}
+
+	return arrow_scan_exec_quals(&cstate->aqstate, &node->ss, arrow_index_scan_fetch, cstate);
+}
+
+static void
+arrow_index_scan_begin(CustomScanState *node, EState *estate, int eflags)
+{
+	ArrowIndexScanState *cstate = (ArrowIndexScanState *) node;
+
+	/* Open the index relation */
+	cstate->index_rel = index_open(cstate->indexoid, AccessShareLock);
+
+	/* Initialize the shared qual-execution state */
+	arrow_scan_quals_init(&cstate->aqstate, &node->ss, cstate->vectorized_quals_orig);
+
+	/* Build the index scankeys from the (constified) index quals */
+	PlannerGlobal glob = {
+		.boundParams = estate->es_param_list_info,
+	};
+	PlannerInfo root = {
+		.glob = &glob,
+	};
+	ListCell *lc;
+	List *indexquals_constified = NIL;
+
+	foreach (lc, cstate->indexqual_exprs)
+	{
+		Node *constified = estimate_expression_value(&root, (Node *) lfirst(lc));
+		indexquals_constified = lappend(indexquals_constified, constified);
+	}
+
+	cstate->nscankeys = arrow_index_scan_build_scankeys(cstate, indexquals_constified);
+}
+
+static void
+arrow_index_scan_end(CustomScanState *node)
+{
+	ArrowIndexScanState *cstate = (ArrowIndexScanState *) node;
+
+	if (cstate->index_scandesc != NULL)
+	{
+		index_endscan(cstate->index_scandesc);
+	}
+
+	if (cstate->index_rel != NULL)
+	{
+		index_close(cstate->index_rel, AccessShareLock);
+	}
+
+	vector_qual_state_reset(&cstate->aqstate.vqstate);
+}
+
+static void
+arrow_index_scan_rescan(CustomScanState *node)
+{
+	ArrowIndexScanState *cstate = (ArrowIndexScanState *) node;
+
+	/*
+	 * Rebuild the index scankeys: they may contain folded params whose
+	 * values changed since the scan started (e.g., on the inner side of a
+	 * nested loop).
+	 */
+	if (cstate->nscankeys > 0)
+	{
+		PlannerGlobal glob = {
+			.boundParams = node->ss.ps.state->es_param_list_info,
+		};
+		PlannerInfo root = {
+			.glob = &glob,
+		};
+		ListCell *lc;
+		List *indexquals_constified = NIL;
+
+		foreach (lc, cstate->indexqual_exprs)
+		{
+			Node *constified = estimate_expression_value(&root, (Node *) lfirst(lc));
+			indexquals_constified = lappend(indexquals_constified, constified);
+		}
+
+		cstate->nscankeys = arrow_index_scan_build_scankeys(cstate, indexquals_constified);
+	}
+
+	if (cstate->index_scandesc != NULL)
+	{
+		index_rescan(cstate->index_scandesc, cstate->scankeys, cstate->nscankeys, NULL, 0);
+	}
+
+	/* Reset the scan slot so any partially consumed batch is dropped */
+	ExecScanReScan((ScanState *) node);
+}
+
+static void
+arrow_index_scan_explain(CustomScanState *node, List *ancestors, ExplainState *es)
+{
+	ArrowIndexScanState *cstate = (ArrowIndexScanState *) node;
+
+	ExplainPropertyText("Index", RelationGetRelationName(cstate->index_rel), es);
+
+	if (cstate->indexqual_exprs != NIL)
+	{
+		ts_show_scan_qual(cstate->indexqual_exprs, "Pruning Cond", &node->ss.ps, ancestors, es);
+	}
+
+	ts_show_scan_qual(cstate->vectorized_quals_orig,
+					  "Vectorized Filter",
+					  &node->ss.ps,
+					  ancestors,
+					  es);
+
+	if (!node->ss.ps.plan->qual && cstate->vectorized_quals_orig)
+	{
+		/*
+		 * The normal explain won't show this if there are no normal quals but
+		 * only the vectorized ones.
+		 */
+		ts_show_instrumentation_count("Rows Removed by Filter", 1, &node->ss.ps, es);
+	}
+
+	if (es->analyze && cstate->index_scandesc != NULL &&
+		ts_is_zonemap_am(cstate->index_rel->rd_rel->relam))
+	{
+		uint64 evaluated, matched;
+
+		ts_zonemap_scan_prune_stats(cstate->index_scandesc, &evaluated, &matched);
+		ExplainPropertyInteger("Segments Evaluated", NULL, (int64) evaluated, es);
+		ExplainPropertyInteger("Segments Pruned", NULL, (int64) (evaluated - matched), es);
+	}
+}
+
+/* ------------------------------------------------------------------------
+ * Plan
+ * ------------------------------------------------------------------------
+ */
+
+static CustomPathMethods arrow_index_scan_path_methods;
+static CustomScanMethods arrow_index_scan_plan_methods;
+static CustomExecMethods arrow_index_scan_exec_methods;
+
+static Plan *
+arrow_index_scan_plan_create(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path, List *tlist,
+							 List *scan_clauses, List *custom_plans)
+{
+	ArrowIndexScanPath *aipath = (ArrowIndexScanPath *) best_path;
+	CustomScan *plan = makeNode(CustomScan);
+	RangeTblEntry *rte = root->simple_rte_array[rel->relid];
+	Relation relation = RelationIdGetRelation(rte->relid);
+	HypercoreInfo *hcinfo = RelationGetHypercoreInfo(relation);
+	QualProcessState qpi = {
+		.rel = relation,
+		.relid = rel->relid,
+	};
+	VectorQualInfo vqinfo = {
+		.rti = rel->relid,
+		.maxattno = hcinfo->num_columns,
+		.vector_attrs = arrow_scan_build_vector_attrs(hcinfo->columns, hcinfo->num_columns),
+	};
+
+	Assert(rel->rtekind == RTE_RELATION);
+
+	plan->flags = best_path->flags;
+	plan->methods = &arrow_index_scan_plan_methods;
+	plan->scan.scanrelid = rel->relid;
+	plan->scan.plan.targetlist = tlist;
+
+	scan_clauses = extract_actual_clauses(scan_clauses, false);
+
+	/*
+	 * Classify quals into vectorized, segmentby and regular quals. No
+	 * scankey pushdown to the TAM: the index does the segment pruning
+	 * instead.
+	 */
+	classify_quals(&qpi, &vqinfo, scan_clauses);
+
+	plan->scan.plan.qual = qpi.nonsegmentby_quals;
+	plan->custom_exprs = list_make3(qpi.vectorized_quals, qpi.segmentby_quals, NIL);
+	plan->custom_private = list_make2(makeInteger((int) aipath->indexoid), aipath->indexqual_exprs);
+
+	RelationClose(relation);
+
+	return &plan->scan.plan;
+}
+
+static Node *
+arrow_index_scan_state_create(CustomScan *cscan)
+{
+	ArrowIndexScanState *cstate =
+		(ArrowIndexScanState *) newNode(sizeof(ArrowIndexScanState), T_CustomScanState);
+
+	cstate->css.methods = &arrow_index_scan_exec_methods;
+	cstate->css.slotOps = &TTSOpsArrowTuple;
+	cstate->vectorized_quals_orig = linitial(cscan->custom_exprs);
+	cstate->segmentby_quals = lsecond(cscan->custom_exprs);
+	cstate->indexoid = (Oid) intVal(linitial(cscan->custom_private));
+	cstate->indexqual_exprs = (List *) lsecond(cscan->custom_private);
+
+	if (cstate->segmentby_quals != NIL)
+	{
+		cstate->aqstate.segmentby_exprstate = ExecInitQual(cstate->segmentby_quals, (PlanState *) cstate);
+	}
+
+	return (Node *) &cstate->css;
+}
+
+/* ------------------------------------------------------------------------
+ * Path generation
+ * ------------------------------------------------------------------------
+ */
+
+static CustomPathMethods arrow_index_scan_path_methods = {
+	.CustomName = ARROW_INDEX_SCAN_NODE_NAME,
+	.PlanCustomPath = arrow_index_scan_plan_create,
+};
+
+static CustomScanMethods arrow_index_scan_plan_methods = {
+	.CustomName = ARROW_INDEX_SCAN_NODE_NAME,
+	.CreateCustomScanState = arrow_index_scan_state_create,
+};
+
+static struct CustomExecMethods arrow_index_scan_exec_methods = {
+	.CustomName = ARROW_INDEX_SCAN_NODE_NAME,
+	.BeginCustomScan = arrow_index_scan_begin,
+	.ExecCustomScan = arrow_index_scan_exec,
+	.EndCustomScan = arrow_index_scan_end,
+	.ReScanCustomScan = arrow_index_scan_rescan,
+	.ExplainCustomScan = arrow_index_scan_explain,
+};
+
+Relation
+arrow_index_scan_index_relation(const PlanState *planstate)
+{
+	Assert(is_arrow_index_scan(planstate->plan));
+	return ((const ArrowIndexScanState *) planstate)->index_rel;
+}
+
+bool
+is_arrow_index_scan(const Plan *plan)
+{
+	return IsA(plan, CustomScan) &&
+		   ((const CustomScan *) plan)->methods == &arrow_index_scan_plan_methods;
+}
+
+/*
+ * Cost an ArrowIndexScan path: the index scan cost (from the wrapped index
+ * path) plus vectorized processing of the selected batches.
+ */
+static void
+cost_arrow_index_scan(ArrowIndexScanPath *aipath, PlannerInfo *root, RelOptInfo *rel)
+{
+	Path *path = &aipath->custom_path.path;
+
+	/* Rows selected by the index quals */
+	Selectivity sel =
+		clauselist_selectivity(root, aipath->indexquals, rel->relid, JOIN_INNER, NULL);
+	double rows = rel->tuples * sel;
+
+	/*
+	 * Cost: scanning the zonemap's entries plus fetching the matching
+	 * segments and vectorized processing of their rows. There is no per-row
+	 * index fetch cost: rows are processed a batch at a time, so the per-row
+	 * cost is a fraction of the usual.
+	 */
+	Cost index_cost = ts_zonemap_estimate_scan_cost(aipath->indexoid);
+
+	path->startup_cost = 0;
+	path->total_cost = index_cost + (rows * cpu_tuple_cost * 0.1) + (rows / 500.0) * 2.0;
+
+	path->rows = rows;
+}
+
+/*
+ * Check whether a restriction clause can be used as a pruning qual for a
+ * zonemap index: an OpExpr with a Var on one of the index's columns and an
+ * operator in the index's operator family.
+ */
+static bool
+match_restriction_to_zonemap(RestrictInfo *rinfo, IndexOptInfo *index)
+{
+	Expr *clause = rinfo->clause;
+
+	if (!IsA(clause, OpExpr) || list_length(((OpExpr *) clause)->args) != 2)
+	{
+		return false;
+	}
+
+	OpExpr *opexpr = (OpExpr *) clause;
+	Expr *leftop = linitial(opexpr->args);
+	Expr *rightop = lsecond(opexpr->args);
+	Var *var = NULL;
+
+	if (IsA(leftop, Var))
+		var = (Var *) leftop;
+	else if (IsA(rightop, Var))
+		var = (Var *) rightop;
+	else
+		return false;
+
+	for (int i = 0; i < index->nkeycolumns; i++)
+	{
+		if (index->indexkeys[i] == var->varattno &&
+			op_in_opfamily(opexpr->opno, index->opfamily[i]))
+			return true;
+	}
+
+	return false;
+}
+
+/*
+ * Generate ArrowIndexScan paths for zonemap indexes on the relation: match
+ * the relation's restriction clauses to each zonemap index and create a path
+ * that uses the index for segment pruning.
+ */
+void
+arrow_index_scan_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Hypertable *ht)
+{
+	ListCell *lc;
+
+	foreach (lc, rel->indexlist)
+	{
+		IndexOptInfo *index = lfirst_node(IndexOptInfo, lc);
+
+		if (!ts_is_zonemap_am(get_rel_relam(index->indexoid)))
+			continue;
+
+		/* Partial indexes are not supported */
+		if (index->indpred != NIL)
+			continue;
+
+		/* Match restriction clauses to the index */
+		List *indexquals = NIL;
+		ListCell *lc2;
+
+		foreach (lc2, rel->baserestrictinfo)
+		{
+			RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc2);
+
+			if (rinfo->pseudoconstant)
+			{
+				continue;
+			}
+
+			/* The qual must reference only this relation */
+			if (!bms_equal(rinfo->clause_relids, rel->relids))
+			{
+				continue;
+			}
+
+			if (match_restriction_to_zonemap(rinfo, index))
+			{
+				indexquals = lappend(indexquals, rinfo);
+			}
+		}
+
+		if (indexquals == NIL)
+		{
+			continue;
+		}
+
+		ArrowIndexScanPath *aipath =
+			(ArrowIndexScanPath *) newNode(sizeof(ArrowIndexScanPath), T_CustomPath);
+		Path *cpath = &aipath->custom_path.path;
+
+		cpath->pathtype = T_CustomScan;
+		cpath->parent = rel;
+		cpath->pathtarget = rel->reltarget;
+		cpath->param_info = NULL;
+		cpath->parallel_aware = false;
+		cpath->parallel_safe = rel->consider_parallel;
+		cpath->parallel_workers = 0;
+		cpath->pathkeys = NIL;
+
+		aipath->custom_path.flags = CUSTOMPATH_SUPPORT_PROJECTION;
+		aipath->custom_path.methods = &arrow_index_scan_path_methods;
+		aipath->indexoid = index->indexoid;
+		aipath->indexquals = indexquals;
+		aipath->indexqual_exprs = NIL;
+
+		foreach (lc2, indexquals)
+		{
+			RestrictInfo *rinfo = lfirst(lc2);
+			aipath->indexqual_exprs = lappend(aipath->indexqual_exprs, rinfo->clause);
+		}
+
+		cost_arrow_index_scan(aipath, root, rel);
+
+		add_path(rel, cpath);
+	}
+}
+
+void
+_arrow_index_scan_init(void)
+{
+	TryRegisterCustomScanMethods(&arrow_index_scan_plan_methods);
+}

@@ -49,6 +49,10 @@
 #include <catalog/pg_type.h>
 #include <commands/defrem.h>
 #include <fmgr.h>
+#include <optimizer/clauses.h>
+#include <optimizer/cost.h>
+#include <optimizer/optimizer.h>
+#include <optimizer/pathnode.h>
 #include <storage/bufmgr.h>
 #include <storage/itemptr.h>
 #include <storage/lockdefs.h>
@@ -1089,6 +1093,10 @@ typedef struct ZonemapScanState
 	int nkeys;
 	bool all_vector; /* All scankeys have vector predicates */
 
+	/* Pruning statistics for EXPLAIN ANALYZE */
+	uint64 entries_evaluated; /* Entries tested against the quals */
+	uint64 entries_matched;	  /* Entries whose ranges overlap the quals */
+
 	/* Current batch (page) being consumed */
 	BlockNumber cur_blk;
 	char *batch;	 /* Copy of the current page's payload */
@@ -1255,18 +1263,26 @@ zonemap_filter_batch(ZonemapScanState *zmstate)
 
 	/* Start with all entries matching */
 	for (uint32 w = 0; w < zmstate->nwords; w++)
+	{
 		zmstate->result[w] = ~0ULL;
+	}
+
+	zmstate->entries_evaluated += n;
 
 	/* Clear bits beyond n in the last word */
 	if (n % 64)
+	{
 		zmstate->result[n / 64] = ~0ULL >> (64 - n % 64);
+	}
 
 	for (int k = 0; k < zmstate->nkeys; k++)
 	{
 		ZonemapScanKey *key = &zmstate->keys[k];
 
 		if (key->colno < 0 || key->colno >= info->ncolumns)
+		{
 			continue;
+		}
 
 		const ZonemapColumn *column = &info->columns[key->colno];
 
@@ -1447,6 +1463,7 @@ zonemap_gettuple(IndexScanDesc scan, ScanDirection dir)
 				scan->xs_heaptid = tids[idx];
 				scan->xs_recheck = true;
 				zmstate->cur_idx = idx + 1;
+				zmstate->entries_matched++;
 				return true;
 			}
 
@@ -1633,8 +1650,12 @@ zonemap_costestimate(struct PlannerInfo *root, struct IndexPath *path, double lo
 
 	if (index_rel != NULL && zonemap_read_metapage(index_rel, &meta))
 	{
+		/*
+		 * The index is scanned sequentially: one page read per data page
+		 * plus a cheap per-entry evaluation.
+		 */
 		*indexPages = RelationGetNumberOfBlocks(index_rel);
-		*indexTotalCost = (Cost) meta.total_entries * 0.005;
+		*indexTotalCost = (Cost) *indexPages * 1.0 + (Cost) meta.total_entries * cpu_operator_cost;
 	}
 	else
 	{
@@ -1647,9 +1668,27 @@ zonemap_costestimate(struct PlannerInfo *root, struct IndexPath *path, double lo
 		RelationClose(index_rel);
 	}
 
-	/* Selectivity: assume the zonemap filters to a small fraction of the
-	 * segments for selective quals. Use a conservative default. */
-	*indexSelectivity = 0.1;
+	/*
+	 * Selectivity: the zonemap returns the segments (and rowstore rows)
+	 * whose value ranges overlap the quals. The regular clause selectivity
+	 * is a reasonable approximation of the fraction of the table covered by
+	 * matching segments: segments are big, so the estimate skews
+	 * conservative (more segments overlap a range than the row selectivity
+	 * would suggest), which is the right direction for a pruning index.
+	 */
+	{
+		List *rinfos = NIL;
+		ListCell *lc;
+
+		foreach (lc, path->indexclauses)
+		{
+			IndexClause *iclause = lfirst_node(IndexClause, lc);
+			rinfos = lappend(rinfos, iclause->rinfo);
+		}
+
+		*indexSelectivity =
+			clauselist_selectivity(root, rinfos, path->path.parent->relid, JOIN_INNER, NULL);
+	}
 }
 
 /* ------------------------------------------------------------------------
@@ -1728,6 +1767,52 @@ ts_zonemap_handler(PG_FUNCTION_ARGS)
  * Check whether an AM oid is the zonemap index access method. The oid is
  * looked up once and cached.
  */
+/*
+ * Estimate the cost of scanning a zonemap index's entries: one page read per
+ * data page plus a cheap per-entry evaluation. Used by ArrowIndexScan for
+ * path costing.
+ */
+Cost
+ts_zonemap_estimate_scan_cost(Oid indexoid)
+{
+	ZonemapMetapage meta;
+	Relation index_rel = RelationIdGetRelation(indexoid);
+	Cost cost = 100;
+
+	if (index_rel == NULL)
+	{
+		return cost;
+	}
+
+	if (zonemap_read_metapage(index_rel, &meta))
+	{
+		cost = (Cost) RelationGetNumberOfBlocks(index_rel) * 1.0 +
+			   (Cost) meta.total_entries * cpu_operator_cost;
+	}
+
+	RelationClose(index_rel);
+	return cost;
+}
+
+/*
+ * Fetch pruning statistics for a scan: entries evaluated and entries matched
+ * (returned as candidates). The number of pruned entries is the difference.
+ */
+void
+ts_zonemap_scan_prune_stats(IndexScanDesc scan, uint64 *evaluated, uint64 *matched)
+{
+	ZonemapScanState *zmstate = scan->opaque;
+
+	if (zmstate == NULL)
+	{
+		*evaluated = *matched = 0;
+		return;
+	}
+
+	*evaluated = zmstate->entries_evaluated;
+	*matched = zmstate->entries_matched;
+}
+
 bool
 ts_is_zonemap_am(Oid amoid)
 {

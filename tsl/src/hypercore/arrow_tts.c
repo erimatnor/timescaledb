@@ -304,6 +304,13 @@ tts_arrow_store_tuple(TupleTableSlot *slot, TupleTableSlot *child_slot, uint16 t
 			ExecClearTuple(aslot->compressed_slot);
 		}
 
+		/*
+		 * A non-compressed tuple is a "batch of one" that has not been
+		 * through any vectorized filtering, so clear any qual result bitmap
+		 * left over from a previously stored compressed batch.
+		 */
+		aslot->arrow_qual_result = NULL;
+
 		/* Total row count is always 1 for a regular (non-compressed) tuple */
 		aslot->total_row_count = 1;
 	}
