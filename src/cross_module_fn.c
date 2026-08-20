@@ -14,6 +14,7 @@
 #include "export.h"
 #include "guc.h"
 #include "license_guc.h"
+#include <catalog/pg_am.h>
 
 #define CROSSMODULE_WRAPPER(func)                                                                  \
 	TS_FUNCTION_INFO_V1(ts_##func);                                                                \
@@ -107,6 +108,7 @@ CROSSMODULE_WRAPPER(get_compressed_chunk_index_for_recompression);
 CROSSMODULE_WRAPPER(hypercore_handler);
 CROSSMODULE_WRAPPER(hypercore_proxy_handler);
 CROSSMODULE_WRAPPER(zonemap_handler);
+CROSSMODULE_WRAPPER(sbtree_handler);
 CROSSMODULE_WRAPPER(is_compressed_tid);
 CROSSMODULE_WRAPPER(merge_chunks);
 CROSSMODULE_WRAPPER(split_chunk);
@@ -300,6 +302,46 @@ process_hypercore_handler(PG_FUNCTION_ARGS)
 
 	error_no_default_fn_pg_community(fcinfo);
 	pg_unreachable();
+}
+
+static Datum
+process_sbtree_handler(PG_FUNCTION_ARGS)
+{
+	/* See process_hypercore_proxy_handler() */
+	if (!ts_license_is_apache())
+	{
+		ts_license_enable_module_loading();
+	}
+
+	if (ts_cm_functions->sbtree_handler != process_sbtree_handler)
+	{
+		return ts_cm_functions->sbtree_handler(fcinfo);
+	}
+
+	/*
+	 * The community fallback: a minimal sparse-btree handler. Cannot call
+	 * GetIndexAmRoutine(BTREE_AM_OID) here, because the handler is invoked
+	 * when pg_am rows are inserted during extension creation, before the
+	 * catalog is fully consistent.
+	 */
+	IndexAmRoutine *amroutine = makeNode(IndexAmRoutine);
+
+	amroutine->amstrategies = 0;
+	amroutine->amsupport = 1;
+	amroutine->amoptsprocnum = 0;
+	amroutine->amcanorder = true;
+	amroutine->amcanmulticol = true;
+	amroutine->amoptionalkey = true;
+	amroutine->amsearcharray = true;
+	amroutine->amsearchnulls = true;
+	amroutine->amstorage = true;
+	amroutine->ampredlocks = true;
+	amroutine->amgetbitmap = NULL;
+	amroutine->amkeytype = InvalidOid;
+	amroutine->amoptions = error_hypercore_proxy_index_options;
+	amroutine->amproperty = NULL;
+
+	PG_RETURN_POINTER(amroutine);
 }
 
 static Datum
@@ -538,6 +580,7 @@ TSDLLEXPORT CrossModuleFunctions ts_cm_functions_default = {
 	.hypercore_handler = process_hypercore_handler,
 	.hypercore_proxy_handler = process_hypercore_proxy_handler,
 	.zonemap_handler = process_zonemap_handler,
+	.sbtree_handler = process_sbtree_handler,
 	.is_compressed_tid = error_no_default_fn_pg_community,
 	.hypercore_decompress_update_segment = NULL,
 

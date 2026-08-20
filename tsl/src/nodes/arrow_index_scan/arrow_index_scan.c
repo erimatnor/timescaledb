@@ -43,14 +43,15 @@
 #include "guc.h"
 #include "hypercore/arrow_tts.h"
 #include "hypercore/hypercore_handler.h"
+#include "hypercore/sbtree.h"
 #include "hypercore/vector_quals.h"
 #include "hypercore/zonemap.h"
 #include "import/commands/explain.h"
-#include <commands/explain.h>
-#include <commands/explain_format.h>
 #include "nodes/arrow_scan/arrow_scan_common.h"
-#include <optimizer/planmain.h>
 #include "nodes/columnar_scan/vector_quals.h"
+#include <commands/explain.h>
+#include <optimizer/planmain.h>
+#include <utils.h>
 
 #define ARROW_INDEX_SCAN_NODE_NAME "ArrowIndexScan"
 
@@ -220,12 +221,19 @@ arrow_index_scan_exec(CustomScanState *node)
 
 	if (cstate->index_scandesc == NULL)
 	{
-		cstate->index_scandesc = index_beginscan(node->ss.ss_currentRelation,
-												 cstate->index_rel,
-												 estate->es_snapshot,
-												 NULL,
-												 cstate->nscankeys,
-												 0);
+		cstate->index_scandesc = index_beginscan_compat(node->ss.ss_currentRelation,
+														cstate->index_rel,
+														estate->es_snapshot,
+														NULL,
+														cstate->nscankeys,
+														0);
+
+		/* ArrowIndexScan reads whole segments, not rows in index order */
+		if (ts_is_sbtree_index(cstate->index_rel))
+		{
+			ts_sbtree_scan_set_segment_mode(cstate->index_scandesc);
+		}
+
 		index_rescan(cstate->index_scandesc, cstate->scankeys, cstate->nscankeys, NULL, 0);
 	}
 
@@ -236,6 +244,11 @@ static void
 arrow_index_scan_begin(CustomScanState *node, EState *estate, int eflags)
 {
 	ArrowIndexScanState *cstate = (ArrowIndexScanState *) node;
+
+	if (cstate->segmentby_quals != NIL)
+	{
+		cstate->aqstate.segmentby_exprstate = ExecInitQual(cstate->segmentby_quals, &node->ss.ps);
+	}
 
 	/* Open the index relation */
 	cstate->index_rel = index_open(cstate->indexoid, AccessShareLock);
@@ -397,9 +410,10 @@ arrow_index_scan_plan_create(PlannerInfo *root, RelOptInfo *rel, CustomPath *bes
 	/*
 	 * Classify quals into vectorized, segmentby and regular quals. No
 	 * scankey pushdown to the TAM: the index does the segment pruning
-	 * instead.
+	 * instead, and this node never applies table scan keys, so all quals
+	 * must stay in the other lists.
 	 */
-	classify_quals(&qpi, &vqinfo, scan_clauses);
+	classify_quals(&qpi, &vqinfo, scan_clauses, false);
 
 	plan->scan.plan.qual = qpi.nonsegmentby_quals;
 	plan->custom_exprs = list_make3(qpi.vectorized_quals, qpi.segmentby_quals, NIL);
@@ -423,11 +437,10 @@ arrow_index_scan_state_create(CustomScan *cscan)
 	cstate->indexoid = (Oid) intVal(linitial(cscan->custom_private));
 	cstate->indexqual_exprs = (List *) lsecond(cscan->custom_private);
 
-	if (cstate->segmentby_quals != NIL)
-	{
-		cstate->aqstate.segmentby_exprstate = ExecInitQual(cstate->segmentby_quals, (PlanState *) cstate);
-	}
-
+	/*
+	 * The segmentby quals are initialized in arrow_index_scan_begin() since
+	 * the executor state is not yet set up when this function is called.
+	 */
 	return (Node *) &cstate->css;
 }
 
@@ -489,7 +502,13 @@ cost_arrow_index_scan(ArrowIndexScanPath *aipath, PlannerInfo *root, RelOptInfo 
 	 * index fetch cost: rows are processed a batch at a time, so the per-row
 	 * cost is a fraction of the usual.
 	 */
-	Cost index_cost = ts_zonemap_estimate_scan_cost(aipath->indexoid);
+	/*
+	 * Cost of scanning the index's entries: zonemap indexes are scanned
+	 * sequentially, while the sparse btree is descended (O(log n)).
+	 */
+	Cost index_cost = ts_is_zonemap_am(ts_get_rel_am(aipath->indexoid)) ?
+						  ts_zonemap_estimate_scan_cost(aipath->indexoid) :
+						  (Cost) (2.0 + 0.1 * log(rel->tuples + 1));
 
 	path->startup_cost = 0;
 	path->total_cost = index_cost + (rows * cpu_tuple_cost * 0.1) + (rows / 500.0) * 2.0;
@@ -518,17 +537,52 @@ match_restriction_to_zonemap(RestrictInfo *rinfo, IndexOptInfo *index)
 	Var *var = NULL;
 
 	if (IsA(leftop, Var))
+	{
 		var = (Var *) leftop;
+	}
 	else if (IsA(rightop, Var))
+	{
 		var = (Var *) rightop;
+	}
 	else
+	{
 		return false;
+	}
 
 	for (int i = 0; i < index->nkeycolumns; i++)
 	{
-		if (index->indexkeys[i] == var->varattno &&
-			op_in_opfamily(opexpr->opno, index->opfamily[i]))
-			return true;
+		if (index->indexkeys[i] != var->varattno)
+		{
+			continue;
+		}
+
+		/*
+		 * Check that the operator is a btree comparison operator for the
+		 * column's type. Use the type's btree opfamily rather than the
+		 * index's opclass family: the sparse index AMs (zonemap, sparse
+		 * btree) declare their own opclasses in separate opfamilies, but the
+		 * query's operators live in the type's standard btree opfamily.
+		 */
+		TypeCacheEntry *tce = lookup_type_cache(var->vartype, TYPECACHE_BTREE_OPFAMILY);
+
+		if (tce->btree_opf == InvalidOid || !op_in_opfamily(opexpr->opno, tce->btree_opf))
+		{
+			continue;
+		}
+
+		/*
+		 * A sparse btree scans its entries with a btree scan, which needs a
+		 * comparison function in the index's opfamily for the operator's
+		 * types. The opfamilies only have same-type comparison functions, so
+		 * cross-type operators (e.g., timestamptz >= date) cannot be used.
+		 */
+		if (index->relam != InvalidOid && ts_is_sbtree_am(index->relam) &&
+			!op_in_opfamily(opexpr->opno, index->opfamily[i]))
+		{
+			continue;
+		}
+
+		return true;
 	}
 
 	return false;
@@ -548,12 +602,27 @@ arrow_index_scan_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Hypertable
 	{
 		IndexOptInfo *index = lfirst_node(IndexOptInfo, lc);
 
-		if (!ts_is_zonemap_am(get_rel_relam(index->indexoid)))
+		if (!ts_is_zonemap_am(ts_get_rel_am(index->indexoid)) &&
+			!ts_is_sbtree_am(ts_get_rel_am(index->indexoid)))
+		{
 			continue;
+		}
 
 		/* Partial indexes are not supported */
 		if (index->indpred != NIL)
+		{
 			continue;
+		}
+
+		/*
+		 * Segment mode only handles a sparse btree on a single column. An
+		 * index with leading segmentby columns is used by regular index
+		 * scans.
+		 */
+		if (ts_is_sbtree_am(ts_get_rel_am(index->indexoid)) && index->nkeycolumns > 2)
+		{
+			continue;
+		}
 
 		/* Match restriction clauses to the index */
 		List *indexquals = NIL;

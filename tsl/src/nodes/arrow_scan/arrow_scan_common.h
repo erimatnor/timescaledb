@@ -92,7 +92,8 @@ extern TupleTableSlot *arrow_scan_exec_quals(ArrowScanQualState *aqstate, ScanSt
 /* Plan-time qual processing */
 extern bool match_relvar(Expr *expr, Index relid);
 extern List *process_scan_key_quals(QualProcessState *qpi, const List *quals);
-extern void classify_quals(QualProcessState *qpi, const VectorQualInfo *vqinfo, List *quals);
+extern void classify_quals(QualProcessState *qpi, const VectorQualInfo *vqinfo, List *quals,
+						   bool scankey_pushdown);
 extern ScanKey create_scankeys_from_quals(Relation rel, Index relid, const List *quals);
 extern bool *arrow_scan_build_vector_attrs(const ColumnCompressionSettings *columns,
 										   int numcolumns);

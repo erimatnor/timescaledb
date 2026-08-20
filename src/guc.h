@@ -192,6 +192,7 @@ typedef enum UseAccessMethod
 } UseAccessMethod;
 
 extern TSDLLEXPORT bool ts_guc_enable_hypercore_scankey_pushdown;
+extern TSDLLEXPORT bool ts_guc_enable_arrow_index_scan;
 extern TSDLLEXPORT int ts_guc_hypercore_arrow_cache_max_entries;
 extern TSDLLEXPORT int ts_guc_enable_transparent_decompression;
 

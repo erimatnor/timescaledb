@@ -26,6 +26,7 @@
 #include "dimension.h"
 #include "guc.h"
 #include "hypercore/hypercore_handler.h"
+#include "hypercore/sbtree.h"
 #include "hypercore/utils.h"
 #include "hypertable.h"
 #include "hypertable_cache.h"
@@ -239,6 +240,9 @@ tsl_ddl_command_start(ProcessUtilityArgs *args)
 			}
 			break;
 		}
+		case T_IndexStmt:
+			sbtree_process_index_stmt(castNode(IndexStmt, args->parsetree));
+			break;
 		case T_CopyStmt:
 			result = process_copy(args);
 			break;

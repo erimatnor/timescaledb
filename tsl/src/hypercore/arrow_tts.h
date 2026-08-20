@@ -28,8 +28,6 @@
 
 #include <limits.h>
 
-typedef struct ArrowColumnCacheEntry ArrowColumnCacheEntry;
-
 /*
  * An Arrow tuple slot is a meta-slot representing a compressed and columnar
  * relation that stores data in two separate child relations: one for
@@ -71,8 +69,9 @@ typedef struct ArrowTupleTableSlot
 							  * value has index 1. If the index is 0 it means the
 							  * child slot points to a non-compressed tuple. */
 	uint16 total_row_count;
-	ArrowColumnCache arrow_cache;
-	ArrowColumnCacheEntry *arrow_cache_entry;
+	ArrowColumnCache arrow_cache;			  /* The slot's own cache */
+	ArrowColumnCache *acache;				  /* The cache in use: own or shared */
+	ArrowColumnCacheEntry *arrow_cache_entry; /* Pinned entry of the current tuple */
 	bool *referenced_attrs;
 	bool *segmentby_attrs;
 	bool *valid_attrs;		 /* Per-column validity up to "tts_nvalid" */
@@ -110,8 +109,10 @@ struct HypercoreInfo;
 
 extern const TupleTableSlotOps TTSOpsArrowTuple;
 
+extern void arrow_column_minmax(const ArrowArray *arr, Oid typid, Datum *minval, Datum *maxval,
+								bool *allnull);
 extern void arrow_slot_get_column_minmax(TupleTableSlot *slot, AttrNumber attno, Datum *minval,
-										  Datum *maxval, bool *isnull);
+										 Datum *maxval, bool *isnull);
 
 extern const int16 *arrow_slot_get_attribute_offset_map_slow(TupleTableSlot *slot);
 
@@ -121,6 +122,7 @@ extern const int16 *arrow_slot_get_attribute_offset_map_slow(TupleTableSlot *slo
 		arrow_slot_get_attribute_offset_map_slow(slot)
 
 extern TupleTableSlot *ExecStoreArrowTuple(TupleTableSlot *slot, uint16 tuple_index);
+extern void arrow_slot_set_arrow_cache(TupleTableSlot *slot, ArrowColumnCache *acache);
 
 #define TTS_IS_ARROWTUPLE(slot) ((slot)->tts_ops == &TTSOpsArrowTuple)
 
@@ -155,6 +157,17 @@ extern TupleTableSlot *ExecStoreArrowTuple(TupleTableSlot *slot, uint16 tuple_in
 #define OFFSET_BITS (10U)
 #define OFFSET_LIMIT ((uint64) 1UL << OFFSET_BITS)
 #define OFFSET_MASK (OFFSET_LIMIT - 1)
+
+/*
+ * Inline replacement for ItemPointerEquals(), which is a function call, for
+ * comparisons on the per-row fetch path.
+ */
+static inline bool
+tid_equals(const ItemPointerData *a, const ItemPointerData *b)
+{
+	return a->ip_posid == b->ip_posid && a->ip_blkid.bi_lo == b->ip_blkid.bi_lo &&
+		   a->ip_blkid.bi_hi == b->ip_blkid.bi_hi;
+}
 
 static inline void
 hypercore_tid_encode(ItemPointerData *out_tid, const ItemPointerData *in_tid, uint16 tuple_index)

@@ -123,7 +123,7 @@ DO $$
 BEGIN
   IF EXISTS (SELECT FROM pg_catalog.pg_class c
              JOIN pg_catalog.pg_am am ON c.relam = am.oid
-             WHERE am.amname IN ('hypercore', 'hypercore_proxy', 'zonemap')) THEN
+             WHERE am.amname IN ('hypercore', 'hypercore_proxy', 'zonemap', 'sparse_btree')) THEN
     RAISE EXCEPTION 'cannot downgrade while relations use the hypercore access method'
       USING HINT = 'Convert all tables to the heap access method and drop hypercore indexes before downgrading.';
   END IF;
@@ -140,10 +140,20 @@ DROP OPERATOR CLASS IF EXISTS timestamp_ops USING zonemap;
 DROP OPERATOR CLASS IF EXISTS bool_ops USING zonemap;
 DROP OPERATOR CLASS IF EXISTS date_ops USING zonemap;
 DROP OPERATOR CLASS IF EXISTS uuid_ops USING zonemap;
+DROP OPERATOR CLASS IF EXISTS int2_sbtree_ops USING sparse_btree;
+DROP OPERATOR CLASS IF EXISTS int4_sbtree_ops USING sparse_btree;
+DROP OPERATOR CLASS IF EXISTS int8_sbtree_ops USING sparse_btree;
+DROP OPERATOR CLASS IF EXISTS float4_sbtree_ops USING sparse_btree;
+DROP OPERATOR CLASS IF EXISTS float8_sbtree_ops USING sparse_btree;
+DROP OPERATOR CLASS IF EXISTS timestamptz_sbtree_ops USING sparse_btree;
+DROP OPERATOR CLASS IF EXISTS timestamp_sbtree_ops USING sparse_btree;
+DROP OPERATOR CLASS IF EXISTS date_sbtree_ops USING sparse_btree;
 DROP OPERATOR CLASS IF EXISTS int4_ops USING hypercore_proxy;
+DROP ACCESS METHOD IF EXISTS sparse_btree;
 DROP ACCESS METHOD IF EXISTS zonemap;
 DROP ACCESS METHOD IF EXISTS hypercore_proxy;
 DROP ACCESS METHOD IF EXISTS hypercore;
+DROP FUNCTION IF EXISTS ts_sbtree_handler(internal);
 DROP FUNCTION IF EXISTS ts_zonemap_handler(internal);
 DROP FUNCTION IF EXISTS ts_hypercore_proxy_handler(internal);
 DROP FUNCTION IF EXISTS ts_hypercore_handler(internal);

@@ -289,6 +289,7 @@ TSDLLEXPORT char *ts_guc_hypercore_indexam_whitelist;
 TSDLLEXPORT HypercoreCopyToBehavior ts_guc_hypercore_copy_to_behavior =
 	HYPERCORE_COPY_NO_COMPRESSED_DATA;
 TSDLLEXPORT bool ts_guc_enable_hypercore_scankey_pushdown = true;
+TSDLLEXPORT bool ts_guc_enable_arrow_index_scan = true;
 TSDLLEXPORT int ts_guc_hypercore_arrow_cache_max_entries;
 TSDLLEXPORT int ts_guc_enable_transparent_decompression = 1;
 
@@ -1807,7 +1808,7 @@ _guc_init(void)
 							   gettext_noop(
 								   "List of index access method names supported by hypercore."),
 							   /* valueAddr= */ &ts_guc_hypercore_indexam_whitelist,
-							   /* bootValue= */ "btree, hash, zonemap",
+							   /* bootValue= */ "btree, hash, zonemap, sparse_btree",
 							   PGC_USERSET,
 							   GUC_LIST_INPUT,
 							   NULL,
@@ -1831,6 +1832,20 @@ _guc_init(void)
 							 "Enable scan key pushdown for hypercore TAM",
 							 /* long_desc= */ NULL,
 							 /* valueAddr= */ &ts_guc_enable_hypercore_scankey_pushdown,
+							 /* bootValue= */ true,
+							 /* context= */ PGC_USERSET,
+							 /* flags= */ 0,
+							 /* check_hook= */ NULL,
+							 /* assign_hook= */ NULL,
+							 /* show_hook= */ NULL);
+
+	DefineCustomBoolVariable(/* name= */ MAKE_EXTOPTION("enable_arrow_index_scan"),
+							 /* short_desc= */
+							 "Enable ArrowIndexScan for hypercore",
+							 /* long_desc= */
+							 "Enable the ArrowIndexScan node, which scans hypercore "
+							 "chunks using zonemap and sparse btree indexes",
+							 /* valueAddr= */ &ts_guc_enable_arrow_index_scan,
 							 /* bootValue= */ true,
 							 /* context= */ PGC_USERSET,
 							 /* flags= */ 0,

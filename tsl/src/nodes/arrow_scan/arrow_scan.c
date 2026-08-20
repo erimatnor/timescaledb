@@ -391,7 +391,7 @@ arrow_scan_plan_create(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path
 	arrow_scan_plan->scan.plan.targetlist = tlist;
 
 	scan_clauses = extract_actual_clauses(scan_clauses, false);
-	classify_quals(&qpi, &vqih.vqinfo, scan_clauses);
+	classify_quals(&qpi, &vqih.vqinfo, scan_clauses, ts_guc_enable_hypercore_scankey_pushdown);
 
 	arrow_scan_plan->scan.plan.qual = qpi.nonsegmentby_quals;
 	arrow_scan_plan->custom_exprs =

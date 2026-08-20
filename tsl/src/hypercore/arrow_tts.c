@@ -79,6 +79,19 @@ arrow_slot_get_attribute_offset_map_slow(TupleTableSlot *slot)
 }
 
 /*
+ * Release the pin on the cache entry of the slot's current tuple.
+ */
+static inline void
+arrow_slot_release_cache_entry(ArrowTupleTableSlot *aslot)
+{
+	if (aslot->arrow_cache_entry != NULL)
+	{
+		arrow_column_cache_unpin_entry(aslot->arrow_cache_entry);
+		aslot->arrow_cache_entry = NULL;
+	}
+}
+
+/*
  * The init function is called by:
  *
  * - MakeTupletableslot()
@@ -90,6 +103,7 @@ tts_arrow_init(TupleTableSlot *slot)
 	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
 
 	aslot->arrow_cache_entry = NULL;
+	aslot->acache = &aslot->arrow_cache;
 	aslot->segmentby_attrs = NULL;
 	aslot->attrs_offset_map = NULL;
 	aslot->tuple_index = InvalidTupleIndex;
@@ -147,6 +161,14 @@ tts_arrow_release(TupleTableSlot *slot)
 {
 	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
 
+	arrow_slot_release_cache_entry(aslot);
+
+	if (aslot->acache != &aslot->arrow_cache)
+	{
+		arrow_column_cache_unref(aslot->acache);
+		aslot->acache = &aslot->arrow_cache;
+	}
+
 	arrow_column_cache_release(&aslot->arrow_cache);
 
 	ExecDropSingleTupleTableSlot(aslot->noncompressed_slot);
@@ -160,7 +182,6 @@ tts_arrow_release(TupleTableSlot *slot)
 	/* Do we need these? The slot is being released after all. */
 	aslot->compressed_slot = NULL;
 	aslot->noncompressed_slot = NULL;
-	aslot->arrow_cache_entry = NULL;
 }
 
 static void
@@ -281,7 +302,7 @@ tts_arrow_clear(TupleTableSlot *slot)
 
 	/* Clear arrow slot fields */
 	memset(aslot->valid_attrs, 0, sizeof(bool) * slot->tts_tupleDescriptor->natts);
-	aslot->arrow_cache_entry = NULL;
+	arrow_slot_release_cache_entry(aslot);
 	aslot->arrow_qual_result = NULL;
 	MemoryContextReset(aslot->per_segment_mcxt);
 }
@@ -338,8 +359,10 @@ tts_arrow_store_tuple(TupleTableSlot *slot, TupleTableSlot *child_slot, uint16 t
 
 				hypercore_tid_decode(&decoded_tid, &slot->tts_tid);
 
-				if (!ItemPointerEquals(&decoded_tid, &child_slot->tts_tid))
+				if (!tid_equals(&decoded_tid, &child_slot->tts_tid))
+				{
 					clear_arrow_parent(slot);
+				}
 			}
 		}
 
@@ -365,7 +388,7 @@ tts_arrow_store_tuple(TupleTableSlot *slot, TupleTableSlot *child_slot, uint16 t
 	slot->tts_nvalid = 0;
 	aslot->child_slot = child_slot;
 	aslot->tuple_index = tuple_index;
-	aslot->arrow_cache_entry = NULL;
+	arrow_slot_release_cache_entry(aslot);
 	/* Clear valid attributes */
 	memset(aslot->valid_attrs, 0, sizeof(bool) * slot->tts_tupleDescriptor->natts);
 	MemoryContextReset(aslot->per_segment_mcxt);
@@ -858,7 +881,7 @@ tts_arrow_copy_minimal_tuple(TupleTableSlot *slot
  * auto-vectorize them. NaN follows PostgreSQL semantics: it is greater than
  * any non-NaN value.
  */
-static void
+void
 arrow_column_minmax(const ArrowArray *arr, Oid typid, Datum *minval, Datum *maxval, bool *allnull)
 {
 	const uint64 *validity = (const uint64 *) arr->buffers[0];
@@ -1131,6 +1154,43 @@ arrow_slot_set_index_attrs(TupleTableSlot *slot, Bitmapset *attrs)
 	MemoryContext oldmcxt = MemoryContextSwitchTo(aslot->arrow_cache.mcxt);
 	aslot->index_attrs = bms_copy(attrs);
 	MemoryContextSwitchTo(oldmcxt);
+}
+
+/*
+ * Make the slot use a shared cache of decompressed segments, or its own
+ * cache if acache is NULL. The slot is cleared if the cache changes.
+ */
+void
+arrow_slot_set_arrow_cache(TupleTableSlot *slot, ArrowColumnCache *acache)
+{
+	Assert(TTS_IS_ARROWTUPLE(slot));
+
+	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
+
+	if (acache == NULL)
+	{
+		acache = &aslot->arrow_cache;
+	}
+
+	if (aslot->acache == acache)
+	{
+		return;
+	}
+
+	ExecClearTuple(slot);
+	Assert(aslot->arrow_cache_entry == NULL);
+
+	if (aslot->acache != &aslot->arrow_cache)
+	{
+		arrow_column_cache_unref(aslot->acache);
+	}
+
+	if (acache != &aslot->arrow_cache)
+	{
+		arrow_column_cache_ref(acache);
+	}
+
+	aslot->acache = acache;
 }
 
 const TupleTableSlotOps TTSOpsArrowTuple = {

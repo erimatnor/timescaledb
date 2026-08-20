@@ -30,6 +30,9 @@ relstats_fetch(Oid relid, RelStats *stats)
 	stats->reltuples = pgcform->reltuples;
 	stats->relpages = pgcform->relpages;
 	stats->relallvisible = pgcform->relallvisible;
+#if PG18_GE
+	stats->relallfrozen = pgcform->relallfrozen;
+#endif
 	ReleaseSysCache(ctup);
 
 	table_close(rd, AccessShareLock);
@@ -40,14 +43,24 @@ relstats_update(Oid relid, const RelStats *stats)
 {
 	Relation rel = RelationIdGetRelation(relid);
 
+	/*
+	 * vac_update_relstats() also sets relhasindex, so pass whether the
+	 * relation has indexes. Otherwise, the planner ignores the relation's
+	 * indexes after a vacuum, until an index is created.
+	 */
+	List *indexes = RelationGetIndexList(rel);
+	const bool hasindex = (indexes != NIL);
+
+	list_free(indexes);
+
 	vac_update_relstats(rel,
 						stats->relpages,
 						stats->reltuples,
 						stats->relallvisible,
 #if PG18_GE
-						0,
+						stats->relallfrozen,
 #endif
-						false,
+						hasindex,
 						InvalidTransactionId,
 						InvalidMultiXactId,
 						NULL,

@@ -6,7 +6,7 @@
 
 \c :TEST_DBNAME :ROLE_SUPERUSER
 
-SET timescaledb.enable_columnarscan = false;
+SET timescaledb.debug_enable_columnarscan = false;
 
 CREATE TABLE readings(
        time timestamptz NOT NULL,

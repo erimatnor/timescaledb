@@ -134,6 +134,10 @@ select * from bt_page_items(:'hystable_location_chunk_idx', 1);
 -- Run vacuum to clean up dead tuples
 vacuum (index_cleanup on) hystable;
 
+-- Vacuum must keep relhasindex set. Otherwise, the planner ignores the
+-- chunk's indexes and inserts no longer add index entries.
+select relhasindex from pg_class where oid = :'hystable_chunk'::regclass;
+
 -- Only index entries pointing to non-compressed tuples should remain
 select * from bt_page_items(:'hystable_device_chunk_idx', 1);
 select * from bt_page_items(:'hystable_temp_chunk_idx', 1);

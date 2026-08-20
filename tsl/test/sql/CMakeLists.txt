@@ -211,6 +211,7 @@ if(CMAKE_BUILD_TYPE MATCHES Debug)
     hypercore_update.sql
     hypercore_vacuum.sql
     hypercore_vacuum_full.sql
+    hypercore_sbtree.sql
     hypercore_vectoragg.sql
     hypercore_zonemap.sql
     compression_merge.sql

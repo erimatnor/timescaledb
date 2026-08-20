@@ -46,6 +46,7 @@
 #include "hypercore/attr_capture.h"
 #include "hypercore/hypercore_handler.h"
 #include "hypercore/hypercore_proxy.h"
+#include "hypercore/sbtree.h"
 #include "hypercore/zonemap.h"
 #include "hypertable.h"
 #include "license_guc.h"
@@ -213,6 +214,7 @@ CrossModuleFunctions tsl_cm_functions = {
 	.hypercore_handler = hypercore_handler,
 	.hypercore_proxy_handler = hypercore_proxy_handler,
 	.zonemap_handler = ts_zonemap_handler,
+	.sbtree_handler = ts_sbtree_handler,
 	.is_compressed_tid = tsl_is_compressed_tid,
 	.hypercore_decompress_update_segment = hypercore_decompress_update_segment,
 
@@ -248,6 +250,7 @@ ts_module_init(PG_FUNCTION_ARGS)
 	_tenant_tracker_init();
 	_arrow_scan_init();
 	_arrow_index_scan_init();
+	_sbtree_init();
 	_arrow_cache_explain_init();
 	_attr_capture_init();
 	_columnar_index_scan_init();

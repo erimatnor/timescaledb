@@ -46,6 +46,29 @@
 
 #include "compression/arrow_c_data_interface.h"
 
+/*
+ * Number of slots in the front table of the arrow cache. The front table maps
+ * a compressed TID directly to its cache entry, which avoids a hash table
+ * lookup when a scan switches between a few segments, as an ordered index
+ * scan over overlapping segments does.
+ */
+#define ARROW_CACHE_FRONT_SIZE 512
+
+/*
+ * A cache of decompressed segments, keyed by compressed TID.
+ *
+ * Every arrow slot has a cache of its own. Slots that read the same relation
+ * in the same scan can share a cache instead, so that a segment that one of
+ * them decompressed is available to the others. For example, a sparse btree
+ * scan decompresses the indexed column of a segment to order its rows, and
+ * the table fetch of the rows reads the same column. A shared cache is
+ * reference counted and freed when its last user detaches.
+ *
+ * An entry is pinned while a slot holds a row of the segment, or while
+ * another user holds the entry with arrow_column_cache_pin_entry(), and a
+ * pinned entry is never evicted. The cache can exceed its size limit when
+ * all entries are pinned.
+ */
 typedef struct ArrowColumnCache
 {
 	MemoryContext mcxt;
@@ -54,10 +77,20 @@ typedef struct ArrowColumnCache
 	dlist_head arrow_column_cache_lru;	 /* Arrow column cache LRU list */
 	HTAB *htab;							 /* Arrow column cache */
 	size_t maxsize;
+	struct ArrowColumnCacheEntry *front[ARROW_CACHE_FRONT_SIZE]; /* Entries by TID hash */
+	int refcount; /* Number of users of a shared cache, zero if not shared */
 } ArrowColumnCache;
+
+typedef struct ArrowColumnCacheEntry ArrowColumnCacheEntry;
 
 typedef struct ArrowTupleTableSlot ArrowTupleTableSlot;
 
 extern void arrow_column_cache_init(ArrowColumnCache *acache, MemoryContext mcxt);
 extern void arrow_column_cache_release(ArrowColumnCache *acache);
 extern ArrowArray **arrow_column_cache_read_one(ArrowTupleTableSlot *aslot, AttrNumber attno);
+extern ArrowColumnCache *arrow_column_cache_create_shared(void);
+extern void arrow_column_cache_ref(ArrowColumnCache *acache);
+extern void arrow_column_cache_unref(ArrowColumnCache *acache);
+extern ArrowColumnCacheEntry *arrow_column_cache_get_entry(ArrowTupleTableSlot *aslot);
+extern void arrow_column_cache_pin_entry(ArrowColumnCacheEntry *entry);
+extern void arrow_column_cache_unpin_entry(ArrowColumnCacheEntry *entry);

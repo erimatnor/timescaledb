@@ -5,7 +5,7 @@
 show timescaledb.hypercore_indexam_whitelist;
  timescaledb.hypercore_indexam_whitelist 
 -----------------------------------------
- btree, hash, zonemap
+ btree, hash, zonemap, sparse_btree
 
 -- We need this to be able to create an index for a chunk as a default
 -- user.
@@ -112,14 +112,11 @@ EXPLAIN (verbose, costs off)
 SELECT count(*) FROM :chunk
 WHERE time = '2022-06-01'::timestamptz;
 --- QUERY PLAN ---
- Finalize Aggregate
+ Aggregate
    Output: count(*)
-   ->  Custom Scan (VectorAgg)
-         Output: (PARTIAL count(*))
-         Grouping Policy: all compressed batches
-         ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
-               Scankey: (_hyper_1_1_chunk."time" = 'Wed Jun 01 00:00:00 2022 PDT'::timestamp with time zone)
-               Vectorized Filter: (_hyper_1_1_chunk."time" = 'Wed Jun 01 00:00:00 2022 PDT'::timestamp with time zone)
+   ->  Index Only Scan using "1_readings_time_key" on _timescaledb_internal._hyper_1_1_chunk
+         Output: "time"
+         Index Cond: (_hyper_1_1_chunk."time" = 'Wed Jun 01 00:00:00 2022 PDT'::timestamp with time zone)
 
 SELECT count(*) FROM :chunk
 WHERE time = '2022-06-01'::timestamptz;

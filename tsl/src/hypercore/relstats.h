@@ -7,11 +7,16 @@
 
 #include <postgres.h>
 
+#include "compat/compat.h"
+
 typedef struct RelStats
 {
 	float4 reltuples;
 	int32 relpages;
 	int32 relallvisible;
+#if PG18_GE
+	int32 relallfrozen;
+#endif
 } RelStats;
 
 extern void relstats_fetch(Oid relid, RelStats *stats);

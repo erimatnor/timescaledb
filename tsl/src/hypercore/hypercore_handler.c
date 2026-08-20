@@ -69,13 +69,14 @@
 #include "extension.h"
 #include "guc.h"
 #include "hypercore_handler.h"
-#include "zonemap.h"
 #include "relstats.h"
+#include "sbtree.h"
 #include "trigger.h"
 #include "ts_catalog/array_utils.h"
 #include "ts_catalog/catalog.h"
 #include "ts_catalog/compression_chunk_size.h"
 #include "ts_catalog/compression_settings.h"
+#include "zonemap.h"
 
 #if PG17_GE
 #include "import/analyze.h"
@@ -1099,6 +1100,31 @@ enum SegmentbyIndexStatus
 	SEGMENTBY_INDEX_TRUE = 1,
 };
 
+/*
+ * Cache of compressed tuples that an index scan has fetched and found
+ * visible, so that a scan that returns rows from several segments in turn,
+ * such as an ordered sparse btree scan, does not look up the buffer, lock it
+ * and check visibility every time it switches segment.
+ *
+ * The entries are copies, so no buffers stay pinned. Compressed tuples are
+ * small since their compressed columns are TOASTed, and the decompressed
+ * columns come from the arrow cache. A tuple's visibility cannot change for
+ * the MVCC snapshot it was checked with, so the cache is only used with MVCC
+ * snapshots and is cleared when the snapshot changes. The cache is set
+ * associative: a TID hashes to a set of entries, and the least recently used
+ * entry of the set is replaced.
+ */
+#define COMPRESSED_TUPLE_CACHE_SETS 256
+#define COMPRESSED_TUPLE_CACHE_WAYS 4
+#define COMPRESSED_TUPLE_CACHE_SIZE (COMPRESSED_TUPLE_CACHE_SETS * COMPRESSED_TUPLE_CACHE_WAYS)
+
+typedef struct CompressedTupleCacheEntry
+{
+	ItemPointerData tid; /* Invalid if the entry is unused */
+	uint32 last_used;
+	HeapTuple tuple;
+} CompressedTupleCacheEntry;
+
 typedef struct IndexFetchComprData
 {
 	IndexFetchTableData h_base; /* AM independent part of the descriptor */
@@ -1109,10 +1135,155 @@ typedef struct IndexFetchComprData
 	int64 num_decompressions;
 	uint64 return_count;
 	enum SegmentbyIndexStatus segindex;
-	bool call_again;		  /* Used to remember the previous value of call_again in
-							   * index_fetch_tuple */
-	bool internal_call_again; /* Call again passed on to compressed heap */
+	bool call_again;						/* Used to remember the previous value of call_again in
+											 * index_fetch_tuple */
+	bool internal_call_again;				/* Call again passed on to compressed heap */
+	Snapshot tuple_cache_snapshot;			/* Snapshot of the cached entries */
+	CompressedTupleCacheEntry *tuple_cache; /* Allocated on first use */
+	MemoryContext tuple_cache_mcxt;
+	uint32 tuple_cache_clock;	   /* Counter for least recently used replacement */
+	ArrowColumnCache *arrow_cache; /* Decompressed segments shared with the index AM */
 } IndexFetchComprData;
+
+/* Get the first entry of the set that the TID belongs to */
+static inline CompressedTupleCacheEntry *
+compressed_tuple_cache_set(IndexFetchComprData *cscan, const ItemPointerData *tid)
+{
+	const uint32 h = (ItemPointerGetBlockNumberNoCheck(tid) * 0x9E3779B1u) ^
+					 ItemPointerGetOffsetNumberNoCheck(tid);
+
+	return &cscan->tuple_cache[((h ^ (h >> 16)) % COMPRESSED_TUPLE_CACHE_SETS) *
+							   COMPRESSED_TUPLE_CACHE_WAYS];
+}
+
+static void
+compressed_tuple_cache_clear(IndexFetchComprData *cscan)
+{
+	if (cscan->tuple_cache == NULL)
+	{
+		return;
+	}
+
+	for (int i = 0; i < COMPRESSED_TUPLE_CACHE_SIZE; i++)
+	{
+		CompressedTupleCacheEntry *entry = &cscan->tuple_cache[i];
+
+		if (ItemPointerIsValid(&entry->tid))
+		{
+			heap_freetuple(entry->tuple);
+			entry->tuple = NULL;
+			ItemPointerSetInvalid(&entry->tid);
+		}
+	}
+
+	cscan->tuple_cache_snapshot = InvalidSnapshot;
+}
+
+/*
+ * Store a copy of a cached compressed tuple in the slot, if there is one for
+ * the TID and snapshot.
+ */
+static bool
+compressed_tuple_cache_fetch(IndexFetchComprData *cscan, const ItemPointerData *tid,
+							 Snapshot snapshot, TupleTableSlot *slot)
+{
+	if (cscan->tuple_cache == NULL || snapshot != cscan->tuple_cache_snapshot)
+	{
+		return false;
+	}
+
+	CompressedTupleCacheEntry *set = compressed_tuple_cache_set(cscan, tid);
+	CompressedTupleCacheEntry *entry = NULL;
+
+	for (int i = 0; i < COMPRESSED_TUPLE_CACHE_WAYS; i++)
+	{
+		if (ItemPointerIsValid(&set[i].tid) && tid_equals(&set[i].tid, (ItemPointer) tid))
+		{
+			entry = &set[i];
+			break;
+		}
+	}
+
+	if (entry == NULL)
+	{
+		return false;
+	}
+
+	entry->last_used = ++cscan->tuple_cache_clock;
+
+	/* ExecForceStoreHeapTuple() does not set the TID of a buffer slot */
+	ExecForceStoreHeapTuple(entry->tuple, slot, false);
+	slot->tts_tid = entry->tuple->t_self;
+	slot->tts_tableOid = entry->tuple->t_tableOid;
+	return true;
+}
+
+/*
+ * Remember a compressed tuple that was fetched into the slot and found
+ * visible to the snapshot.
+ */
+static void
+compressed_tuple_cache_add(IndexFetchComprData *cscan, const ItemPointerData *tid,
+						   Snapshot snapshot, TupleTableSlot *slot)
+{
+	if (!IsMVCCSnapshot(snapshot))
+	{
+		return;
+	}
+
+	if (cscan->tuple_cache == NULL)
+	{
+		cscan->tuple_cache_mcxt = AllocSetContextCreate(GetMemoryChunkContext(cscan),
+														"Compressed tuple cache",
+														ALLOCSET_DEFAULT_SIZES);
+		cscan->tuple_cache =
+			MemoryContextAlloc(cscan->tuple_cache_mcxt,
+							   sizeof(CompressedTupleCacheEntry) * COMPRESSED_TUPLE_CACHE_SIZE);
+
+		for (int i = 0; i < COMPRESSED_TUPLE_CACHE_SIZE; i++)
+		{
+			ItemPointerSetInvalid(&cscan->tuple_cache[i].tid);
+			cscan->tuple_cache[i].tuple = NULL;
+		}
+	}
+
+	if (snapshot != cscan->tuple_cache_snapshot)
+	{
+		compressed_tuple_cache_clear(cscan);
+		cscan->tuple_cache_snapshot = snapshot;
+	}
+
+	/* Replace an unused entry of the set, or the least recently used one */
+	CompressedTupleCacheEntry *set = compressed_tuple_cache_set(cscan, tid);
+	CompressedTupleCacheEntry *entry = &set[0];
+
+	for (int i = 0; i < COMPRESSED_TUPLE_CACHE_WAYS; i++)
+	{
+		if (!ItemPointerIsValid(&set[i].tid))
+		{
+			entry = &set[i];
+			break;
+		}
+
+		if (set[i].last_used < entry->last_used)
+		{
+			entry = &set[i];
+		}
+	}
+
+	if (ItemPointerIsValid(&entry->tid))
+	{
+		heap_freetuple(entry->tuple);
+	}
+
+	MemoryContext oldmcxt = MemoryContextSwitchTo(cscan->tuple_cache_mcxt);
+	entry->tuple = ExecCopySlotHeapTuple(slot);
+	entry->tuple->t_self = *tid;
+	entry->tuple->t_tableOid = slot->tts_tableOid;
+	MemoryContextSwitchTo(oldmcxt);
+	entry->tid = *tid;
+	entry->last_used = ++cscan->tuple_cache_clock;
+}
 
 /* ------------------------------------------------------------------------
  * Index Scan Callbacks for Hypercore
@@ -1147,6 +1318,7 @@ hypercore_index_fetch_reset(IndexFetchTableData *scan)
 	 * used for the index scan when resetting the scan, but we need to reset
 	 * the tid since we are restarting an index scan. */
 	ItemPointerSetInvalid(&cscan->tid);
+	compressed_tuple_cache_clear(cscan);
 
 	cscan->compr_rel->rd_tableam->index_fetch_reset(cscan->compr_hscan);
 
@@ -1161,6 +1333,19 @@ hypercore_index_fetch_end(IndexFetchTableData *scan)
 {
 	IndexFetchComprData *cscan = (IndexFetchComprData *) scan;
 
+	if (cscan->tuple_cache != NULL)
+	{
+		MemoryContextDelete(cscan->tuple_cache_mcxt);
+		cscan->tuple_cache = NULL;
+	}
+
+	/* Slots that use the shared cache keep it alive */
+	if (cscan->arrow_cache != NULL)
+	{
+		arrow_column_cache_unref(cscan->arrow_cache);
+		cscan->arrow_cache = NULL;
+	}
+
 	Relation crel = cscan->compr_rel;
 	crel->rd_tableam->index_fetch_end(cscan->compr_hscan);
 	table_close(crel, AccessShareLock);
@@ -1170,6 +1355,30 @@ hypercore_index_fetch_end(IndexFetchTableData *scan)
 	rel->rd_tableam->index_fetch_end(cscan->uncompr_hscan);
 	rel->rd_tableam = oldtam;
 	pfree(cscan);
+}
+
+/*
+ * Get a cache of decompressed segments to share with the slots that the
+ * index fetch stores rows in.
+ *
+ * An index AM that decompresses segments to scan them, such as the sparse
+ * btree, reads them through an arrow slot that uses this cache, so that the
+ * table fetch of the rows finds them decompressed. The cache is created on
+ * first use, so other index scans are not affected.
+ */
+ArrowColumnCache *
+hypercore_index_fetch_get_arrow_cache(IndexFetchTableData *scan)
+{
+	IndexFetchComprData *cscan = (IndexFetchComprData *) scan;
+
+	Assert(REL_IS_HYPERCORE(scan->rel));
+
+	if (cscan->arrow_cache == NULL)
+	{
+		cscan->arrow_cache = arrow_column_cache_create_shared();
+	}
+
+	return cscan->arrow_cache;
 }
 
 /*
@@ -1263,6 +1472,11 @@ hypercore_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid, S
 
 	ItemPointerData decoded_tid;
 
+	if (cscan->arrow_cache != NULL)
+	{
+		arrow_slot_set_arrow_cache(slot, cscan->arrow_cache);
+	}
+
 	if (!is_compressed_tid(tid))
 	{
 		child_slot = arrow_slot_get_noncompressed_slot(slot);
@@ -1301,7 +1515,7 @@ hypercore_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid, S
 	 * quals skipping ahead in the batch).
 	 */
 	if (is_segmentby_index && cscan->call_again && !arrow_slot_is_consumed(slot) &&
-		ItemPointerIsValid(&cscan->tid) && ItemPointerEquals(&cscan->tid, &decoded_tid))
+		ItemPointerIsValid(&cscan->tid) && tid_equals(&cscan->tid, &decoded_tid))
 	{
 		ExecStoreNextArrowTuple(slot);
 		slot->tts_tableOid = RelationGetRelid(scan->rel);
@@ -1327,7 +1541,7 @@ hypercore_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid, S
 	 * decompressed tuples, keyed on TID.
 	 */
 	if (!TTS_EMPTY(child_slot) && !TTS_EMPTY(slot) && ItemPointerIsValid(&cscan->tid) &&
-		ItemPointerEquals(&cscan->tid, &decoded_tid))
+		tid_equals(&cscan->tid, &decoded_tid))
 	{
 		/* Still in the same compressed tuple, so just update tuple index and
 		 * return the same Arrow slot */
@@ -1337,12 +1551,37 @@ hypercore_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid, S
 		return true;
 	}
 
-	bool result = crel->rd_tableam->index_fetch_tuple(cscan->compr_hscan,
-													  &decoded_tid,
-													  snapshot,
-													  child_slot,
-													  &cscan->internal_call_again,
-													  all_dead);
+	bool result;
+
+	/*
+	 * The cache is not used by segmentby index scans, which return all rows
+	 * of a segment before moving on, or when the heap AM may return more
+	 * tuples of a HOT chain for the TID.
+	 */
+	if (!is_segmentby_index && !cscan->internal_call_again &&
+		compressed_tuple_cache_fetch(cscan, &decoded_tid, snapshot, child_slot))
+	{
+		result = true;
+
+		if (all_dead != NULL)
+		{
+			*all_dead = false;
+		}
+	}
+	else
+	{
+		result = crel->rd_tableam->index_fetch_tuple(cscan->compr_hscan,
+													 &decoded_tid,
+													 snapshot,
+													 child_slot,
+													 &cscan->internal_call_again,
+													 all_dead);
+
+		if (result && !is_segmentby_index && !cscan->internal_call_again)
+		{
+			compressed_tuple_cache_add(cscan, &decoded_tid, snapshot, child_slot);
+		}
+	}
 
 	if (result)
 	{
@@ -2925,6 +3164,11 @@ typedef struct IndexBuildCallbackState
 	Bitmapset *segmentby_cols;
 	Bitmapset *orderby_cols;
 	bool is_segmentby_index;
+	bool is_sbtree_index;
+	int sbtree_meta_base; /* Position of min/max metadata values in the
+						   * compressed scan's values array (0 = not used) */
+	int sbtree_meta_cols; /* Number of distinct indexed columns whose min/max
+						   * metadata was appended (used to locate count) */
 	MemoryContext decompression_mcxt;
 	MemoryContext batch_mcxt;
 	ArrowArray **arrow_columns;
@@ -2957,10 +3201,17 @@ hypercore_index_build_callback(Relation index, ItemPointer tid, Datum *values, b
 	 * includes the index columns, then any columns referenced in index
 	 * predicates that are not index columns. */
 	const int natts = icstate->index_info->ii_NumIndexAttrs + icstate->num_non_index_predicates;
-	/* Read the actual number of rows in the compressed tuple from the count
+	/*
+	 * Read the actual number of rows in the compressed tuple from the count
 	 * column. The count column is appended directly after the index
-	 * attributes. */
-	const int32 num_actual_rows = DatumGetInt32(values[natts]);
+	 * attributes. For a sparse btree index, the count is appended after the
+	 * min/max metadata columns, so its position is sbtree_meta_base plus
+	 * twice the number of distinct indexed columns.
+	 */
+	const int count_pos = icstate->is_sbtree_index && icstate->sbtree_meta_base > 0 ?
+							  icstate->sbtree_meta_base + 2 * icstate->sbtree_meta_cols :
+							  natts;
+	const int32 num_actual_rows = DatumGetInt32(values[count_pos]);
 	int32 num_rows = num_actual_rows; /* Num rows to index. For segmentby
 									   * indexes, we might change this from
 									   * the actual number of rows to indexing
@@ -2987,18 +3238,69 @@ hypercore_index_build_callback(Relation index, ItemPointer tid, Datum *values, b
 	 * and decompress segments into multiple rows in columnar arrow array
 	 * format.
 	 */
-	if (icstate->is_segmentby_index)
+	/*
+	 * Whether the segment has both NULL and non-NULL values in the column
+	 * that a sparse btree indexes by min and max. Such a segment gets a second
+	 * entry with a NULL key (see phase 2).
+	 */
+	bool sbtree_some_nulls = false;
+	const int sbtree_max_col = icstate->index_info->ii_NumIndexAttrs - 2;
+
+	if (icstate->is_sbtree_index && sbtree_max_col >= 0 && !isnull[sbtree_max_col])
+	{
+		const AttrNumber attno = icstate->index_info->ii_IndexAttrNumbers[sbtree_max_col];
+
+		if (!bms_is_member(attno, segmentby_cols) &&
+			!TupleDescAttr(tupdesc, AttrNumberGetAttrOffset(attno))->attnotnull)
+		{
+			sbtree_some_nulls = compressed_data_has_nulls(values[sbtree_max_col]);
+		}
+	}
+
+	if (icstate->is_segmentby_index || icstate->is_sbtree_index)
 	{
 		/* A segment index will index only the full segment. */
 		num_rows = 1;
 
-#ifdef USE_ASSERT_CHECKING
-		/* A segment index can only index segmentby columns */
-		for (int i = 0; i < natts; i++)
+		/*
+		 * A sparse btree on a column without min/max metadata computes the
+		 * segment's min and max from the decompressed values (see phase 2).
+		 */
+		if (icstate->is_sbtree_index && icstate->sbtree_meta_base == 0)
 		{
-			const AttrNumber attno pg_attribute_unused() =
-				icstate -> index_info->ii_IndexAttrNumbers[i];
-			Assert(bms_is_member(attno, segmentby_cols));
+			for (int i = 0; i < natts; i++)
+			{
+				const AttrNumber attno = icstate->index_info->ii_IndexAttrNumbers[i];
+
+				icstate->arrow_columns[i] = NULL;
+
+				if (!bms_is_member(attno, segmentby_cols) && !isnull[i])
+				{
+					const Form_pg_attribute attr =
+						TupleDescAttr(tupdesc, AttrNumberGetAttrOffset(attno));
+
+					icstate->arrow_columns[i] = arrow_from_compressed(values[i],
+																	  attr->atttypid,
+																	  icstate->batch_mcxt,
+																	  icstate->decompression_mcxt);
+				}
+			}
+		}
+
+#ifdef USE_ASSERT_CHECKING
+		/*
+		 * A segmentby index can only index segmentby columns. A sparse btree
+		 * index indexes the min/max metadata of any orderby or other
+		 * column, so this does not apply to it.
+		 */
+		if (icstate->is_segmentby_index)
+		{
+			for (int i = 0; i < natts; i++)
+			{
+				const AttrNumber attno pg_attribute_unused() =
+					icstate->index_info->ii_IndexAttrNumbers[i];
+				Assert(bms_is_member(attno, segmentby_cols));
+			}
 		}
 #endif
 	}
@@ -3070,6 +3372,68 @@ hypercore_index_build_callback(Relation index, ItemPointer tid, Datum *values, b
 				/* Segmentby columns are not compressed, so the datum in the
 				 * values array is already set and valid */
 			}
+			else if (icstate->is_sbtree_index && icstate->sbtree_meta_base > 0)
+			{
+				/*
+				 * Sparse btree with min/max metadata: read the segment's min
+				 * and max directly from the metadata columns in the values
+				 * array instead of decompressing.
+				 */
+				/*
+				 * The last two key columns of a sparse btree are the max and
+				 * the min of the value column, both read from the column's
+				 * metadata. Leading columns are segmentby columns, handled
+				 * above.
+				 */
+				const int meta_off = icstate->sbtree_meta_base;
+
+				if (colnum == sbtree_max_col)
+				{
+					values[colnum] = values[meta_off + 1]; /* max */
+					isnull[colnum] = isnull[meta_off + 1];
+				}
+				else if (colnum == sbtree_max_col + 1)
+				{
+					values[colnum] = values[meta_off]; /* min */
+					isnull[colnum] = isnull[meta_off];
+				}
+			}
+			else if (icstate->is_sbtree_index && icstate->arrow_columns[colnum] != NULL)
+			{
+				/*
+				 * Sparse btree on a column without min/max metadata (not an
+				 * orderby column): the segment's data is not sorted, so the
+				 * first/last values are not the min/max. Compute the true
+				 * min/max over the batch's values with a vectorized scan. The
+				 * max column gets the max and the min column the min.
+				 */
+				const Form_pg_attribute attr =
+					TupleDescAttr(tupdesc, AttrNumberGetAttrOffset(attno));
+				Datum minval, maxval;
+				bool allnull;
+
+				arrow_column_minmax(icstate->arrow_columns[colnum],
+									attr->atttypid,
+									&minval,
+									&maxval,
+									&allnull);
+
+				if (allnull)
+				{
+					values[colnum] = 0;
+					isnull[colnum] = true;
+				}
+				else if (colnum == sbtree_max_col)
+				{
+					values[colnum] = maxval; /* key = max */
+					isnull[colnum] = false;
+				}
+				else
+				{
+					values[colnum] = minval; /* include = min */
+					isnull[colnum] = false;
+				}
+			}
 			else if (icstate->arrow_columns[colnum] != NULL)
 			{
 				const Form_pg_attribute attr =
@@ -3119,6 +3483,38 @@ hypercore_index_build_callback(Relation index, ItemPointer tid, Datum *values, b
 		MemoryContextSwitchTo(old_mcxt);
 		icstate->callback(index, &index_tid, values, isnull, tupleIsAlive, icstate->orig_state);
 		MemoryContextSwitchTo(icstate->batch_mcxt);
+
+		/*
+		 * A sparse btree entry holds the min and max of the segment's
+		 * non-NULL values, so a scan for NULL values cannot find a segment
+		 * that has both NULL and non-NULL values from that entry. Add a
+		 * second entry with a NULL max and the segment's min. All-NULL
+		 * segments already have a single entry with NULL max and min, so a
+		 * NULL max with a non-NULL min marks the extra entry.
+		 */
+		if (sbtree_some_nulls && !isnull[sbtree_max_col + 1])
+		{
+			const AttrNumber attno = icstate->index_info->ii_IndexAttrNumbers[sbtree_max_col];
+
+			values[sbtree_max_col] = (Datum) 0;
+			isnull[sbtree_max_col] = true;
+
+			if (icstate->predicate)
+			{
+				slot->tts_values[AttrNumberGetAttrOffset(attno)] = (Datum) 0;
+				slot->tts_isnull[AttrNumberGetAttrOffset(attno)] = true;
+				MemoryContextReset(icstate->econtext->ecxt_per_tuple_memory);
+
+				if (!ExecQual(icstate->predicate, icstate->econtext))
+				{
+					continue;
+				}
+			}
+
+			MemoryContextSwitchTo(old_mcxt);
+			icstate->callback(index, &index_tid, values, isnull, tupleIsAlive, icstate->orig_state);
+			MemoryContextSwitchTo(icstate->batch_mcxt);
+		}
 	}
 
 	MemoryContextSwitchTo(old_mcxt);
@@ -3300,6 +3696,7 @@ hypercore_index_build_range_scan(Relation relation, Relation indexRelation, Inde
 		.arrow_columns =
 			(ArrowArray **) palloc(sizeof(ArrowArray *) * RelationGetDescr(relation)->natts),
 		.is_segmentby_index = true,
+		.is_sbtree_index = ts_is_sbtree_index(indexRelation),
 	};
 
 	/* IndexInfo copy to use when processing compressed relation. It will be
@@ -3398,6 +3795,62 @@ hypercore_index_build_range_scan(Relation relation, Relation indexRelation, Inde
 		icstate.predicate = ExecPrepareQual(indexInfo->ii_Predicate, icstate.estate);
 	}
 
+	/*
+	 * For a sparse btree, the build does not decompress the column: the
+	 * segment's min/max metadata columns are read directly. Append the
+	 * min/max metadata attnos for each indexed column that has them so the
+	 * callback can read them from the values array.
+	 */
+	int sbtree_meta_base = 0;
+	int distinct_cols = 0;
+
+	if (icstate.is_sbtree_index)
+	{
+		const int nkeys = indexInfo->ii_NumIndexAttrs;
+
+		/*
+		 * A sparse btree stores the max and min of its value column in its
+		 * last two key columns. Leading columns must be segmentby columns,
+		 * whose value is the same for all rows of a segment.
+		 */
+		Ensure(nkeys >= 2, "sparse btree index needs at least two key columns");
+
+		for (int i = 0; i < nkeys - 2; i++)
+		{
+			const AttrNumber attno = indexInfo->ii_IndexAttrNumbers[i];
+
+			if (attno == InvalidAttrNumber ||
+				!hcinfo->columns[AttrNumberGetAttrOffset(attno)].is_segmentby)
+			{
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("leading columns of a sparse btree index must be segmentby "
+								"columns")));
+			}
+		}
+
+		const AttrNumber attno = indexInfo->ii_IndexAttrNumbers[nkeys - 1];
+		const ColumnCompressionSettings *column =
+			attno == InvalidAttrNumber ? NULL : &hcinfo->columns[AttrNumberGetAttrOffset(attno)];
+
+		/*
+		 * Append the value column's min/max metadata, so that the build fills
+		 * the max and min key values without decompressing. A column without
+		 * metadata is decompressed instead.
+		 */
+		if (column != NULL && !column->is_segmentby && hypercore_column_has_minmax(column))
+		{
+			Ensure(compress_iinfo.ii_NumIndexAttrs + 2 <= INDEX_MAX_KEYS,
+				   "too many index attributes in sparse btree index");
+			sbtree_meta_base = compress_iinfo.ii_NumIndexAttrs;
+			distinct_cols = 1;
+			compress_iinfo.ii_IndexAttrNumbers[compress_iinfo.ii_NumIndexAttrs++] =
+				column->cattnum_min;
+			compress_iinfo.ii_IndexAttrNumbers[compress_iinfo.ii_NumIndexAttrs++] =
+				column->cattnum_max;
+		}
+	}
+
 	/* Make sure the count column is included last in the index tuple
 	 * generated by the heap AM machinery. It is needed to know the
 	 * uncompressed tuple count in case of building an index on the segmentby
@@ -3405,6 +3858,9 @@ hypercore_index_build_range_scan(Relation relation, Relation indexRelation, Inde
 	Ensure(compress_iinfo.ii_NumIndexAttrs < INDEX_MAX_KEYS,
 		   "too many predicate attributes in index");
 	compress_iinfo.ii_IndexAttrNumbers[compress_iinfo.ii_NumIndexAttrs++] = hcinfo->count_cattno;
+
+	icstate.sbtree_meta_base = sbtree_meta_base;
+	icstate.sbtree_meta_cols = distinct_cols;
 
 	/* Call heap's index_build_range_scan() on the compressed relation. The
 	 * custom callback we give it will "unwrap" the compressed segments into
@@ -4058,11 +4514,11 @@ convert_index_only_scans(Relation rel, List *pathlist)
 			const int2vector *indkeys = &irel->rd_index->indkey;
 
 			/*
-			 * A zonemap index stores one entry per segment (or rowstore row),
-			 * not one per row, so it cannot satisfy index-only scans. Treat
-			 * it like a segmentby index.
+			 * A zonemap or sparse btree index stores one entry per segment
+			 * (or rowstore row), not one per row, so it cannot satisfy
+			 * index-only scans. Treat it like a segmentby index.
 			 */
-			if (ts_is_zonemap_am(irel->rd_rel->relam))
+			if (ts_is_zonemap_am(irel->rd_rel->relam) || ts_is_sbtree_index(irel))
 			{
 				path->pathtype = T_IndexScan;
 				relation_close(irel, AccessShareLock);

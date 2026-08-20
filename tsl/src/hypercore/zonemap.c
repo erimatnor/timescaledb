@@ -1713,6 +1713,13 @@ zonemap_validate(Oid opclassoid)
  * ------------------------------------------------------------------------
  */
 
+/*
+ * Note that, since PG18, the planner calls this handler during planning of
+ * ordinary queries whenever it looks up an operator that is part of one of
+ * this access method's opfamilies, so it should stay cheap. See the NOTE
+ * about the planning cost of the operator classes in
+ * sql/pre_install/tam.sql.
+ */
 Datum
 ts_zonemap_handler(PG_FUNCTION_ARGS)
 {

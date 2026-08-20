@@ -164,7 +164,10 @@ tsl_set_rel_pathlist_query(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeT
 			arrow_scan_set_rel_pathlist(root, rel, ht);
 		}
 
-		arrow_index_scan_set_rel_pathlist(root, rel, ht);
+		if (ts_guc_enable_arrow_index_scan)
+		{
+			arrow_index_scan_set_rel_pathlist(root, rel, ht);
+		}
 
 		hypercore_set_rel_pathlist(root, rel, ht);
 	}

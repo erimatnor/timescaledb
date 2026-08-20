@@ -39,6 +39,11 @@ BEGIN
   IF _fn IS NOT NULL THEN
     EXECUTE pg_catalog.format('CREATE OR REPLACE FUNCTION %s RETURNS index_am_handler AS %L LANGUAGE internal', _fn, 'brinhandler');
   END IF;
+
+  _fn := pg_catalog.to_regprocedure('pg_catalog.ts_sbtree_handler(internal)');
+  IF _fn IS NOT NULL THEN
+    EXECUTE pg_catalog.format('CREATE OR REPLACE FUNCTION %s RETURNS index_am_handler AS %L LANGUAGE internal', _fn, 'brinhandler');
+  END IF;
 END
 $$;
 

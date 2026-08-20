@@ -16,11 +16,12 @@
 #include <utils/rel.h>
 #include <utils/ruleutils.h>
 
-#include "arrow_tts.h"
 #include "annotations.h"
+#include "arrow_tts.h"
 #include "attr_capture.h"
-#include "nodes/arrow_index_scan/arrow_index_scan.h"
+#include "hypercore/sbtree.h"
 #include "hypercore/zonemap.h"
+#include "nodes/arrow_index_scan/arrow_index_scan.h"
 #include "nodes/vector_agg/plan.h"
 #include <utils.h>
 
@@ -124,7 +125,7 @@ collect_targets(List *targetlist, struct CaptureAttributesContext *context)
  * compressed segments.
  */
 static void
-capture_index_attributes(ScanState *state, Relation indexrel)
+capture_index_attributes(ScanState *state, Relation indexrel, bool segment_scan)
 {
 	Bitmapset *attrs = NULL;
 
@@ -133,6 +134,18 @@ capture_index_attributes(ScanState *state, Relation indexrel)
 	 * run. */
 	if (NULL == indexrel)
 	{
+		return;
+	}
+
+	/*
+	 * A sparse btree scanned by a regular index scan returns one TID per row
+	 * in index order, so no segment unwrapping must happen, also when the
+	 * indexed column is a segmentby column.
+	 */
+	if (!segment_scan && ts_is_sbtree_index(indexrel))
+	{
+		arrow_slot_set_index_attrs(state->ss_ScanTupleSlot, NULL);
+		arrow_slot_set_index_is_segment(state->ss_ScanTupleSlot, false);
 		return;
 	}
 
@@ -147,12 +160,14 @@ capture_index_attributes(ScanState *state, Relation indexrel)
 	arrow_slot_set_index_attrs(state->ss_ScanTupleSlot, attrs);
 
 	/*
-	 * Zonemap indexes reference whole segments (and rowstore rows) regardless
-	 * of which columns they cover, so mark them as segment indexes to enable
-	 * segment unwrapping during index scans.
+	 * Zonemap and sparse btree indexes reference whole segments (and rowstore
+	 * rows) regardless of which columns they cover, so mark them as segment
+	 * indexes to enable segment unwrapping during index scans.
 	 */
-	if (ts_is_zonemap_am(indexrel->rd_rel->relam))
+	if (ts_is_zonemap_am(indexrel->rd_rel->relam) || ts_is_sbtree_index(indexrel))
+	{
 		arrow_slot_set_index_is_segment(state->ss_ScanTupleSlot, true);
+	}
 }
 
 static void
@@ -261,7 +276,7 @@ capture_attributes(PlanState *planstate, void *ptr)
 			if (TTS_IS_ARROWTUPLE(state->ss_ScanTupleSlot))
 			{
 				const IndexScanState *istate = castNode(IndexScanState, planstate);
-				capture_index_attributes(state, istate->iss_RelationDesc);
+				capture_index_attributes(state, istate->iss_RelationDesc, false);
 				collect_refs_and_targets(state, context);
 			}
 			break;
@@ -269,7 +284,7 @@ capture_attributes(PlanState *planstate, void *ptr)
 			if (TTS_IS_ARROWTUPLE(state->ss_ScanTupleSlot))
 			{
 				IndexOnlyScanState *istate = castNode(IndexOnlyScanState, planstate);
-				capture_index_attributes(state, istate->ioss_RelationDesc);
+				capture_index_attributes(state, istate->ioss_RelationDesc, false);
 				collect_refs_and_targets(state, context);
 			}
 			break;
@@ -293,7 +308,7 @@ capture_attributes(PlanState *planstate, void *ptr)
 			 */
 			if (TTS_IS_ARROWTUPLE(state->ss_ScanTupleSlot) && is_arrow_index_scan(state->ps.plan))
 			{
-				capture_index_attributes(state, arrow_index_scan_index_relation(planstate));
+				capture_index_attributes(state, arrow_index_scan_index_relation(planstate), true);
 			}
 			TS_FALLTHROUGH;
 		}

@@ -43,6 +43,7 @@ typedef struct ArrowColumnCacheEntry
 	dlist_node node; /* List link in LRU list. */
 	ArrowArray **arrow_arrays;
 	int16 num_arrays; /* Number of entries in arrow_arrays */
+	int32 pins;		  /* Number of users that prevent eviction */
 } ArrowColumnCacheEntry;
 
 void
@@ -72,6 +73,77 @@ arrow_column_cache_init(ArrowColumnCache *acache, MemoryContext mcxt)
 		hash_create("Arrow column data cache", 32, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	acache->arrow_column_cache_lru_count = 0;
 	dlist_init(&acache->arrow_column_cache_lru);
+	memset(acache->front, 0, sizeof(acache->front));
+	acache->refcount = 0;
+}
+
+/*
+ * Create a cache that slots can share.
+ *
+ * The cache is allocated in the top transaction context, since its users
+ * can have different lifetimes: it lives until the last user detaches, or
+ * until the end of the transaction if a user does not detach because of an
+ * error.
+ */
+ArrowColumnCache *
+arrow_column_cache_create_shared(void)
+{
+	ArrowColumnCache *acache =
+		MemoryContextAllocZero(TopTransactionContext, sizeof(ArrowColumnCache));
+
+	arrow_column_cache_init(acache, TopTransactionContext);
+	acache->refcount = 1;
+
+	return acache;
+}
+
+void
+arrow_column_cache_ref(ArrowColumnCache *acache)
+{
+	Assert(acache->refcount > 0);
+	acache->refcount++;
+}
+
+void
+arrow_column_cache_unref(ArrowColumnCache *acache)
+{
+	Assert(acache->refcount > 0);
+
+	if (--acache->refcount == 0)
+	{
+#ifdef USE_ASSERT_CHECKING
+		dlist_iter iter;
+
+		dlist_foreach(iter, &acache->arrow_column_cache_lru)
+		{
+			Assert(dlist_container(ArrowColumnCacheEntry, node, iter.cur)->pins == 0);
+		}
+#endif
+		arrow_column_cache_release(acache);
+		pfree(acache);
+	}
+}
+
+void
+arrow_column_cache_pin_entry(ArrowColumnCacheEntry *entry)
+{
+	entry->pins++;
+}
+
+void
+arrow_column_cache_unpin_entry(ArrowColumnCacheEntry *entry)
+{
+	Assert(entry->pins > 0);
+	entry->pins--;
+}
+
+static inline uint32
+arrow_cache_front_index(const ItemPointerData *tid)
+{
+	const uint32 h = (ItemPointerGetBlockNumberNoCheck(tid) * 0x9E3779B1u) ^
+					 ItemPointerGetOffsetNumberNoCheck(tid);
+
+	return (h ^ (h >> 16)) % ARROW_CACHE_FRONT_SIZE;
 }
 
 void
@@ -85,7 +157,7 @@ static void
 decompress_one_attr(const ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *entry,
 					AttrNumber attno, AttrNumber cattno)
 {
-	const ArrowColumnCache *acache = &aslot->arrow_cache;
+	const ArrowColumnCache *acache = aslot->acache;
 	const TupleDesc tupdesc = aslot->base.base.tts_tupleDescriptor;
 	const TupleDesc PG_USED_FOR_ASSERTS_ONLY compressed_tupdesc =
 		aslot->compressed_slot->tts_tupleDescriptor;
@@ -173,9 +245,20 @@ arrow_cache_get_entry_resolve(ArrowColumnCache *acache, const TupleDesc tupdesc,
 							  const ItemPointer compressed_tid)
 {
 	const ArrowColumnKey key = { .ctid = *compressed_tid };
+	const uint32 front_index = arrow_cache_front_index(compressed_tid);
 	bool found;
 
-	ArrowColumnCacheEntry *restrict entry = hash_search(acache->htab, &key, HASH_FIND, &found);
+	/* Check the front table before the hash table */
+	ArrowColumnCacheEntry *restrict entry = acache->front[front_index];
+
+	if (entry != NULL && tid_equals(&entry->key.ctid, compressed_tid))
+	{
+		DECOMPRESS_CACHE_STATS_INCREMENT(hits);
+		dlist_move_tail(&acache->arrow_column_cache_lru, &entry->node);
+		return entry;
+	}
+
+	entry = hash_search(acache->htab, &key, HASH_FIND, &found);
 
 	/* If entry was not found, we might have to prune the LRU list before
 	 * allocating a new entry */
@@ -183,13 +266,39 @@ arrow_cache_get_entry_resolve(ArrowColumnCache *acache, const TupleDesc tupdesc,
 	{
 		DECOMPRESS_CACHE_STATS_INCREMENT(misses);
 
+		entry = NULL;
+
 		if (acache->arrow_column_cache_lru_count >= acache->maxsize)
 		{
 			/* If we don't have room in the cache for the new entry, pick the
-			 * least recently used and remove it. */
-			entry = dlist_container(ArrowColumnCacheEntry,
-									node,
-									dlist_pop_head_node(&acache->arrow_column_cache_lru));
+			 * least recently used entry that is not pinned and remove it. If
+			 * all entries are pinned, the cache grows beyond its size. */
+			dlist_iter iter;
+
+			dlist_foreach(iter, &acache->arrow_column_cache_lru)
+			{
+				ArrowColumnCacheEntry *candidate =
+					dlist_container(ArrowColumnCacheEntry, node, iter.cur);
+
+				if (candidate->pins == 0)
+				{
+					entry = candidate;
+					break;
+				}
+			}
+		}
+
+		if (entry != NULL)
+		{
+			dlist_delete(&entry->node);
+
+			/* The entry's memory is recycled, so remove it from the front table */
+			const uint32 evicted_index = arrow_cache_front_index(&entry->key.ctid);
+
+			if (acache->front[evicted_index] == entry)
+			{
+				acache->front[evicted_index] = NULL;
+			}
 			if (!hash_search(acache->htab, &entry->key, HASH_REMOVE, NULL))
 			{
 				elog(ERROR, "LRU cache for compressed rows corrupt");
@@ -230,6 +339,7 @@ arrow_cache_get_entry_resolve(ArrowColumnCache *acache, const TupleDesc tupdesc,
 	if (!found)
 	{
 		entry->num_arrays = tupdesc->natts;
+		entry->pins = 0;
 		entry->arrow_arrays =
 			(ArrowArray **) MemoryContextAllocZero(acache->mcxt,
 												   sizeof(ArrowArray *) * entry->num_arrays);
@@ -240,19 +350,34 @@ arrow_cache_get_entry_resolve(ArrowColumnCache *acache, const TupleDesc tupdesc,
 		dlist_move_tail(&acache->arrow_column_cache_lru, &entry->node);
 	}
 
+	acache->front[front_index] = entry;
 	return entry;
 }
 
+/*
+ * Get the cache entry of the segment of the slot's current tuple. The entry
+ * stays pinned until the slot stores another tuple or is cleared.
+ */
 static pg_attribute_always_inline ArrowColumnCacheEntry *
 arrow_cache_get_entry(ArrowTupleTableSlot *aslot)
 {
 	if (aslot->arrow_cache_entry == NULL)
-		aslot->arrow_cache_entry =
-			arrow_cache_get_entry_resolve(&aslot->arrow_cache,
+	{
+		ArrowColumnCacheEntry *entry =
+			arrow_cache_get_entry_resolve(aslot->acache,
 										  aslot->base.base.tts_tupleDescriptor,
 										  &aslot->compressed_slot->tts_tid);
+		entry->pins++;
+		aslot->arrow_cache_entry = entry;
+	}
 
 	return aslot->arrow_cache_entry;
+}
+
+ArrowColumnCacheEntry *
+arrow_column_cache_get_entry(ArrowTupleTableSlot *aslot)
+{
+	return arrow_cache_get_entry(aslot);
 }
 
 /*

@@ -313,16 +313,21 @@ process_scan_key_quals(QualProcessState *qpi, const List *quals)
  * because some scankeys that apply to compressed columns that have min/max
  * metadata might not exclude all data, so the regular quals need to be
  * applied after.
+ *
+ * Scankey quals are only split off when scankey_pushdown is true. A scan
+ * node that cannot apply table scan keys must pass false, or the quals that
+ * would become scankeys are lost.
  */
 void
-classify_quals(QualProcessState *qpi, const VectorQualInfo *vqinfo, List *quals)
+classify_quals(QualProcessState *qpi, const VectorQualInfo *vqinfo, List *quals,
+			   bool scankey_pushdown)
 {
 	ListCell *lc;
 	List *nonscankey_quals = quals;
 
 	Assert(qpi->relid > 0);
 
-	if (ts_guc_enable_hypercore_scankey_pushdown)
+	if (scankey_pushdown)
 	{
 		nonscankey_quals = process_scan_key_quals(qpi, quals);
 	}

@@ -214,6 +214,7 @@ ORDER BY pronamespace::regnamespace::text COLLATE "C", p.oid::regprocedure::text
  ts_hypercore_handler(internal)
  ts_hypercore_proxy_handler(internal)
  ts_now_mock()
+ ts_sbtree_handler(internal)
  ts_zonemap_handler(internal)
  add_columnstore_policy(regclass,"any",boolean,interval,timestamp with time zone,text,interval,boolean)
  add_compaction_policy(regclass,boolean,interval,timestamp with time zone,text,integer,integer,interval)
