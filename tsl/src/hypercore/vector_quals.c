@@ -5,10 +5,13 @@
  */
 #include <postgres.h>
 #include "nodes/columnar_scan/vector_quals.h"
+#include <access/nbtree.h>
 #include <access/sdir.h>
 #include <utils/memutils.h>
+#include <utils/typcache.h>
 
 #include "arrow_tts.h"
+#include "hypercore_handler.h"
 #include "vector_quals.h"
 
 /*
@@ -44,7 +47,12 @@ vector_qual_state_reset(ArrowVectorQualState *avqstate)
 
 	MemoryContextReset(vqstate->per_vector_mcxt);
 	vqstate->vector_qual_result = NULL;
-	vqstate->num_results = arrow_slot_total_row_count(avqstate->slot);
+	/*
+	 * The slot can be empty, e.g., when ending a scan that never returned a
+	 * tuple (such as for EXPLAIN without ANALYZE) or that is exhausted.
+	 */
+	vqstate->num_results =
+		TupIsNull(avqstate->slot) ? 0 : arrow_slot_total_row_count(avqstate->slot);
 	arrow_slot_set_qual_result(avqstate->slot, NULL);
 }
 
@@ -104,6 +112,18 @@ ExecVectorQual(ArrowVectorQualState *avqstate, ExprContext *econtext)
 	if ((direction == ForwardScanDirection && arrow_slot_is_first(slot)) ||
 		(direction == BackwardScanDirection && arrow_slot_is_last(slot)))
 	{
+		/*
+		 * If the segment's min/max metadata proves that all rows pass the
+		 * quals (or none do), skip computing the vector filter (and the
+		 * decompression it requires).
+		 */
+		if (arrow_slot_is_compressed(slot) &&
+			vector_quals_satisfied_by_metadata(vqstate->vectorized_quals_constified, slot))
+		{
+			vector_qual_state_reset(avqstate);
+			return 0;
+		}
+
 		vector_qual_state_reset(avqstate);
 		BatchQualSummary vector_qual_summary = vqstate->vectorized_quals_constified != NIL ?
 												   vector_qual_compute(vqstate) :
@@ -163,4 +183,175 @@ ExecVectorQual(ArrowVectorQualState *avqstate, ExprContext *econtext)
 	}
 
 	return nfiltered;
+}
+
+/* ------------------------------------------------------------------------
+ * Segment metadata elision
+ * ------------------------------------------------------------------------
+ */
+
+/*
+ * Check whether the segment's min/max metadata proves that all rows in the
+ * batch pass the given qual. Returns true only when the qual is provably
+ * all-true for the entire segment (so the vector filter can be skipped,
+ * avoiding decompression of the qual column).
+ *
+ * Only simple "Var <op> Const" range/equality quals on columns with min/max
+ * metadata are elided; anything else returns false (no elision).
+ */
+static bool
+qual_satisfied_by_metadata(Expr *qual, TupleTableSlot *slot)
+{
+	if (!IsA(qual, OpExpr) || list_length(((OpExpr *) qual)->args) != 2)
+	{
+		return false;
+	}
+
+	OpExpr *opexpr = (OpExpr *) qual;
+	Expr *leftop = linitial(opexpr->args);
+	Expr *rightop = lsecond(opexpr->args);
+	Var *var = NULL;
+	Const *arg = NULL;
+	Oid opno = opexpr->opno;
+
+	if (IsA(leftop, Var) && IsA(rightop, Const))
+	{
+		var = (Var *) leftop;
+		arg = (Const *) rightop;
+	}
+	else if (IsA(rightop, Var) && IsA(leftop, Const))
+	{
+		var = (Var *) rightop;
+		arg = (Const *) leftop;
+		opno = get_commutator(opno);
+	}
+	else
+	{
+		return false;
+	}
+
+	if (!AttrNumberIsForUserDefinedAttr(var->varattno))
+	{
+		return false;
+	}
+
+	/*
+	 * Only elide when the segment's min/max is available from metadata
+	 * (segmentby or orderby column). For other columns, computing min/max
+	 * would decompress the batch, which is more expensive than the vector
+	 * filter we are trying to skip.
+	 */
+	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
+	if (aslot->hcinfo == NULL)
+	{
+		if (!OidIsValid(slot->tts_tableOid))
+		{
+			return false;
+		}
+		Relation rel = RelationIdGetRelation(slot->tts_tableOid);
+		if (!REL_IS_HYPERCORE(rel))
+		{
+			RelationClose(rel);
+			return false;
+		}
+		aslot->hcinfo = RelationGetHypercoreInfo(rel);
+		RelationClose(rel);
+	}
+
+	const HypercoreInfo *hcinfo = aslot->hcinfo;
+
+	if (var->varattno > hcinfo->num_columns)
+	{
+		return false;
+	}
+
+	const ColumnCompressionSettings *ccs = &hcinfo->columns[AttrNumberGetAttrOffset(var->varattno)];
+
+	/*
+	 * Only elide for segmentby and orderby columns: segmentby values are
+	 * exact for the whole segment, and orderby min/max metadata is
+	 * maintained by compression. Other sparse-index min/max metadata can be
+	 * stale after DML (deletes, updates, vacuum), which makes elision
+	 * unsound.
+	 */
+	if (!ccs->is_segmentby && !ccs->is_orderby)
+	{
+		return false;
+	}
+
+	/* The segment's min/max for the qual column (from metadata; this does not
+	 * decompress the column when metadata is available). */
+	Datum minval, maxval;
+	bool isnull;
+
+	arrow_slot_get_column_minmax(slot, var->varattno, &minval, &maxval, &isnull);
+
+	if (isnull)
+	{
+		/*
+		 * The column is all-NULL in the segment. A strict comparison against
+		 * a non-NULL constant is all-false (no elision possible for "all
+		 * pass", but we could elide "no pass"; for simplicity, treat as
+		 * not-elided).
+		 */
+		return false;
+	}
+
+	TypeCacheEntry *tce = lookup_type_cache(var->vartype, TYPECACHE_BTREE_OPFAMILY);
+	int strategy = get_op_opfamily_strategy(opno, tce->btree_opf);
+	Oid cmp_proc = get_opfamily_proc(tce->btree_opf, tce->type_id, tce->type_id, BTORDER_PROC);
+	FmgrInfo cmp_finfo;
+
+	fmgr_info(cmp_proc, &cmp_finfo);
+
+	/*
+	 * For a qual "col <op> c" to be provably all-true for the segment
+	 * [min, max]:
+	 *
+	 *   col < c:  max < c
+	 *   col <= c: max <= c
+	 *   col = c:  min == max == c
+	 *   col >= c: min >= c
+	 *   col > c:  min > c
+	 */
+	Datum cmp_min = FunctionCall2Coll(&cmp_finfo, opexpr->inputcollid, minval, arg->constvalue);
+	Datum cmp_max = FunctionCall2Coll(&cmp_finfo, opexpr->inputcollid, maxval, arg->constvalue);
+
+	switch (strategy)
+	{
+		case BTLessStrategyNumber:
+			return DatumGetInt32(cmp_max) < 0;
+		case BTLessEqualStrategyNumber:
+			return DatumGetInt32(cmp_max) <= 0;
+		case BTEqualStrategyNumber:
+			return DatumGetInt32(cmp_min) == 0 && DatumGetInt32(cmp_max) == 0;
+		case BTGreaterEqualStrategyNumber:
+			return DatumGetInt32(cmp_min) >= 0;
+		case BTGreaterStrategyNumber:
+			return DatumGetInt32(cmp_min) > 0;
+		default:
+			return false;
+	}
+}
+
+/*
+ * Check whether all vectorized quals are provably all-true for the segment
+ * backing the arrow slot (so the vector filter can be skipped entirely).
+ */
+bool
+vector_quals_satisfied_by_metadata(const List *quals, TupleTableSlot *slot)
+{
+	ListCell *lc;
+
+	foreach (lc, quals)
+	{
+		Expr *qual = lfirst(lc);
+
+		if (!qual_satisfied_by_metadata(qual, slot))
+		{
+			return false;
+		}
+	}
+
+	return quals != NIL;
 }
