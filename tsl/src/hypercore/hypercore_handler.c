@@ -85,9 +85,65 @@
 
 static const TableAmRoutine hypercore_methods;
 static void convert_to_hypercore_finish(Oid relid);
-static List *partially_compressed_relids = NIL; /* Relids that needs to have
-												 * updated status set at end of
-												 * transaction */
+/*
+ * A relation that got rows in its non-compressed relation, and the
+ * subtransaction that inserted them. The status of these relations needs to
+ * be updated at the end of the transaction.
+ */
+typedef struct PartialRelid
+{
+	Oid relid;
+	SubTransactionId subid;
+} PartialRelid;
+
+static List *partially_compressed_relids = NIL;
+
+static PartialRelid *
+partially_compressed_relids_find(Oid relid, SubTransactionId subid)
+{
+	ListCell *lc;
+
+	foreach (lc, partially_compressed_relids)
+	{
+		PartialRelid *entry = lfirst(lc);
+
+		if (entry->relid == relid && entry->subid == subid)
+		{
+			return entry;
+		}
+	}
+
+	return NULL;
+}
+
+/*
+ * Remember that a relation got rows in its non-compressed relation.
+ *
+ * The list must live until the end of the top-level transaction, so it
+ * cannot be in CurTransactionContext: in a subtransaction, that context is
+ * freed when the subtransaction aborts. Entries remember their
+ * subtransaction instead, so that an aborted subtransaction can remove its
+ * entries (see hypercore_subxact_event()). Otherwise, the commit would
+ * update the chunk status for rows that were never inserted, and wait for
+ * any concurrent transaction that updated the chunk status.
+ */
+static void
+partially_compressed_relids_add(Oid relid)
+{
+	SubTransactionId subid = GetCurrentSubTransactionId();
+
+	if (partially_compressed_relids_find(relid, subid) == NULL)
+	{
+		MemoryContext oldmcxt = MemoryContextSwitchTo(TopTransactionContext);
+		PartialRelid *entry = palloc(sizeof(PartialRelid));
+
+		entry->relid = relid;
+		entry->subid = subid;
+		partially_compressed_relids = lappend(partially_compressed_relids, entry);
+		MemoryContextSwitchTo(oldmcxt);
+	}
+}
+
 /*
  * For COPY <hypercore_rel> TO commands, track the relid of the hypercore
  * being copied from. It is needed to filter out compressed data in the COPY
@@ -1088,10 +1144,7 @@ hypercore_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples, C
 	relation->rd_tableam->multi_insert(relation, slots, ntuples, cid, options, bistate);
 	relation->rd_tableam = oldtam;
 
-	MemoryContext oldmcxt = MemoryContextSwitchTo(CurTransactionContext);
-	partially_compressed_relids =
-		list_append_unique_oid(partially_compressed_relids, RelationGetRelid(relation));
-	MemoryContextSwitchTo(oldmcxt);
+	partially_compressed_relids_add(RelationGetRelid(relation));
 }
 
 enum SegmentbyIndexStatus
@@ -1977,10 +2030,7 @@ hypercore_tuple_insert(Relation relation, TupleTableSlot *slot, CommandId cid, i
 	relation->rd_tableam->tuple_insert(relation, slot, cid, options, bistate);
 	relation->rd_tableam = oldtam;
 
-	MemoryContext oldmcxt = MemoryContextSwitchTo(CurTransactionContext);
-	partially_compressed_relids =
-		list_append_unique_oid(partially_compressed_relids, RelationGetRelid(relation));
-	MemoryContextSwitchTo(oldmcxt);
+	partially_compressed_relids_add(RelationGetRelid(relation));
 }
 
 static void
@@ -4334,7 +4384,8 @@ hypercore_xact_event(XactEvent event, void *arg)
 			 * update their status */
 			foreach (lc, partially_compressed_relids)
 			{
-				Oid relid = lfirst_oid(lc);
+				PartialRelid *entry = lfirst(lc);
+				Oid relid = entry->relid;
 				Relation rel = table_open(relid, AccessShareLock);
 				/* Calling RelationGetHypercoreInfo() here will create the
 				 * compressed relation if not already created. */
@@ -4354,8 +4405,60 @@ hypercore_xact_event(XactEvent event, void *arg)
 
 	if (partially_compressed_relids != NIL)
 	{
-		list_free(partially_compressed_relids);
+		list_free_deep(partially_compressed_relids);
 		partially_compressed_relids = NIL;
+	}
+}
+
+/*
+ * Forget relations that got rows only in an aborted subtransaction, and
+ * move those of a committed subtransaction to its parent.
+ */
+void
+hypercore_subxact_event(SubXactEvent event, SubTransactionId mySubid, SubTransactionId parentSubid,
+						void *arg)
+{
+	ListCell *lc;
+
+	switch (event)
+	{
+		case SUBXACT_EVENT_ABORT_SUB:
+			foreach (lc, partially_compressed_relids)
+			{
+				PartialRelid *entry = lfirst(lc);
+
+				if (entry->subid == mySubid)
+				{
+					partially_compressed_relids =
+						foreach_delete_current(partially_compressed_relids, lc);
+					pfree(entry);
+				}
+			}
+			break;
+		case SUBXACT_EVENT_COMMIT_SUB:
+			foreach (lc, partially_compressed_relids)
+			{
+				PartialRelid *entry = lfirst(lc);
+
+				if (entry->subid != mySubid)
+				{
+					continue;
+				}
+
+				if (partially_compressed_relids_find(entry->relid, parentSubid) != NULL)
+				{
+					partially_compressed_relids =
+						foreach_delete_current(partially_compressed_relids, lc);
+					pfree(entry);
+				}
+				else
+				{
+					entry->subid = parentSubid;
+				}
+			}
+			break;
+		default:
+			break;
 	}
 }
 

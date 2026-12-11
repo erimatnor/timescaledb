@@ -258,6 +258,7 @@ ts_module_init(PG_FUNCTION_ARGS)
 	_skip_scan_init();
 	_vector_agg_init();
 	RegisterXactCallback(hypercore_xact_event, NULL);
+	RegisterSubXactCallback(hypercore_subxact_event, NULL);
 
 	/* Register a cleanup function to be called when the backend exits */
 	if (register_proc_exit)

@@ -324,3 +324,61 @@ select compress_chunk(show_chunks('test2'));
 
 -- Insert into both chunks using a select.
 insert into test2(itime ,t , d) select itime, t, d from test2_source;
+-- An insert in a subtransaction that rolls back, followed by a commit
+-- of the transaction. The relation is remembered to update the chunk
+-- status at commit, which must not read memory of the aborted
+-- subtransaction.
+begin;
+savepoint sp;
+insert into test2(itime, t, d) values (5, 'rolled back', 1);
+rollback to savepoint sp;
+commit;
+select count(*) from test2 where t = 'rolled back';
+ count 
+-------
+     0
+
+-- The same with a unique violation caught in a PL/pgSQL exception
+-- block
+create table subxact(time int primary key, value int)
+with (tsdb.hypertable, tsdb.partition_column = 'time', tsdb.chunk_interval = 100);
+insert into subxact select t, t from generate_series(1, 10) t;
+select from show_chunks('subxact') ch,
+       lateral compress_chunk(ch, hypercore_use_access_method => true);
+--
+
+do $$
+begin
+    insert into subxact values (5, 50);
+exception when unique_violation then
+    raise notice 'unique violation';
+end
+$$;
+NOTICE:  unique violation
+select * from subxact where time = 5;
+ time | value 
+------+-------
+    5 |     5
+
+-- The chunk status is only updated for rows of subtransactions that
+-- commit, so the chunk is still fully compressed
+create view subxact_status as
+select status from _timescaledb_catalog.chunk
+where relid in (select show_chunks('subxact'));
+select * from subxact_status;
+ status 
+--------
+      1
+
+begin;
+savepoint sp;
+insert into subxact values (20, 20);
+release savepoint sp;
+commit;
+select * from subxact_status;
+ status 
+--------
+      9
+
+drop view subxact_status;
+drop table subxact;
