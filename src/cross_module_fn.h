@@ -22,6 +22,17 @@
 #include "with_clause/with_clause_parser.h"
 
 /*
+ * table_multi_insert() option: the caller inserts the index entries of
+ * indexes with one entry per compressed segment (see index_is_per_segment)
+ * only for the first row of each segment. A table access method that
+ * compresses batches can then do so also for tables with such indexes,
+ * like btree indexes on segmentby columns, which would otherwise get an
+ * entry per row. The bit is above the range of PostgreSQL's
+ * TABLE_INSERT_* options.
+ */
+#define TS_TABLE_INSERT_SEGMENT_INDEXES_ONCE 0x20000
+
+/*
  * To define a cross-module function add it to this struct, add a default
  * version in to ts_cm_functions_default cross_module_fn.c, and the overridden
  * version to tsl_cm_functions tsl/src/init.c.
@@ -83,6 +94,15 @@ typedef struct CrossModuleFunctions
 	DDLResult (*ddl_command_start)(ProcessUtilityArgs *args);
 	void (*ddl_command_end)(EventTriggerData *trigdata);
 	void (*attr_capture_planstate)(PlanState *planstate, List *rtable);
+
+	/*
+	 * Index insertion for rows of a table access method that compresses:
+	 * whether an index has one entry per compressed segment, and whether a
+	 * row is a compressed row other than the first of its segment, for which
+	 * such indexes add nothing.
+	 */
+	bool (*index_is_per_segment)(Relation index);
+	bool (*tid_is_inner_segment_row)(ItemPointer tid);
 
 	/* gapfill */
 	PGFunction gapfill_marker;

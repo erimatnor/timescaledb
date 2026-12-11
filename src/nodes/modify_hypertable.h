@@ -71,6 +71,11 @@ typedef struct ModifyHypertableState
 
 	int deferred_eflags;
 	Plan *deferred_modify_table_subplan;
+
+	/* Batched INSERT into chunks with a table access method, see
+	 * insert_batch.c */
+	bool insert_batching;
+	struct InsertBatch *insert_batch;
 } ModifyHypertableState;
 
 extern void ts_modify_hypertable_fixup_tlist(Plan *plan);

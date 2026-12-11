@@ -60,7 +60,9 @@
 #include "guc.h"
 #include "hypertable.h"
 #include "indexing.h"
+#include "nodes/insert_batch.h"
 #include "subspace_store.h"
+#include "utils.h"
 
 /*
  * Represents the insert method to be used during COPY FROM.
@@ -509,12 +511,21 @@ TSCopyMultiInsertBufferFlush(TSCopyMultiInsertInfo *miinfo, TSCopyMultiInsertBuf
 					   slots,
 					   nused,
 					   mycid,
-					   ti_options,
+					   ts_is_hypercore_am(resultRelInfo->ri_RelationDesc->rd_rel->relam) ?
+						   ti_options | TS_TABLE_INSERT_SEGMENT_INDEXES_ONCE :
+						   ti_options,
 					   buffer->bistate);
 	MemoryContextSwitchTo(oldcontext);
 
+	/* See ts_insert_batch_row_index_rri() */
+	ResultRelInfo row_rri;
+	bool use_row_rri = ts_insert_batch_row_index_rri(resultRelInfo, &row_rri);
+
 	for (i = 0; i < nused; i++)
 	{
+		ResultRelInfo *index_rri =
+			ts_insert_batch_index_rri(resultRelInfo, &row_rri, use_row_rri, slots[i]);
+
 		if (cstate != NULL)
 		{
 			cstate->cur_lineno = buffer->linenos[i];
@@ -527,7 +538,7 @@ TSCopyMultiInsertBufferFlush(TSCopyMultiInsertInfo *miinfo, TSCopyMultiInsertBuf
 		{
 			List *recheckIndexes;
 
-			recheckIndexes = ExecInsertIndexTuplesCompat(resultRelInfo,
+			recheckIndexes = ExecInsertIndexTuplesCompat(index_rri,
 														 buffer->slots[i],
 														 estate,
 														 false,

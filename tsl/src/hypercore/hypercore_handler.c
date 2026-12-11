@@ -65,6 +65,7 @@
 #include "compression/api.h"
 #include "compression/compression.h"
 #include "compression/create.h"
+#include "cross_module_fn.h"
 #include "debug_assert.h"
 #include "direct_compress.h"
 #include "extension.h"
@@ -1145,15 +1146,16 @@ hypercore_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples, C
 					   int options, BulkInsertStateData *bistate)
 {
 	bool may_compress = (options & TS_TABLE_INSERT_NO_COMPRESS) == 0;
+	int compress_options = options;
 
-	options &= ~TS_TABLE_INSERT_NO_COMPRESS;
+	options &= ~(TS_TABLE_INSERT_NO_COMPRESS | TS_TABLE_INSERT_SEGMENT_INDEXES_ONCE);
 
 	/*
 	 * A large enough batch goes straight to the compressed relation, unless
 	 * the rows come from decompression or a conversion is in progress.
 	 */
 	if (may_compress && conversionstate == NULL &&
-		hypercore_should_direct_compress(relation, ntuples))
+		hypercore_should_direct_compress(relation, ntuples, compress_options))
 	{
 		hypercore_direct_compress(relation, slots, ntuples, cid, options);
 		return;

@@ -204,4 +204,184 @@ COPY dropped FROM :'datafile';
 SELECT * FROM storage('dropped');
 SELECT device, count(*), sum(value) FROM dropped GROUP BY device ORDER BY device;
 
+
+-- INSERT also inserts rows in batches into chunks with an access method, so
+-- Hypercore compresses them like those of COPY. The rows go through the
+-- same index, trigger and constraint handling as single inserted rows.
+CREATE TABLE ins(time timestamptz NOT NULL, device int NOT NULL, value float8,
+                 id serial, CHECK (value >= 0));
+SELECT create_hypertable('ins', 'time', chunk_time_interval => interval '1 day');
+CREATE INDEX ins_device_time_idx ON ins(device, time);
+CREATE INDEX ins_value_idx ON ins USING btree (value, device);
+ALTER TABLE ins SET (timescaledb.compress,
+      timescaledb.compress_segmentby = 'device',
+      timescaledb.compress_orderby = 'time');
+ALTER TABLE ins SET ACCESS METHOD hypercore;
+
+-- Built-in volatile functions like random() and nextval() do not stop
+-- batching
+INSERT INTO ins(time, device, value)
+SELECT '2024-01-01'::timestamptz + i * interval '1 minute', i % 3,
+       CASE WHEN random() >= 0 THEN i % 100 END
+FROM generate_series(0, 2879) i;
+SELECT * FROM storage('ins');
+SELECT ch AS ins_chunk FROM show_chunks('ins') ch ORDER BY ch LIMIT 1 \gset
+SELECT * FROM segments(:'ins_chunk');
+SELECT * FROM chunk_indexes(:'ins_chunk');
+SELECT count(DISTINCT id), min(id), max(id) FROM ins;
+
+TRUNCATE queries;
+INSERT INTO queries VALUES
+       ($$SELECT time, device, value FROM ins WHERE device = 1 AND time = '2024-01-01 10:01'$$),
+       ($$SELECT time, device, value FROM ins WHERE time BETWEEN '2024-01-02 10:00' AND '2024-01-02 11:00'$$),
+       ($$SELECT time, device, value FROM ins WHERE value = 42$$),
+       ($$SELECT time, device, value FROM ins WHERE value = 42 AND device = 0$$);
+SELECT q, c.* FROM queries, compare_scans(q) c;
+
+-- Rows that alternate between chunks, with only one chunk open at a time.
+-- Each row ends a batch of one, too small to compress.
+SET timescaledb.max_open_chunks_per_insert = 1;
+INSERT INTO ins(time, device, value)
+SELECT '2024-01-03'::timestamptz + (i % 2) * interval '1 day' + i * interval '1 second', 5, i
+FROM generate_series(0, 99) i;
+RESET timescaledb.max_open_chunks_per_insert;
+SELECT count(*), count(*) FILTER (WHERE _timescaledb_debug.is_compressed_tid(ctid))
+FROM ins WHERE device = 5;
+
+-- RETURNING is computed as rows are buffered; a data-modifying CTE gets all
+-- of them
+WITH r AS (
+    INSERT INTO ins(time, device, value)
+    SELECT '2024-01-01'::timestamptz + i * interval '1 minute', 6, i
+    FROM generate_series(0, 49) i
+    RETURNING device, value, tableoid::regclass AS chunk
+)
+SELECT device, count(*), sum(value), count(DISTINCT chunk) FROM r GROUP BY device;
+SELECT count(*), count(*) FILTER (WHERE _timescaledb_debug.is_compressed_tid(ctid))
+FROM ins WHERE device = 6;
+
+-- An INSERT that reads the table sees only the rows from before it
+INSERT INTO ins(time, device, value)
+SELECT time + interval '30 seconds', 7, value FROM ins WHERE device = 6;
+SELECT count(*), count(*) FILTER (WHERE _timescaledb_debug.is_compressed_tid(ctid))
+FROM ins WHERE device = 7;
+
+-- Constraints are checked as rows are buffered
+\set ON_ERROR_STOP 0
+INSERT INTO ins(time, device, value)
+SELECT '2024-01-01'::timestamptz + i * interval '1 minute', 8, 50 - i
+FROM generate_series(0, 99) i;
+\set ON_ERROR_STOP 1
+SELECT count(*) FROM ins WHERE device = 8;
+
+-- Rows are inserted one at a time, into the rowstore, when RETURNING needs
+-- system columns, for ON CONFLICT, with BEFORE ROW triggers, and with
+-- volatile functions that could read the table
+WITH r AS (
+    INSERT INTO ins(time, device, value)
+    SELECT '2024-01-01'::timestamptz + i * interval '1 minute', 10, i
+    FROM generate_series(0, 19) i
+    RETURNING _timescaledb_debug.is_compressed_tid(ctid) AS compressed
+)
+SELECT compressed, count(*) FROM r GROUP BY compressed;
+INSERT INTO ins(time, device, value)
+SELECT '2024-01-01'::timestamptz + i * interval '1 minute', 11, i
+FROM generate_series(0, 19) i
+ON CONFLICT DO NOTHING;
+
+CREATE FUNCTION ins_count() RETURNS bigint LANGUAGE sql VOLATILE AS
+$$ SELECT count(*) FROM ins $$;
+INSERT INTO ins(time, device, value)
+SELECT '2024-01-01'::timestamptz + i * interval '1 minute', 12, ins_count() - ins_count()
+FROM generate_series(0, 19) i;
+
+CREATE FUNCTION ins_before() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.value := NEW.value + 1000;
+    RETURN NEW;
+END
+$$;
+CREATE TRIGGER ins_before BEFORE INSERT ON ins FOR EACH ROW EXECUTE FUNCTION ins_before();
+INSERT INTO ins(time, device, value)
+SELECT '2024-01-01'::timestamptz + i * interval '1 minute', 13, i
+FROM generate_series(0, 19) i;
+DROP TRIGGER ins_before ON ins;
+
+SELECT device, count(*), count(*) FILTER (WHERE _timescaledb_debug.is_compressed_tid(ctid)) AS compressed,
+       min(value), max(value)
+FROM ins WHERE device >= 10 GROUP BY device ORDER BY device;
+
+-- AFTER ROW triggers see each batched row, by its compressed TID
+TRUNCATE trigger_log;
+CREATE FUNCTION ins_log() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO trigger_log VALUES (NEW.time, NEW.device, NEW.value);
+    RETURN NULL;
+END
+$$;
+CREATE TRIGGER ins_log AFTER INSERT ON ins FOR EACH ROW EXECUTE FUNCTION ins_log();
+INSERT INTO ins(time, device, value)
+SELECT '2024-01-01'::timestamptz + i * interval '1 minute', 14, i
+FROM generate_series(0, 39) i;
+DROP TRIGGER ins_log ON ins;
+SELECT count(*), sum(value) FROM trigger_log;
+SELECT count(*), count(*) FILTER (WHERE _timescaledb_debug.is_compressed_tid(ctid)) AS compressed
+FROM ins WHERE device = 14;
+
+-- Batched rows invalidate continuous aggregates
+CREATE MATERIALIZED VIEW ins_daily WITH (timescaledb.continuous) AS
+SELECT time_bucket('1 day', time) AS day, device, count(*), sum(value)
+FROM ins GROUP BY 1, 2 WITH NO DATA;
+CALL refresh_continuous_aggregate('ins_daily', NULL, NULL);
+INSERT INTO ins(time, device, value)
+SELECT '2024-01-01'::timestamptz + i * interval '1 minute', 15, i
+FROM generate_series(0, 99) i;
+CALL refresh_continuous_aggregate('ins_daily', NULL, NULL);
+SELECT * FROM ins_daily WHERE device = 15;
+DROP MATERIALIZED VIEW ins_daily;
+
+DROP TABLE ins;
+DROP FUNCTION ins_count(), ins_before(), ins_log();
+
+-- A table without indexes and segmentby columns, whose new chunks get their
+-- compressed relation from the first batch
+CREATE TABLE noidx(time timestamptz NOT NULL, value int);
+SELECT create_hypertable('noidx', 'time', chunk_time_interval => interval '1 day',
+       create_default_indexes => false);
+ALTER TABLE noidx SET ACCESS METHOD hypercore, SET (timescaledb.compress_orderby = 'time');
+INSERT INTO noidx SELECT '2024-01-01'::timestamptz + i * interval '1 minute', i
+FROM generate_series(0, 99) i;
+COPY (SELECT '2024-01-05'::timestamptz + i * interval '1 minute', i
+      FROM generate_series(0, 99) i) TO :'datafile';
+COPY noidx FROM :'datafile';
+SELECT * FROM storage('noidx');
+SELECT count(*), sum(value) FROM noidx;
+DROP TABLE noidx;
+
+-- A btree index on segmentby columns only has one entry per segment, like a
+-- sparse index, so the rows after the first of a segment get no entries
+SET timescaledb.enable_hypercore_sparse_btree = false;
+CREATE TABLE segidx(time timestamptz NOT NULL, device int, value int);
+SELECT create_hypertable('segidx', 'time', chunk_time_interval => interval '1 day',
+       create_default_indexes => false);
+CREATE INDEX segidx_device_idx ON segidx(device);
+CREATE INDEX segidx_value_idx ON segidx(value);
+ALTER TABLE segidx SET ACCESS METHOD hypercore,
+      SET (timescaledb.compress_segmentby = 'device', timescaledb.compress_orderby = 'time');
+INSERT INTO segidx SELECT '2024-01-01'::timestamptz + i * interval '1 minute', i % 4, i
+FROM generate_series(0, 399) i;
+COPY (SELECT '2024-01-01 12:00'::timestamptz + i * interval '1 minute', i % 4, i
+      FROM generate_series(0, 399) i) TO :'datafile';
+COPY segidx FROM :'datafile';
+SELECT * FROM storage('segidx');
+SELECT ch AS segidx_chunk FROM show_chunks('segidx') ch ORDER BY ch LIMIT 1 \gset
+SELECT * FROM chunk_indexes(:'segidx_chunk');
+TRUNCATE queries;
+INSERT INTO queries VALUES
+       ($$SELECT * FROM segidx WHERE device = 2$$),
+       ($$SELECT * FROM segidx WHERE device > 1$$),
+       ($$SELECT * FROM segidx WHERE value = 42$$);
+SELECT q, c.* FROM queries, compare_scans(q) c;
+RESET timescaledb.enable_hypercore_sparse_btree;
+DROP TABLE segidx;
 DROP TABLE readings, spans, uniq, trigger_log, dropped, queries;

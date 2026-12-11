@@ -19,6 +19,7 @@
 #include "guc.h"
 #include "hypertable_cache.h"
 #include "indexing.h"
+#include "insert_batch.h"
 #include "nodes/chunk_append/chunk_append.h"
 #include "nodes/modify_hypertable.h"
 
@@ -289,6 +290,16 @@ modify_hypertable_init_child_plan_states(CustomScanState *node)
 			modify_hypertable_state->ctr->create_compressed_chunk = true;
 		}
 
+		if (modify_table_state->operation == CMD_INSERT)
+		{
+			CustomScan *cscan = castNode(CustomScan, node->ss.ps.plan);
+			bool plan_safe = list_length(cscan->custom_private) > 1 &&
+							 intVal(lsecond(cscan->custom_private)) != 0;
+
+			modify_hypertable_state->insert_batching =
+				ts_insert_batch_statement_allowed(modify_hypertable_state, plan_safe);
+		}
+
 		/* setup per tuple exprcontext for tuple routing */
 		if (!estate->es_per_tuple_exprcontext)
 		{
@@ -413,6 +424,8 @@ modify_hypertable_end(CustomScanState *node)
 	Assert(!state->compressor);
 
 	ExecEndNode(linitial(node->custom_ps));
+
+	ts_insert_batch_end(state);
 
 	if (state->ctr)
 	{
@@ -788,6 +801,11 @@ modify_hypertable_plan_create(PlannerInfo *root, RelOptInfo *rel, CustomPath *be
 	 * gets reused.
 	 */
 	cscan->custom_private = list_make1(mt->arbiterIndexes);
+
+	/* Whether the rows of an INSERT can be batched (see insert_batch.c) */
+	cscan->custom_private = lappend(cscan->custom_private,
+									makeInteger(mt->operation == CMD_INSERT &&
+												ts_insert_batch_query_is_safe(root->parse)));
 
 	return &cscan->scan.plan;
 }

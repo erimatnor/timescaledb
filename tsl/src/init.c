@@ -44,6 +44,7 @@
 #include "hypercore/arrow_cache_explain.h"
 #include "hypercore/arrow_tts.h"
 #include "hypercore/attr_capture.h"
+#include "hypercore/direct_compress.h"
 #include "hypercore/hypercore_handler.h"
 #include "hypercore/hypercore_proxy.h"
 #include "hypercore/sbtree.h"
@@ -86,6 +87,8 @@ CrossModuleFunctions tsl_cm_functions = {
 	.ddl_command_start = tsl_ddl_command_start,
 	.ddl_command_end = tsl_ddl_command_end,
 	.attr_capture_planstate = tsl_attr_capture_planstate,
+	.index_is_per_segment = hypercore_index_is_per_segment,
+	.tid_is_inner_segment_row = hypercore_tid_is_inner_segment_row,
 
 	/* bgw policies */
 	.policy_compression_add = policy_compression_add,

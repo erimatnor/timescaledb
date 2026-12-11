@@ -212,8 +212,9 @@ any overlapping rowstore rows.
 
 Segment TIDs change on compression and recompression. The table access
 method must insert entries for new segments while compressing and leave
-stale entries to vacuum. Today, recompressing a Hypercore chunk rebuilds
-all its indexes with `REINDEX`.
+stale entries to vacuum. Direct compression of inserted batches does this
+(see below), but recompressing a Hypercore chunk still rebuilds all its
+indexes with `REINDEX`.
 
 ## Costs of B in the end state
 
@@ -289,11 +290,14 @@ Implemented:
   Open runs pin their cache entries, so the cache holds every open
   segment even when it is smaller than the number of open segments.
 - The span bound `W`, the largest maximum minus minimum over the segment
-  entries, for integer, date, timestamp and float keys. Each backend
-  computes it on first use by reading all entries and caches it per index
-  and relfilenumber: segment entries are only added by index builds,
-  which create a new relfilenumber, and vacuum only removes entries, so a
-  cached bound never becomes too small. Equality conditions in the merge
+  entries, for integer, date, timestamp and float keys. It is stored in
+  the btree metapage, after the btree's own metadata, and raised before a
+  wider segment entry is inserted, so readers never see an entry wider
+  than the stored bound. Vacuum only removes entries, so the bound never
+  becomes too small. When the metapage has no bound, as after an index
+  build or after btree redo, which reinitializes the metapage, the first
+  reader computes it from all entries, caches it per index and metapage
+  LSN, and stores it unless in recovery. Equality conditions in the merge
   and in segment mode, and the segments spanning `c` in `col <= c` and
   `col < c` in segment mode, get an extra inner condition `max <= c + W`,
   so the scan stops instead of reading to the end of the index.
@@ -326,7 +330,19 @@ Implemented:
   arbiter scan has just looked, and for an `UPDATE` that leaves the key
   unchanged when the table has no `BEFORE UPDATE` row triggers. These
   rely on segment entries only being added by index builds, which lock
-  out writes.
+  out writes, and by direct compression, which does not run on tables
+  with unique indexes.
+- Direct compression. When `COPY` or a batched `INSERT` hands Hypercore a
+  batch of rows through `multi_insert`, Hypercore compresses the batch
+  into new segments and gives each row the compressed TID of its row in
+  its segment. The executor then inserts index entries row by row: btree
+  indexes get one entry per row, and the sparse btree adds the segment's
+  entries (raising `W` first) when it gets the segment's first row, and
+  ignores the other rows. The batched `INSERT` (`src/nodes/insert_batch.c`)
+  does not even call per-segment indexes for those rows. Direct
+  compression is skipped for tables with unique, exclusion, partial or
+  expression indexes, and for batches smaller than
+  `timescaledb.hypercore_direct_compress_min_rows`.
 
 Not yet implemented:
 

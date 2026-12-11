@@ -37,6 +37,7 @@
 #include <utils/sortsupport.h>
 
 #include "compression/compression.h"
+#include "cross_module_fn.h"
 #include "guc.h"
 #include "hypercore/arrow_tts.h"
 #include "hypercore/direct_compress.h"
@@ -62,10 +63,35 @@ typedef struct DirectCompressState
 } DirectCompressState;
 
 /*
- * Whether an index can take the rows of a directly compressed segment.
+ * Whether all columns of an index are segmentby columns. Hypercore gives such
+ * an index one entry per segment, like a sparse index.
  */
 static bool
-index_supports_direct_compress(Relation index)
+index_is_segmentby_index(Relation index)
+{
+	const int2vector *indkey = &index->rd_index->indkey;
+	Relation rel = RelationIdGetRelation(index->rd_index->indrelid);
+	const HypercoreInfo *hcinfo = RelationGetHypercoreInfo(rel);
+	bool segmentby = indkey->dim1 > 0;
+
+	for (int i = 0; i < indkey->dim1 && segmentby; i++)
+	{
+		const AttrNumber attno = indkey->values[i];
+
+		segmentby = attno > 0 && hcinfo->columns[AttrNumberGetAttrOffset(attno)].is_segmentby;
+	}
+
+	RelationClose(rel);
+	return segmentby;
+}
+
+/*
+ * Whether an index can take the rows of a directly compressed segment.
+ * Indexes on segmentby columns only can, if the caller gives them only the
+ * first row of each segment.
+ */
+static bool
+index_supports_direct_compress(Relation index, bool segment_indexes_once)
 {
 	const Form_pg_index indexform = index->rd_index;
 
@@ -80,8 +106,37 @@ index_supports_direct_compress(Relation index)
 		return false;
 	}
 
-	return index->rd_rel->relam == BTREE_AM_OID || ts_is_sbtree_index(index) ||
-		   ts_is_zonemap_am(index->rd_rel->relam);
+	if (ts_is_sbtree_index(index) || ts_is_zonemap_am(index->rd_rel->relam))
+	{
+		return true;
+	}
+
+	return index->rd_rel->relam == BTREE_AM_OID &&
+		   (segment_indexes_once || !index_is_segmentby_index(index));
+}
+
+/*
+ * Whether an index of a Hypercore relation has one entry per segment, for
+ * the first row of the segment: sparse indexes (see sbtree_insert() and
+ * zonemap_insert()) and indexes on segmentby columns only.
+ */
+bool
+hypercore_index_is_per_segment(Relation index)
+{
+	return ts_is_sbtree_index(index) || ts_is_zonemap_am(index->rd_rel->relam) ||
+		   index_is_segmentby_index(index);
+}
+
+/*
+ * Whether a TID is that of a compressed row other than the first of its
+ * segment. Indexes with one entry per segment add nothing for such rows.
+ */
+bool
+hypercore_tid_is_inner_segment_row(ItemPointer tid)
+{
+	ItemPointerData decoded;
+
+	return is_compressed_tid(tid) && hypercore_tid_decode(&decoded, tid) != MinTupleIndex;
 }
 
 /*
@@ -89,8 +144,10 @@ index_supports_direct_compress(Relation index)
  * compressed directly.
  */
 bool
-hypercore_should_direct_compress(Relation rel, int ntuples)
+hypercore_should_direct_compress(Relation rel, int ntuples, int options)
 {
+	const bool segment_indexes_once = (options & TS_TABLE_INSERT_SEGMENT_INDEXES_ONCE) != 0;
+
 	if (ts_guc_hypercore_direct_compress_min_rows <= 0 ||
 		ntuples < ts_guc_hypercore_direct_compress_min_rows)
 	{
@@ -105,7 +162,7 @@ hypercore_should_direct_compress(Relation rel, int ntuples)
 	{
 		Relation index = index_open(lfirst_oid(lc), AccessShareLock);
 
-		supported = index_supports_direct_compress(index);
+		supported = index_supports_direct_compress(index, segment_indexes_once);
 		index_close(index, AccessShareLock);
 
 		if (!supported)
@@ -213,6 +270,14 @@ hypercore_direct_compress(Relation rel, TupleTableSlot **slots, int ntuples, Com
 											   "Hypercore direct compression",
 											   ALLOCSET_DEFAULT_SIZES);
 	MemoryContext oldmcxt = MemoryContextSwitchTo(mcxt);
+
+	/*
+	 * A new chunk gets its compressed relation and compression settings
+	 * when its Hypercore information is first needed, so make sure that has
+	 * happened.
+	 */
+	RelationGetHypercoreInfo(rel);
+
 	CompressionSettings *settings = ts_compression_settings_get(RelationGetRelid(rel));
 
 	Ensure(settings != NULL && OidIsValid(settings->fd.compress_relid),

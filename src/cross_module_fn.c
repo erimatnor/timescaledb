@@ -458,6 +458,8 @@ TSDLLEXPORT CrossModuleFunctions ts_cm_functions_default = {
 	.ddl_command_start = NULL,
 	.ddl_command_end = NULL,
 	.attr_capture_planstate = NULL,
+	.index_is_per_segment = NULL,
+	.tid_is_inner_segment_row = NULL,
 	.process_altertable_cmd = NULL,
 	.process_rename_cmd = NULL,
 
