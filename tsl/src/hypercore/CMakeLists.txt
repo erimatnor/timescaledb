@@ -11,6 +11,7 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/vector_quals.c
     ${CMAKE_CURRENT_SOURCE_DIR}/sbtree.c
     ${CMAKE_CURRENT_SOURCE_DIR}/sbtree_merge.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/sbtree_probe.c
   zonemap.c)
 if(PG_VERSION VERSION_GREATER_EQUAL "17.0")
   list(APPEND SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/import/analyze.c)

@@ -77,6 +77,9 @@
 #include "hypercore/hypercore_handler.h"
 #include "hypercore/sbtree.h"
 #include "hypercore/sbtree_merge.h"
+#include "hypercore/sbtree_probe.h"
+
+int sbtree_moving_compressed_rows = 0;
 
 /* ------------------------------------------------------------------------
  * Scan state
@@ -116,7 +119,12 @@ typedef struct SBTreeScanState
 	 * regular IndexScan expects.
 	 */
 	bool segment_mode;
+	bool segment_mode_initialized; /* The fields above are set up */
 	SBTreeMerge *merge;
+
+	/* An equality probe on all key columns, instead of the merge */
+	SBTreeProbe *probe;
+	bool probing;
 } SBTreeScanState;
 
 /* ------------------------------------------------------------------------
@@ -744,6 +752,92 @@ sbtree_segment_is_visible(Relation heaprel, const ItemPointerData *tid, Snapshot
  * with UNIQUE_CHECK_PARTIAL, and raises an error on a conflict with
  * UNIQUE_CHECK_YES. Returns false if there is a possible conflict.
  */
+/*
+ * Wait for the transaction that inserted or deletes a conflicting segment,
+ * as the dirty snapshot tells. Returns false if there is none.
+ */
+static bool
+sbtree_wait_for_conflict(Relation heaprel, const ItemPointerData *tid, Snapshot dirty)
+{
+	const TransactionId xwait = TransactionIdIsValid(dirty->xmin) ? dirty->xmin : dirty->xmax;
+
+	if (!TransactionIdIsValid(xwait))
+	{
+		return false;
+	}
+
+	if (dirty->speculativeToken != 0)
+	{
+		SpeculativeInsertionWait(dirty->xmin, dirty->speculativeToken);
+	}
+	else
+	{
+		XactLockTableWait(xwait, heaprel, (ItemPointer) tid, XLTW_InsertIndex);
+	}
+
+	return true;
+}
+
+/*
+ * Check that no compressed row has the key, with an equality probe. The
+ * probe is kept in the index's ii_AmCache for the rest of the statement.
+ */
+static void
+sbtree_check_unique_probe(Relation index, Relation heaprel, const Datum *values, const bool *isnull,
+						  IndexInfo *indexInfo)
+{
+	const int nprefix = IndexRelationGetNumberOfKeyAttributes(index) - 2;
+	ScanKeyData keys[INDEX_MAX_KEYS];
+	SBTreeProbe *probe = indexInfo != NULL ? indexInfo->ii_AmCache : NULL;
+
+	if (!sbtree_unique_scankeys(index, values, isnull, keys, NULL))
+	{
+		return;
+	}
+
+	if (probe == NULL)
+	{
+		MemoryContext oldmcxt =
+			MemoryContextSwitchTo(indexInfo != NULL ? indexInfo->ii_Context : CurrentMemoryContext);
+
+		probe = sbtree_probe_create(index, heaprel, NULL);
+		MemoryContextSwitchTo(oldmcxt);
+
+		if (indexInfo != NULL)
+		{
+			indexInfo->ii_AmCache = probe;
+		}
+	}
+
+	for (;;)
+	{
+		SnapshotData dirty;
+		ItemPointerData tid;
+
+		InitDirtySnapshot(dirty);
+		sbtree_probe_begin(probe, keys, values[nprefix], &dirty, true);
+
+		const bool conflict = sbtree_probe_next(probe, &tid);
+
+		sbtree_probe_end(probe);
+
+		if (!conflict)
+		{
+			break;
+		}
+
+		if (!sbtree_wait_for_conflict(heaprel, &tid, &dirty))
+		{
+			sbtree_report_unique_violation(index, heaprel, values, isnull);
+		}
+	}
+
+	if (indexInfo == NULL)
+	{
+		sbtree_probe_free(probe);
+	}
+}
+
 static bool
 sbtree_check_unique_compressed(Relation index, Relation heaprel, const Datum *values,
 							   const bool *isnull, IndexUniqueCheck checkUnique)
@@ -944,6 +1038,28 @@ sbtree_check_unique_build(Relation heap, Relation index)
  * ------------------------------------------------------------------------
  */
 
+/*
+ * Begin the inner btree scan of a sparse btree scan, which reads the index
+ * entries. It has room for the given number of keys.
+ */
+IndexScanDesc
+sbtree_inner_beginscan(Relation rel, int nkeys)
+{
+	IndexScanDesc bscan = btbeginscan(rel, nkeys, 0);
+
+	bscan->numberOfKeys = 0;
+	bscan->xs_snapshot = InvalidSnapshot;
+	/* RelationGetIndexScan uses palloc (not palloc0), so clear the fields
+	 * btgettuple/btrescan read that index_beginscan_internal normally sets. */
+	bscan->parallel_scan = NULL;
+	bscan->xs_heap_continue = false;
+	bscan->kill_prior_tuple = false;
+	bscan->xs_want_itup = true;
+	bscan->ignore_killed_tuples = true;
+
+	return bscan;
+}
+
 static IndexScanDesc
 sbtree_beginscan(Relation rel, int nkeys, int norderbys)
 {
@@ -967,16 +1083,27 @@ sbtree_beginscan(Relation rel, int nkeys, int norderbys)
 	 * the inner btree with an IS NULL key to find segments with NULL values,
 	 * also when the outer scan has no keys.
 	 */
-	state->btree_scan = btbeginscan(rel, nkeys + 1, norderbys);
+	state->btree_scan = sbtree_inner_beginscan(rel, nkeys + 1);
 	state->btree_scan->numberOfKeys = nkeys;
-	state->btree_scan->xs_snapshot = InvalidSnapshot;
-	/* RelationGetIndexScan uses palloc (not palloc0), so clear the fields
-	 * btgettuple/btrescan read that index_beginscan_internal normally sets. */
-	state->btree_scan->parallel_scan = NULL;
-	state->btree_scan->xs_heap_continue = false;
-	state->btree_scan->kill_prior_tuple = false;
-	state->btree_scan->xs_want_itup = true;
-	state->btree_scan->ignore_killed_tuples = true;
+
+	scan->opaque = state;
+	return scan;
+}
+
+/*
+ * Set up the comparison functions that segment mode uses for boundary
+ * checks. This is not done when the scan begins, since most scans are not
+ * in segment mode and some, like uniqueness checks, are short.
+ */
+static void
+sbtree_init_segment_mode(SBTreeScanState *state, Relation rel)
+{
+	if (state->segment_mode_initialized)
+	{
+		return;
+	}
+
+	state->segment_mode_initialized = true;
 
 	/* Resolve the type's comparison function for boundary checks */
 	if (rel->rd_index->indnatts > 0)
@@ -1001,9 +1128,84 @@ sbtree_beginscan(Relation rel, int nkeys, int norderbys)
 														BTGreaterStrategyNumber));
 		RelationClose(heap_rel);
 	}
+}
 
-	scan->opaque = state;
-	return scan;
+/*
+ * Check whether the scan keys are equalities on all key columns of the
+ * index, which a probe can find, and get the prefix keys and the value.
+ * The arbiter scan of ON CONFLICT also has an equality key on the min
+ * column, with the same value.
+ */
+static bool
+sbtree_keys_are_probe(IndexScanDesc scan, ScanKey scankey, int nscankeys, ScanKeyData *prefix_keys,
+					  Datum *value)
+{
+	Relation index = scan->indexRelation;
+	const int nprefix = IndexRelationGetNumberOfKeyAttributes(index) - 2;
+	const AttrNumber val_attno = nprefix + 1;
+	const Oid opcintype = index->rd_opcintype[nprefix];
+	bool have_value = false;
+	bool have_min = false;
+	Datum min_value = (Datum) 0;
+	int nprefix_keys = 0;
+
+	if (nscankeys < nprefix + 1 || nscankeys > nprefix + 2 || scan->xs_want_itup ||
+		scan->numberOfOrderBys > 0 || scan->heapRelation == NULL ||
+		!sbtree_probe_supported(index, scan->heapRelation))
+	{
+		return false;
+	}
+
+	for (int i = 0; i < nscankeys; i++)
+	{
+		const ScanKey key = &scankey[i];
+
+		if (key->sk_strategy != BTEqualStrategyNumber || key->sk_flags != 0)
+		{
+			return false;
+		}
+
+		if (key->sk_attno <= nprefix)
+		{
+			/* The prefix keys must be in column order, one per column */
+			if (key->sk_attno != nprefix_keys + 1)
+			{
+				return false;
+			}
+
+			prefix_keys[nprefix_keys++] = *key;
+			continue;
+		}
+
+		/* The value must have the type of the index column */
+		if (OidIsValid(key->sk_subtype) && key->sk_subtype != opcintype)
+		{
+			return false;
+		}
+
+		if (key->sk_attno == val_attno && !have_value)
+		{
+			*value = key->sk_argument;
+			have_value = true;
+		}
+		else if (key->sk_attno == val_attno + 1 && !have_min)
+		{
+			min_value = key->sk_argument;
+			have_min = true;
+		}
+		else
+		{
+			return false;
+		}
+	}
+
+	if (nprefix_keys != nprefix || !have_value)
+	{
+		return false;
+	}
+
+	/* The column is integer-like, so equal values have equal datums */
+	return !have_min || min_value == *value;
 }
 
 static void
@@ -1013,6 +1215,29 @@ sbtree_rescan(IndexScanDesc scan, ScanKey scankey, int nscankeys, ScanKey orderb
 
 	if (!state->segment_mode)
 	{
+		ScanKeyData prefix_keys[INDEX_MAX_KEYS];
+		Datum value;
+
+		if (sbtree_keys_are_probe(scan, scankey, nscankeys, prefix_keys, &value))
+		{
+			if (state->probe == NULL)
+			{
+				state->probe =
+					sbtree_probe_create(scan->indexRelation, scan->heapRelation, state->btree_scan);
+			}
+
+			sbtree_probe_begin(state->probe, prefix_keys, value, scan->xs_snapshot, false);
+			state->probing = true;
+			return;
+		}
+
+		if (state->probe != NULL)
+		{
+			sbtree_probe_end(state->probe);
+		}
+
+		state->probing = false;
+
 		if (state->merge == NULL)
 		{
 			state->merge = sbtree_merge_begin(state->btree_scan);
@@ -1022,6 +1247,7 @@ sbtree_rescan(IndexScanDesc scan, ScanKey scankey, int nscankeys, ScanKey orderb
 		return;
 	}
 
+	sbtree_init_segment_mode(state, scan->indexRelation);
 	sbtree_translate_scankeys(state, scankey, nscankeys);
 	state->checked_spanning = false;
 
@@ -1106,6 +1332,13 @@ static bool
 sbtree_gettuple(IndexScanDesc scan, ScanDirection dir)
 {
 	SBTreeScanState *state = scan->opaque;
+
+	if (state->probing)
+	{
+		/* A probe applies all scan keys exactly */
+		scan->xs_recheck = false;
+		return sbtree_probe_next(state->probe, &scan->xs_heaptid);
+	}
 
 	if (!state->segment_mode)
 	{
@@ -1272,6 +1505,11 @@ sbtree_endscan(IndexScanDesc scan)
 {
 	SBTreeScanState *state = scan->opaque;
 
+	if (state->probe != NULL)
+	{
+		sbtree_probe_free(state->probe);
+	}
+
 	if (state->merge != NULL)
 	{
 		sbtree_merge_end(state->merge);
@@ -1388,9 +1626,68 @@ sbtree_insert(Relation index, Datum *values, bool *isnull, ItemPointer ht_ctid, 
 		elog(ERROR, "deferred unique checks are not supported by sparse btree indexes");
 	}
 
-	if (checkUnique != UNIQUE_CHECK_NO)
+	/*
+	 * Rows that move out of a compressed tuple need no uniqueness check at
+	 * all. They were unique, and a concurrent insert of one of their keys
+	 * finds the compressed tuple, which this transaction deletes, and waits
+	 * for this transaction to end.
+	 */
+	if (sbtree_moving_compressed_rows > 0 && checkUnique != UNIQUE_CHECK_NO)
 	{
-		result = sbtree_check_unique_compressed(index, heapRel, values, isnull, checkUnique);
+		Oid relam = sbtree_present_as_btree(index);
+
+		PG_TRY();
+		{
+			result = btinsert(index,
+							  values,
+							  isnull,
+							  ht_ctid,
+							  heapRel,
+							  UNIQUE_CHECK_NO,
+							  indexUnchanged,
+							  indexInfo);
+		}
+		PG_FINALLY();
+		{
+			sbtree_restore_am(index, relam);
+		}
+		PG_END_TRY();
+
+		return result;
+	}
+
+	/*
+	 * Look for the key among the compressed rows, except:
+	 *
+	 * - For rows that move out of a compressed tuple, which were unique
+	 *   already (see sbtree_moving_compressed_rows).
+	 *
+	 * - With UNIQUE_CHECK_PARTIAL, which only the speculative insertion of
+	 *   ON CONFLICT uses, since deferred constraints are not supported. The
+	 *   arbiter scan has just looked for the key through this index, and no
+	 *   compressed rows can be added to the index meanwhile: segment entries
+	 *   are only added by building the index, which locks out inserts.
+	 *   Segments that are decompressed meanwhile become rowstore rows, which
+	 *   the btree code checks.
+	 *
+	 * - For an UPDATE that leaves the key unchanged. The old version of the
+	 *   row has the same key, so no compressed row can have it, and none can
+	 *   be added meanwhile. The executor's hint misses key changes made by
+	 *   BEFORE UPDATE row triggers, so it is not trusted when there are any.
+	 */
+	if (checkUnique == UNIQUE_CHECK_YES && sbtree_moving_compressed_rows == 0 &&
+		REL_IS_HYPERCORE(heapRel) &&
+		!(indexUnchanged &&
+		  (heapRel->trigdesc == NULL || !heapRel->trigdesc->trig_update_before_row)))
+	{
+		if (sbtree_probe_supported(index, heapRel))
+		{
+			sbtree_check_unique_probe(index, heapRel, values, isnull, indexInfo);
+		}
+		else
+		{
+			result = sbtree_check_unique_compressed(index, heapRel, values, isnull, checkUnique);
+		}
 	}
 
 	Oid relam = sbtree_present_as_btree(index);

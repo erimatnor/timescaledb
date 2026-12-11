@@ -140,12 +140,9 @@ tts_arrow_init(TupleTableSlot *slot)
 	Assert(TTS_EMPTY(aslot->noncompressed_slot));
 
 	/* Memory context reset every new segment. Used to store, e.g., vectorized
-	 * filters */
-	aslot->per_segment_mcxt = GenerationContextCreate(slot->tts_mcxt,
-													  "Per-segment memory context",
-													  0,
-													  64 * 1024,
-													  64 * 1024);
+	 * filters. Created on first use (see
+	 * arrow_slot_per_segment_memory_context()). */
+	aslot->per_segment_mcxt = NULL;
 }
 
 /*
@@ -304,7 +301,10 @@ tts_arrow_clear(TupleTableSlot *slot)
 	memset(aslot->valid_attrs, 0, sizeof(bool) * slot->tts_tupleDescriptor->natts);
 	arrow_slot_release_cache_entry(aslot);
 	aslot->arrow_qual_result = NULL;
-	MemoryContextReset(aslot->per_segment_mcxt);
+	if (aslot->per_segment_mcxt != NULL)
+	{
+		MemoryContextReset(aslot->per_segment_mcxt);
+	}
 }
 
 static inline void
@@ -391,7 +391,10 @@ tts_arrow_store_tuple(TupleTableSlot *slot, TupleTableSlot *child_slot, uint16 t
 	arrow_slot_release_cache_entry(aslot);
 	/* Clear valid attributes */
 	memset(aslot->valid_attrs, 0, sizeof(bool) * slot->tts_tupleDescriptor->natts);
-	MemoryContextReset(aslot->per_segment_mcxt);
+	if (aslot->per_segment_mcxt != NULL)
+	{
+		MemoryContextReset(aslot->per_segment_mcxt);
+	}
 }
 
 /*

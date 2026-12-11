@@ -64,8 +64,6 @@ typedef struct ArrowColumnCacheEntry
 void
 arrow_column_cache_init(ArrowColumnCache *acache, MemoryContext mcxt)
 {
-	HASHCTL ctl;
-
 	/*
 	 * Not sure if we need a dedicated memory context for this data since it
 	 * will have the same lifetime as tts_mcxt.
@@ -73,19 +71,15 @@ arrow_column_cache_init(ArrowColumnCache *acache, MemoryContext mcxt)
 	 * Consider adding an identifier using MemoryContextSetIdentifier for
 	 * debug purposes.
 	 */
+	/*
+	 * The decompression context and the hash table are created on first use:
+	 * many slots, such as those of uniqueness checks, read at most one
+	 * segment, and creating them is a large part of the cost of a slot.
+	 */
 	acache->mcxt = AllocSetContextCreate(mcxt, "Arrow data", ALLOCSET_START_SMALL_SIZES);
-	acache->decompression_mcxt = AllocSetContextCreate(acache->mcxt,
-													   "bulk decompression",
-													   /* minContextSize = */ 0,
-													   /* initBlockSize = */ 64 * 1024,
-													   /* maxBlockSize = */ 64 * 1024);
+	acache->decompression_mcxt = NULL;
 	acache->maxsize = ts_guc_hypercore_arrow_cache_max_entries;
-
-	ctl.keysize = sizeof(ArrowColumnKey);
-	ctl.entrysize = sizeof(ArrowColumnCacheEntry);
-	ctl.hcxt = acache->mcxt;
-	acache->htab =
-		hash_create("Arrow column data cache", 32, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	acache->htab = NULL;
 	acache->arrow_column_cache_lru_count = 0;
 	dlist_init(&acache->arrow_column_cache_lru);
 	memset(acache->front, 0, sizeof(acache->front));
@@ -164,8 +158,42 @@ arrow_cache_front_index(const ItemPointerData *tid)
 void
 arrow_column_cache_release(ArrowColumnCache *acache)
 {
-	hash_destroy(acache->htab);
+	/* The hash table and the decompression context are in mcxt */
 	MemoryContextDelete(acache->mcxt);
+	acache->htab = NULL;
+	acache->decompression_mcxt = NULL;
+}
+
+static HTAB *
+arrow_cache_htab(ArrowColumnCache *acache)
+{
+	if (acache->htab == NULL)
+	{
+		HASHCTL ctl = { 0 };
+
+		ctl.keysize = sizeof(ArrowColumnKey);
+		ctl.entrysize = sizeof(ArrowColumnCacheEntry);
+		ctl.hcxt = acache->mcxt;
+		acache->htab =
+			hash_create("Arrow column data cache", 32, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+
+	return acache->htab;
+}
+
+static MemoryContext
+arrow_cache_decompression_mcxt(ArrowColumnCache *acache)
+{
+	if (acache->decompression_mcxt == NULL)
+	{
+		acache->decompression_mcxt = AllocSetContextCreate(acache->mcxt,
+														   "bulk decompression",
+														   /* minContextSize = */ 0,
+														   /* initBlockSize = */ 64 * 1024,
+														   /* maxBlockSize = */ 64 * 1024);
+	}
+
+	return acache->decompression_mcxt;
 }
 
 static void
@@ -193,7 +221,7 @@ static void
 decompress_one_attr(const ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *entry,
 					AttrNumber attno, AttrNumber cattno, uint32 nrows)
 {
-	const ArrowColumnCache *acache = aslot->acache;
+	ArrowColumnCache *acache = aslot->acache;
 	const TupleDesc tupdesc = aslot->base.base.tts_tupleDescriptor;
 	const TupleDesc PG_USED_FOR_ASSERTS_ONLY compressed_tupdesc =
 		aslot->compressed_slot->tts_tupleDescriptor;
@@ -247,7 +275,7 @@ decompress_one_attr(const ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *ent
 				decoder = arrow_chunked_decoder_begin(value,
 													  attr->atttypid,
 													  acache->mcxt,
-													  acache->decompression_mcxt,
+													  arrow_cache_decompression_mcxt(acache),
 													  &compressed);
 			}
 
@@ -266,10 +294,11 @@ decompress_one_attr(const ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *ent
 			}
 			else
 			{
-				entry->arrow_arrays[attoff] = arrow_from_compressed(value,
-																	attr->atttypid,
-																	acache->mcxt,
-																	acache->decompression_mcxt);
+				entry->arrow_arrays[attoff] =
+					arrow_from_compressed(value,
+										  attr->atttypid,
+										  acache->mcxt,
+										  arrow_cache_decompression_mcxt(acache));
 			}
 
 			DECOMPRESS_CACHE_STATS_INCREMENT(decompressions);
@@ -345,7 +374,7 @@ arrow_cache_get_entry_resolve(ArrowColumnCache *acache, const TupleDesc tupdesc,
 		return entry;
 	}
 
-	entry = hash_search(acache->htab, &key, HASH_FIND, &found);
+	entry = hash_search(arrow_cache_htab(acache), &key, HASH_FIND, &found);
 
 	/* If entry was not found, we might have to prune the LRU list before
 	 * allocating a new entry */
@@ -386,7 +415,7 @@ arrow_cache_get_entry_resolve(ArrowColumnCache *acache, const TupleDesc tupdesc,
 			{
 				acache->front[evicted_index] = NULL;
 			}
-			if (!hash_search(acache->htab, &entry->key, HASH_REMOVE, NULL))
+			if (!hash_search(arrow_cache_htab(acache), &entry->key, HASH_REMOVE, NULL))
 			{
 				elog(ERROR, "LRU cache for compressed rows corrupt");
 			}
@@ -404,7 +433,7 @@ arrow_cache_get_entry_resolve(ArrowColumnCache *acache, const TupleDesc tupdesc,
 		}
 
 		/* Allocate a new entry in the hash table. */
-		entry = hash_search(acache->htab, &key, HASH_ENTER, &found);
+		entry = hash_search(arrow_cache_htab(acache), &key, HASH_ENTER, &found);
 		dlist_push_tail(&acache->arrow_column_cache_lru, &entry->node);
 		++acache->arrow_column_cache_lru_count;
 		Assert(!found);

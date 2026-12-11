@@ -312,6 +312,21 @@ Implemented:
   paths, so Hypercore chunks need none of the custom conflict handling of
   regular compression. Deferrable constraints and `NULLS NOT DISTINCT`
   are not supported.
+- Point probes (`sbtree_probe.c`) for integer, date and timestamp values
+  that are not segmentby. An equality scan on all key columns, and the
+  unique check, look up the value directly: an inner scan with
+  `max >= v` and the span bound, then a binary search in the segment's
+  values. The values of a segment are decoded once per transaction and
+  kept sorted in a cache keyed by the compressed tuple and its xmin, so
+  repeated probes of the same segment, as in `ON CONFLICT` over many
+  rows, decode nothing. Probe hits bypass the arrow cache.
+- The check among compressed rows is skipped where it cannot find a
+  conflict: for rows that move out of a compressed tuple (which skip the
+  btree check too), for the speculative insert of `ON CONFLICT`, whose
+  arbiter scan has just looked, and for an `UPDATE` that leaves the key
+  unchanged when the table has no `BEFORE UPDATE` row triggers. These
+  rely on segment entries only being added by index builds, which lock
+  out writes.
 
 Not yet implemented:
 

@@ -19,6 +19,7 @@
 #include <storage/off.h>
 #include <utils/builtins.h>
 #include <utils/hsearch.h>
+#include <utils/memutils.h>
 #include <utils/palloc.h>
 
 #include "arrow_cache.h"
@@ -444,10 +445,20 @@ arrow_slot_try_getnext(TupleTableSlot *slot, ScanDirection direction)
 }
 
 static inline MemoryContext
-arrow_slot_per_segment_memory_context(const TupleTableSlot *slot)
+arrow_slot_per_segment_memory_context(TupleTableSlot *slot)
 {
-	const ArrowTupleTableSlot *aslot = (const ArrowTupleTableSlot *) slot;
+	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
 	Assert(TTS_IS_ARROWTUPLE(slot));
+
+	if (aslot->per_segment_mcxt == NULL)
+	{
+		aslot->per_segment_mcxt = GenerationContextCreate(slot->tts_mcxt,
+														  "Per-segment memory context",
+														  0,
+														  64 * 1024,
+														  64 * 1024);
+	}
+
 	return aslot->per_segment_mcxt;
 }
 

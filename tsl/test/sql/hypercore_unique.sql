@@ -306,3 +306,53 @@ INSERT INTO dups VALUES ('2024-01-02 02:01', 5, 5);
 SELECT count(*) FROM dups;
 
 DROP TABLE dups;
+
+-- An UPDATE that changes the key must still find conflicts among the
+-- compressed rows, also when a BEFORE UPDATE trigger changes it. Device 1
+-- has two compressed segments, so moving the first segment to the
+-- rowstore leaves the second compressed.
+CREATE TABLE upd(time timestamptz NOT NULL, device int, value int,
+                 PRIMARY KEY (time, device));
+SELECT create_hypertable('upd', 'time', chunk_time_interval => interval '7 days');
+ALTER TABLE upd SET (timescaledb.compress,
+      timescaledb.compress_orderby = 'time',
+      timescaledb.compress_segmentby = 'device');
+INSERT INTO upd
+SELECT '2024-01-02 00:00'::timestamptz + i * interval '1 minute', 1, i
+FROM generate_series(0, 1499) i;
+SELECT compress_chunk(ch, hypercore_use_access_method => true) FROM show_chunks('upd') ch;
+SELECT ch AS upd_chunk FROM show_chunks('upd') ch \gset
+SELECT count(*) FILTER (WHERE _timescaledb_debug.is_compressed_tid(ctid)) AS compressed
+FROM upd;
+
+\set ON_ERROR_STOP 0
+-- The key changes to that of a row in the other segment
+UPDATE upd SET time = '2024-01-03 00:00' WHERE time = '2024-01-02 00:10';
+INSERT INTO upd VALUES ('2024-01-02 00:10', 1, 0)
+ON CONFLICT (time, device) DO UPDATE SET time = '2024-01-03 00:00';
+\set ON_ERROR_STOP 1
+
+-- The key does not change
+INSERT INTO upd VALUES ('2024-01-02 00:10', 1, -1)
+ON CONFLICT (time, device) DO UPDATE SET value = excluded.value;
+SELECT * FROM upd WHERE time = '2024-01-02 00:10';
+
+CREATE FUNCTION upd_shift_time() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.time := '2024-01-03 00:00';
+    RETURN NEW;
+END
+$$;
+CREATE TRIGGER upd_shift_time BEFORE UPDATE ON upd
+FOR EACH ROW EXECUTE FUNCTION upd_shift_time();
+
+\set ON_ERROR_STOP 0
+UPDATE upd SET value = 1 WHERE time = '2024-01-02 00:20';
+INSERT INTO upd VALUES ('2024-01-02 00:20', 1, 0)
+ON CONFLICT (time, device) DO UPDATE SET value = excluded.value;
+\set ON_ERROR_STOP 1
+
+SELECT count(*), count(DISTINCT time) FROM upd;
+SELECT * FROM upd WHERE time = '2024-01-03 00:00';
+DROP TABLE upd;
+DROP FUNCTION upd_shift_time();

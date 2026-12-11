@@ -59,6 +59,7 @@
 #include "debug_point.h"
 #include "guc.h"
 #include "hypercore/hypercore_handler.h"
+#include "hypercore/sbtree.h"
 #include "import/compression_toast.h"
 #include "nodes/columnar_scan/compressed_batch.h"
 #include "nodes/modify_hypertable.h"
@@ -3165,31 +3166,46 @@ row_decompressor_decompress_row_to_table(RowDecompressor *decompressor, BulkWrit
 		ResultRelInfo indexstate_copy = *writer->indexstate;
 		Relation single_index_relation;
 		IndexInfo *single_index_info;
-		indexstate_copy.ri_NumIndices = 1;
-		indexstate_copy.ri_IndexRelationDescs = &single_index_relation;
-		indexstate_copy.ri_IndexRelationInfo = &single_index_info;
-		for (int i = 0; i < writer->indexstate->ri_NumIndices; i++)
-		{
-			single_index_relation = writer->indexstate->ri_IndexRelationDescs[i];
-			single_index_info = writer->indexstate->ri_IndexRelationInfo[i];
-			for (int row = 0; row < n_batch_rows; row++)
-			{
-				TupleTableSlot *decompressed_slot = decompressor->decompressed_slots[row];
-				EState *estate = writer->estate;
-				ExprContext *econtext = GetPerTupleExprContext(estate);
 
-				/* Arrange for econtext's scan tuple to be the tuple under test */
-				econtext->ecxt_scantuple = decompressed_slot;
-				ExecInsertIndexTuplesCompat(&indexstate_copy,
-											decompressed_slot,
-											estate,
-											false,
-											false,
-											NULL,
-											NIL,
-											false);
+		/*
+		 * The rows come from a compressed tuple that the caller deleted, so
+		 * unique sparse btree indexes need not look for their keys among
+		 * the compressed rows (see sbtree_moving_compressed_rows).
+		 */
+		sbtree_moving_compressed_rows++;
+		PG_TRY();
+		{
+			indexstate_copy.ri_NumIndices = 1;
+			indexstate_copy.ri_IndexRelationDescs = &single_index_relation;
+			indexstate_copy.ri_IndexRelationInfo = &single_index_info;
+			for (int i = 0; i < writer->indexstate->ri_NumIndices; i++)
+			{
+				single_index_relation = writer->indexstate->ri_IndexRelationDescs[i];
+				single_index_info = writer->indexstate->ri_IndexRelationInfo[i];
+				for (int row = 0; row < n_batch_rows; row++)
+				{
+					TupleTableSlot *decompressed_slot = decompressor->decompressed_slots[row];
+					EState *estate = writer->estate;
+					ExprContext *econtext = GetPerTupleExprContext(estate);
+
+					/* Arrange for econtext's scan tuple to be the tuple under test */
+					econtext->ecxt_scantuple = decompressed_slot;
+					ExecInsertIndexTuplesCompat(&indexstate_copy,
+												decompressed_slot,
+												estate,
+												false,
+												false,
+												NULL,
+												NIL,
+												false);
+				}
 			}
 		}
+		PG_FINALLY();
+		{
+			sbtree_moving_compressed_rows--;
+		}
+		PG_END_TRY();
 	}
 
 	MemoryContextSwitchTo(old_ctx);
