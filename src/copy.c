@@ -104,13 +104,14 @@ typedef struct TSCopyMultiInsertBuffer
 	 * not needed and is wasting a lot of CPU in ResourceOwner.
 	 */
 	TupleDesc tupdesc;
-	TupleTableSlot *slots[MAX_BUFFERED_TUPLES]; /* Array to store tuples */
-	Point *point;								/* The point in space of this buffer */
-	Relation rel;								/* Chunk the tuples were built for */
-	BulkInsertState bistate;					/* BulkInsertState for this buffer */
-	int nused;									/* number of 'slots' containing tuples */
-	uint64 linenos[MAX_BUFFERED_TUPLES];		/* Line # of tuple in copy
-												 * stream */
+	TupleTableSlot **slots;	 /* Array to store tuples */
+	Point *point;			 /* The point in space of this buffer */
+	Relation rel;			 /* Chunk the tuples were built for */
+	BulkInsertState bistate; /* BulkInsertState for this buffer */
+	int nused;				 /* number of 'slots' containing tuples */
+	int capacity;			 /* number of entries in 'slots' and 'linenos' */
+	bool virtual_slots;		 /* whether the slots are virtual */
+	uint64 *linenos;		 /* Line # of tuple in copy stream */
 
 	bool can_skip_constraints; /* Whether we can skip constraint
 								* checks for this relation */
@@ -138,6 +139,8 @@ typedef struct TSCopyMultiInsertInfo
 								 TSCopyMultiInsertBuffer) */
 	int bufferedTuples;		  /* number of tuples buffered over all buffers */
 	int bufferedBytes;		  /* number of bytes from all buffered tuples */
+	int maxBufferedTuples;	  /* flush when this many tuples are buffered */
+	int maxBufferedBytes;	  /* flush when this many bytes are buffered */
 	CopyChunkState *ccstate;  /* Copy chunk state for this TSCopyMultiInsertInfo */
 	EState *estate;			  /* Executor state used for COPY */
 	CommandId mycid;		  /* Command Id used for COPY */
@@ -231,7 +234,38 @@ TSCopyMultiInsertBufferInit(TSCopyMultiInsertInfo *miinfo, ChunkInsertState *cis
 	TSCopyMultiInsertBuffer *buffer;
 
 	buffer = (TSCopyMultiInsertBuffer *) palloc0(sizeof(TSCopyMultiInsertBuffer));
+
+	/*
+	 * A chunk with a table access method compresses multi-inserted batches
+	 * itself, as part of its multi_insert callback.
+	 */
+	if (method == TS_CIM_COMPRESSION && cis->use_tam)
+	{
+		method = TS_CIM_MULTI_CONDITIONAL;
+	}
+
 	buffer->method = method;
+	buffer->capacity = MAX_BUFFERED_TUPLES;
+
+	/*
+	 * A chunk with a table access method can compress the batches it gets
+	 * (see hypercore_multi_insert()), which works best with batches as large
+	 * as those that direct compression sorts. Its rows go to virtual slots,
+	 * which compression reads without forming heap tuples first.
+	 */
+	buffer->virtual_slots = method == TS_CIM_MULTI_CONDITIONAL && cis->use_tam &&
+							ts_guc_hypercore_direct_compress_min_rows > 0;
+
+	if (buffer->virtual_slots)
+	{
+		miinfo->maxBufferedTuples =
+			Max(miinfo->maxBufferedTuples, ts_guc_direct_compress_copy_tuple_sort_limit);
+		miinfo->maxBufferedBytes = Max(miinfo->maxBufferedBytes,
+									   (int) Min((int64) maintenance_work_mem * 1024, INT_MAX / 2));
+	}
+
+	buffer->slots = palloc0(sizeof(TupleTableSlot *) * buffer->capacity);
+	buffer->linenos = palloc(sizeof(uint64) * buffer->capacity);
 
 	buffer->point = palloc(POINT_SIZE(point->num_coords));
 	memcpy(buffer->point, point, POINT_SIZE(point->num_coords));
@@ -378,6 +412,8 @@ TSCopyMultiInsertInfoInit(TSCopyMultiInsertInfo *miinfo, ResultRelInfo *rri,
 	miinfo->multiInsertBuffers = TSCopyCreateNewInsertBufferHashMap();
 	miinfo->bufferedTuples = 0;
 	miinfo->bufferedBytes = 0;
+	miinfo->maxBufferedTuples = MAX_BUFFERED_TUPLES;
+	miinfo->maxBufferedBytes = MAX_BUFFERED_BYTES;
 	miinfo->ccstate = ccstate;
 	miinfo->estate = estate;
 	miinfo->mycid = mycid;
@@ -392,8 +428,8 @@ TSCopyMultiInsertInfoInit(TSCopyMultiInsertInfo *miinfo, ResultRelInfo *rri,
 static inline bool
 TSCopyMultiInsertInfoIsFull(TSCopyMultiInsertInfo *miinfo)
 {
-	if (miinfo->bufferedTuples >= MAX_BUFFERED_TUPLES ||
-		miinfo->bufferedBytes >= MAX_BUFFERED_BYTES)
+	if (miinfo->bufferedTuples >= miinfo->maxBufferedTuples ||
+		miinfo->bufferedBytes >= miinfo->maxBufferedBytes)
 	{
 		return true;
 	}
@@ -583,7 +619,7 @@ TSCopyMultiInsertBufferCleanup(TSCopyMultiInsertInfo *miinfo, TSCopyMultiInsertB
 			FreeBulkInsertState(buffer->bistate);
 
 			/* Since we only create slots on demand, just drop the non-null ones. */
-			for (i = 0; i < MAX_BUFFERED_TUPLES && buffer->slots[i] != NULL; i++)
+			for (i = 0; i < buffer->capacity && buffer->slots[i] != NULL; i++)
 			{
 				ExecDropSingleTupleTableSlot(buffer->slots[i]);
 			}
@@ -603,6 +639,8 @@ TSCopyMultiInsertBufferCleanup(TSCopyMultiInsertInfo *miinfo, TSCopyMultiInsertB
 	{
 		RelationClose(buffer->rel);
 	}
+	pfree(buffer->slots);
+	pfree(buffer->linenos);
 	pfree(buffer->point);
 	pfree(buffer);
 }
@@ -734,12 +772,25 @@ TSCopyMultiInsertInfoNextFreeSlot(TSCopyMultiInsertInfo *miinfo,
 	int nused = buffer->nused;
 
 	Assert(buffer != NULL);
-	Assert(nused < MAX_BUFFERED_TUPLES);
+	Assert(nused <= buffer->capacity);
+
+	if (nused == buffer->capacity)
+	{
+		int capacity = buffer->capacity * 2;
+
+		buffer->slots = repalloc(buffer->slots, sizeof(TupleTableSlot *) * capacity);
+		memset(buffer->slots + buffer->capacity,
+			   0,
+			   sizeof(TupleTableSlot *) * (capacity - buffer->capacity));
+		buffer->linenos = repalloc(buffer->linenos, sizeof(uint64) * capacity);
+		buffer->capacity = capacity;
+	}
 
 	if (buffer->slots[nused] == NULL)
 	{
 		const TupleTableSlotOps *tts_cb =
-			table_slot_callbacks(result_relation_info->ri_RelationDesc);
+			buffer->virtual_slots ? &TTSOpsVirtual :
+									table_slot_callbacks(result_relation_info->ri_RelationDesc);
 		buffer->slots[nused] = MakeSingleTupleTableSlot(buffer->tupdesc, tts_cb);
 	}
 	return buffer->slots[nused];

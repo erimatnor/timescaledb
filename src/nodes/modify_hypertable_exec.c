@@ -2776,8 +2776,12 @@ ExecModifyTable(CustomScanState *cs_node, PlanState *pstate)
 				continue;
 			}
 
-			/* direct compress */
-			if (ht_state->columnstore_insert)
+			/*
+			 * Direct compress. Chunks with a table access method compress
+			 * batches themselves, but get rows one at a time here, so they
+			 * take the regular insert path.
+			 */
+			if (ht_state->columnstore_insert && !ctr->cis->use_tam)
 			{
 				ctr->cis->columnstore_insert = true;
 				/* Flush on chunk change */

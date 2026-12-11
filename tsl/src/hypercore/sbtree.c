@@ -36,10 +36,12 @@
 
 #include <access/amapi.h>
 #include <access/genam.h>
+#include <access/generic_xlog.h>
 #include <access/itup.h>
 #include <access/nbtree.h>
 #include <access/relscan.h>
 #include <access/tableam.h>
+#include <access/xlog.h>
 #include <catalog/index.h>
 #include <catalog/pg_am.h>
 #include <catalog/pg_constraint.h>
@@ -73,6 +75,7 @@
 #include <utils/typcache.h>
 
 #include "compat/compat.h"
+#include "compression/compression.h"
 #include "hypercore/arrow_tts.h"
 #include "hypercore/hypercore_handler.h"
 #include "hypercore/sbtree.h"
@@ -225,15 +228,23 @@ sbtree_translate_scankeys(SBTreeScanState *state, ScanKey scankey, int nscankeys
 
 /*
  * The span of an entry is its max minus its min. The span bound W of an
- * index is the largest span of its entries, so an entry with a max above
- * c + W cannot contain c. That gives scans for c, which start at the
+ * index is at least the largest span of its entries, so an entry with a max
+ * above c + W cannot contain c. That gives scans for c, which start at the
  * entries with "max >= c", a place to stop. Rowstore entries have span
  * zero, so only segment entries count.
  *
- * Segment entries are only added when the index is built, which gives the
- * index a new relfilenumber, and vacuum only removes entries, which keeps W
- * an upper bound. So each backend computes W once for each relfilenumber of
- * an index, from all its entries, and caches it.
+ * W is stored in the btree metapage, after the btree's own metadata. An
+ * insert of a segment entry (see sbtree_insert_segment()) raises the stored
+ * W before it inserts the entry, so a scan that can see the entry, which
+ * reads W after its snapshot was taken, finds a W that covers it. Vacuum
+ * only removes entries, and a new build starts a new metapage, so W only
+ * grows for the life of a relfilenumber.
+ *
+ * The btree code initializes the metapage again when it replays some
+ * changes of it, which drops the stored W. A scan that finds no W computes
+ * it from all entries instead, and caches the result for the relfilenumber
+ * and the LSN of the metapage: an insert that raises W changes the LSN. If
+ * it can, it also stores the result, so later scans need not compute it.
  */
 typedef enum SBTreeSpanKind
 {
@@ -246,10 +257,22 @@ typedef struct SBTreeSpanEntry
 {
 	Oid indexrelid; /* Hash key */
 	RelFileNumber relnumber;
-	bool bounded; /* Whether the span has a finite bound */
+	XLogRecPtr lsn; /* LSN of the metapage when computed */
+	bool bounded;	/* Whether the span has a finite bound */
 	int64 ispan;
 	double fspan;
 } SBTreeSpanEntry;
+
+#define SBTREE_META_SPAN_MAGIC 0x53425357 /* "SBSW" */
+
+/* The span bound as stored in the metapage */
+typedef struct SBTreeMetaSpan
+{
+	uint32 magic;
+	bool bounded;
+	int64 ispan;
+	double fspan;
+} SBTreeMetaSpan;
 
 static HTAB *span_cache = NULL;
 
@@ -417,10 +440,101 @@ span_compute(Relation index, Relation heaprel, SBTreeSpanEntry *entry)
 	btendscan(scan);
 }
 
-static const SBTreeSpanEntry *
-span_get(Relation index, Relation heaprel)
+static SBTreeMetaSpan *
+meta_span(Page page)
+{
+	return (SBTreeMetaSpan *) ((char *) BTPageGetMeta(page) + MAXALIGN(sizeof(BTMetaPageData)));
+}
+
+static uint16
+meta_span_end(Page page)
+{
+	return (char *) meta_span(page) + sizeof(SBTreeMetaSpan) - (char *) page;
+}
+
+/*
+ * Read the span bound stored in the metapage, if there is one. The metapage
+ * must be locked.
+ */
+static bool
+meta_span_read(Page page, SBTreeSpanEntry *entry)
+{
+	const SBTreeMetaSpan *span = meta_span(page);
+
+	if (((PageHeader) page)->pd_lower < meta_span_end(page) ||
+		span->magic != SBTREE_META_SPAN_MAGIC)
+	{
+		return false;
+	}
+
+	entry->bounded = span->bounded;
+	entry->ispan = span->ispan;
+	entry->fspan = span->fspan;
+	return true;
+}
+
+/*
+ * Store a span bound in the metapage, which must be locked exclusively.
+ */
+static void
+meta_span_write(Relation index, Buffer buf, const SBTreeSpanEntry *entry)
+{
+	GenericXLogState *xlogstate = GenericXLogStart(index);
+	Page page = GenericXLogRegisterBuffer(xlogstate, buf, 0);
+	SBTreeMetaSpan *span = meta_span(page);
+
+	span->magic = SBTREE_META_SPAN_MAGIC;
+	span->bounded = entry->bounded;
+	span->ispan = entry->ispan;
+	span->fspan = entry->fspan;
+	((PageHeader) page)->pd_lower = Max(((PageHeader) page)->pd_lower, meta_span_end(page));
+	GenericXLogFinish(xlogstate);
+}
+
+/*
+ * Whether span bound a covers span bound b.
+ */
+static bool
+span_covers(const SBTreeSpanEntry *a, const SBTreeSpanEntry *b)
+{
+	return !a->bounded || (b->bounded && a->ispan >= b->ispan && a->fspan >= b->fspan);
+}
+
+static void
+span_merge(SBTreeSpanEntry *into, const SBTreeSpanEntry *from)
+{
+	into->bounded = into->bounded && from->bounded;
+	into->ispan = Max(into->ispan, from->ispan);
+	into->fspan = Max(into->fspan, from->fspan);
+}
+
+/*
+ * Get the span bound of an index.
+ */
+static void
+span_get(Relation index, Relation heaprel, SBTreeSpanEntry *result)
 {
 	bool found;
+
+	if (RelationGetNumberOfBlocks(index) == 0)
+	{
+		/* No entries yet */
+		*result = (SBTreeSpanEntry){ .bounded = true };
+		return;
+	}
+
+	Buffer buf = ReadBuffer(index, BTREE_METAPAGE);
+
+	LockBuffer(buf, BUFFER_LOCK_SHARE);
+	found = meta_span_read(BufferGetPage(buf), result);
+	const XLogRecPtr lsn = PageGetLSN(BufferGetPage(buf));
+	LockBuffer(buf, BUFFER_LOCK_UNLOCK);
+
+	if (found)
+	{
+		ReleaseBuffer(buf);
+		return;
+	}
 
 	if (span_cache == NULL)
 	{
@@ -437,15 +551,74 @@ span_get(Relation index, Relation heaprel)
 	const Oid indexrelid = RelationGetRelid(index);
 	SBTreeSpanEntry *entry = hash_search(span_cache, &indexrelid, HASH_ENTER, &found);
 
-	if (!found || entry->relnumber != index->rd_locator.relNumber)
+	if (!found || entry->relnumber != index->rd_locator.relNumber || entry->lsn != lsn)
 	{
 		/* Mark the entry invalid while computing, in case of an error */
 		entry->relnumber = InvalidRelFileNumber;
 		span_compute(index, heaprel, entry);
 		entry->relnumber = index->rd_locator.relNumber;
+		entry->lsn = lsn;
+
+		/*
+		 * Store the bound unless an insert stored one meanwhile. That
+		 * insert had to read all entries too, and the entries that this
+		 * scan missed came after.
+		 */
+		if (!RecoveryInProgress())
+		{
+			SBTreeSpanEntry stored;
+
+			LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+
+			if (!meta_span_read(BufferGetPage(buf), &stored))
+			{
+				meta_span_write(index, buf, entry);
+			}
+
+			LockBuffer(buf, BUFFER_LOCK_UNLOCK);
+		}
 	}
 
-	return entry;
+	ReleaseBuffer(buf);
+	*result = *entry;
+}
+
+/*
+ * Make the stored span bound of an index cover a span, before inserting an
+ * entry with that span.
+ */
+static void
+span_ensure(Relation index, Relation heaprel, const SBTreeSpanEntry *span)
+{
+	SBTreeSpanEntry current;
+	bool computed = false;
+
+	for (;;)
+	{
+		Buffer buf = ReadBuffer(index, BTREE_METAPAGE);
+
+		LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+
+		if (meta_span_read(BufferGetPage(buf), &current) || computed)
+		{
+			if (!span_covers(&current, span))
+			{
+				span_merge(&current, span);
+				meta_span_write(index, buf, &current);
+			}
+
+			UnlockReleaseBuffer(buf);
+			return;
+		}
+
+		/*
+		 * No stored bound. Compute it from all entries, which reads the
+		 * metapage, so not while it is locked.
+		 */
+		UnlockReleaseBuffer(buf);
+		span_compute(index, heaprel, &current);
+		computed = true;
+	}
 }
 
 /*
@@ -464,7 +637,10 @@ sbtree_span_upper_bound(Relation index, Relation heaprel, Datum value, Datum *bo
 		return false;
 	}
 
-	const SBTreeSpanEntry *span = span_get(index, heaprel);
+	SBTreeSpanEntry spanentry;
+	const SBTreeSpanEntry *span = &spanentry;
+
+	span_get(index, heaprel, &spanentry);
 
 	if (!span->bounded)
 	{
@@ -1613,6 +1789,126 @@ sbtree_build(Relation heap, Relation index, struct IndexInfo *indexInfo)
 	return result;
 }
 
+/*
+ * The span of one entry, as a bound.
+ */
+static void
+span_of_entry(Oid typid, Datum max, Datum min, SBTreeSpanEntry *span)
+{
+	const SBTreeSpanKind kind = span_kind(typid);
+
+	*span = (SBTreeSpanEntry){ .bounded = (kind != SBTREE_SPAN_NONE) };
+
+	if (kind == SBTREE_SPAN_INT)
+	{
+		if (pg_sub_s64_overflow(span_int_value(typid, max),
+								span_int_value(typid, min),
+								&span->ispan))
+		{
+			span->bounded = false;
+		}
+	}
+	else if (kind == SBTREE_SPAN_FLOAT)
+	{
+		span->fspan =
+			nextafter(span_float_value(typid, max) - span_float_value(typid, min), INFINITY);
+
+		if (isnan(span->fspan) || isinf(span->fspan))
+		{
+			span->bounded = false;
+		}
+	}
+}
+
+static void
+sbtree_btinsert_entry(Relation index, Datum *values, bool *isnull, ItemPointer tid,
+					  Relation heapRel, IndexInfo *indexInfo)
+{
+	Oid relam = sbtree_present_as_btree(index);
+
+	PG_TRY();
+	{
+		btinsert(index, values, isnull, tid, heapRel, UNIQUE_CHECK_NO, false, indexInfo);
+	}
+	PG_FINALLY();
+	{
+		sbtree_restore_am(index, relam);
+	}
+	PG_END_TRY();
+}
+
+/*
+ * Insert the entries of a segment that direct compression added (see
+ * direct_compress.c). The executor inserts each row of the segment, by its
+ * compressed TID, and the segment's entries go in with its first row, which
+ * has the TID that segment entries have. The other rows need no entries.
+ *
+ * The prefix values of the first row are the segment's, since the prefix
+ * columns are segmentby columns. The max and min come from the segment.
+ */
+static void
+sbtree_insert_segment(Relation index, Datum *values, bool *isnull, ItemPointer tid,
+					  Relation heapRel, IndexInfo *indexInfo)
+{
+	const int nkeyatts = IndexRelationGetNumberOfKeyAttributes(index);
+	const int maxcol = nkeyatts - 2;
+	const AttrNumber attno = index->rd_index->indkey.values[maxcol];
+	const HypercoreInfo *hcinfo = RelationGetHypercoreInfo(heapRel);
+	const ColumnCompressionSettings *column = &hcinfo->columns[AttrNumberGetAttrOffset(attno)];
+	const bool notnull =
+		TupleDescAttr(RelationGetDescr(heapRel), AttrNumberGetAttrOffset(attno))->attnotnull;
+	TupleTableSlot *slot = table_slot_create(heapRel, NULL);
+	Datum entry_values[INDEX_MAX_KEYS];
+	bool entry_isnull[INDEX_MAX_KEYS];
+	Datum min;
+	Datum max;
+	bool allnull;
+	bool somenulls = false;
+
+	if (!table_tuple_fetch_row_version(heapRel, tid, SnapshotAny, slot))
+	{
+		elog(ERROR, "compressed segment for sparse btree entry not found");
+	}
+
+	arrow_slot_get_column_minmax(slot, attno, &min, &max, &allnull);
+
+	if (!allnull && !column->is_segmentby && !notnull)
+	{
+		bool cisnull;
+		TupleTableSlot *cslot = arrow_slot_get_compressed_slot(slot, NULL);
+		Datum cdatum = slot_getattr(cslot, column->cattnum, &cisnull);
+
+		somenulls = !cisnull && compressed_data_has_nulls(cdatum);
+	}
+
+	memcpy(entry_values, values, sizeof(Datum) * maxcol);
+	memcpy(entry_isnull, isnull, sizeof(bool) * maxcol);
+	entry_values[maxcol] = max;
+	entry_values[maxcol + 1] = min;
+	entry_isnull[maxcol] = entry_isnull[maxcol + 1] = allnull;
+
+	if (!allnull)
+	{
+		SBTreeSpanEntry span;
+
+		span_of_entry(sbtree_value_type(index), max, min, &span);
+		span_ensure(index, heapRel, &span);
+	}
+
+	sbtree_btinsert_entry(index, entry_values, entry_isnull, tid, heapRel, indexInfo);
+
+	/* A segment with both NULL and non-NULL values also gets an entry with
+	 * a NULL max and its min, like in a build. */
+	if (somenulls)
+	{
+		entry_values[maxcol] = (Datum) 0;
+		entry_isnull[maxcol] = true;
+		sbtree_btinsert_entry(index, entry_values, entry_isnull, tid, heapRel, indexInfo);
+	}
+
+	ExecDropSingleTupleTableSlot(slot);
+}
+
 static bool
 sbtree_insert(Relation index, Datum *values, bool *isnull, ItemPointer ht_ctid, Relation heapRel,
 			  IndexUniqueCheck checkUnique, bool indexUnchanged, struct IndexInfo *indexInfo)
@@ -1624,6 +1920,21 @@ sbtree_insert(Relation index, Datum *values, bool *isnull, ItemPointer ht_ctid, 
 	{
 		/* Only deferrable constraints use this, which need a btree */
 		elog(ERROR, "deferred unique checks are not supported by sparse btree indexes");
+	}
+
+	if (is_compressed_tid(ht_ctid))
+	{
+		ItemPointerData ctid;
+
+		Ensure(checkUnique == UNIQUE_CHECK_NO,
+			   "unique sparse btree index cannot take directly compressed rows");
+
+		if (hypercore_tid_decode(&ctid, ht_ctid) == 1)
+		{
+			sbtree_insert_segment(index, values, isnull, ht_ctid, heapRel, indexInfo);
+		}
+
+		return false;
 	}
 
 	/*

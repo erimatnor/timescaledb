@@ -110,7 +110,8 @@ select * from hyperdump where device = 2 and time < '2022-06-03';
 -- relation. This dump is compatible with uncompressed hypertables.
 --
 -- When restoring from the uncompressed dump, it will create
--- hypercore relations that are also uncompressed.
+-- hypercore relations, and the COPY of the restore compresses the
+-- data on the way in (direct compression in the access method).
 --
 \c postgres :ROLE_SUPERUSER
 \! utils/pg_dump_aux_dump.sh dump/hypercore-dump-uncompress.sql -ctimescaledb.hypercore_copy_to_behavior='all_data'
@@ -132,25 +133,24 @@ explain (costs off)
 select * from hyperdump order by time, device limit 10;
 
 --
--- After restore, the status of the compressed chunks should be
--- partial since, with an uncompressed dump, the restore inserts data
--- via the hypercore relation in uncompressed form.
+-- After restore, the chunks should be fully compressed and not
+-- partial: the restore inserts data via the hypercore relation, which
+-- compresses each COPY batch directly.
 select c1.relid::text, c1.status from _timescaledb_catalog.chunk c1
 join _timescaledb_catalog.compression_settings cs
   on (cs.relid = c1.relid)
 order by cs.compress_relid::text;
 
--- Check that a compressed chunk holds no data
+-- Check that a compressed chunk holds data
 SELECT compress_relid AS cchunk
 FROM _timescaledb_catalog.compression_settings
 WHERE compress_relid IS NOT NULL offset 2 limit 1 \gset
 
--- Compressed relation should hold no data
+-- Compressed relation should hold the restored data
 select count(*) from :cchunk;
 
--- Compress all chunks
+-- Compressing all chunks has nothing to do
 select compress_chunk(ch) from show_chunks('hyperdump') ch;
--- Data should now be compressed
 select count(*) from :cchunk;
 
 -- Output data to a file for comparison with original contents

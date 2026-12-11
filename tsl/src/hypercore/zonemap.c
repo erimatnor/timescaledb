@@ -1504,6 +1504,22 @@ static bool
 zonemap_insert(Relation rel, Datum *values, bool *isnull, ItemPointer ht_ctid, Relation heapRel,
 			   IndexUniqueCheck checkUnique, bool indexUnchanged, IndexInfo *indexInfo)
 {
+	/*
+	 * A row of a segment that direct compression added (see
+	 * direct_compress.c). The segment's entry goes in with its first row,
+	 * which has the TID that segment entries have, and the other rows need
+	 * no entries.
+	 */
+	if (is_compressed_tid(ht_ctid))
+	{
+		ItemPointerData ctid;
+
+		if (hypercore_tid_decode(&ctid, ht_ctid) != MinTupleIndex)
+		{
+			return false;
+		}
+	}
+
 	ZonemapInfo *info = zonemap_info_open(rel);
 	ZonemapMetapage meta;
 
@@ -1522,11 +1538,43 @@ zonemap_insert(Relation rel, Datum *values, bool *isnull, ItemPointer ht_ctid, R
 	Datum minvals[ZONEMAP_MAX_COLUMNS];
 	Datum maxvals[ZONEMAP_MAX_COLUMNS];
 	bool nulls[ZONEMAP_MAX_COLUMNS] = { false };
+	uint16 flags = 0;
+	uint32 count = 1;
+	TupleTableSlot *segslot = NULL;
 
-	for (int i = 0; i < info->ncolumns; i++)
+	if (is_compressed_tid(ht_ctid))
 	{
-		minvals[i] = maxvals[i] = values[i];
-		nulls[i] = isnull[i];
+		/* The first row of a directly compressed segment */
+		segslot = table_slot_create(heapRel, NULL);
+
+		if (!table_tuple_fetch_row_version(heapRel, ht_ctid, SnapshotAny, segslot))
+		{
+			elog(ERROR, "compressed segment for zonemap entry not found");
+		}
+
+		TupleTableSlot *cslot = arrow_slot_get_compressed_slot(segslot, NULL);
+		bool count_isnull;
+		Datum count_datum = slot_getattr(cslot, info->count_attno, &count_isnull);
+
+		count = count_isnull ? 0 : DatumGetInt32(count_datum);
+		flags = ZONEMAP_ENTRY_FLAG_SEGMENT;
+
+		for (int i = 0; i < info->ncolumns; i++)
+		{
+			arrow_slot_get_column_minmax(segslot,
+										 info->columns[i].attno,
+										 &minvals[i],
+										 &maxvals[i],
+										 &nulls[i]);
+		}
+	}
+	else
+	{
+		for (int i = 0; i < info->ncolumns; i++)
+		{
+			minvals[i] = maxvals[i] = values[i];
+			nulls[i] = isnull[i];
+		}
 	}
 
 	if (target_blk != InvalidBlockNumber)
@@ -1541,8 +1589,8 @@ zonemap_insert(Relation rel, Datum *values, bool *isnull, ItemPointer ht_ctid, R
 	if (!zonemap_batch_append(info,
 							  batch,
 							  info->batch_capacity,
-							  0,
-							  1,
+							  flags,
+							  count,
 							  ht_ctid,
 							  minvals,
 							  maxvals,
@@ -1553,8 +1601,8 @@ zonemap_insert(Relation rel, Datum *values, bool *isnull, ItemPointer ht_ctid, R
 		if (!zonemap_batch_append(info,
 								  batch,
 								  info->batch_capacity,
-								  0,
-								  1,
+								  flags,
+								  count,
 								  ht_ctid,
 								  minvals,
 								  maxvals,
@@ -1571,8 +1619,20 @@ zonemap_insert(Relation rel, Datum *values, bool *isnull, ItemPointer ht_ctid, R
 	zonemap_write_batch_page(rel, target_blk, batch, layout.total_size);
 
 	meta.total_entries++;
-	meta.row_entries++;
+	if (flags & ZONEMAP_ENTRY_FLAG_SEGMENT)
+	{
+		meta.segment_entries++;
+	}
+	else
+	{
+		meta.row_entries++;
+	}
 	zonemap_write_metapage(rel, &meta);
+
+	if (segslot != NULL)
+	{
+		ExecDropSingleTupleTableSlot(segslot);
+	}
 
 	pfree(batch);
 	zonemap_info_close(info);

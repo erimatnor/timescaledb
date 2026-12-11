@@ -188,8 +188,6 @@ tsl_get_chunked_decoder_init(CompressionAlgorithm algorithm, Oid type)
 }
 
 static Tuplesortstate *compress_chunk_sort_relation(CompressionSettings *settings, Relation in_rel);
-static void row_compressor_process_ordered_slot(RowCompressor *row_compressor, TupleTableSlot *slot,
-												BulkWriter *writer);
 static void row_compressor_update_group(RowCompressor *row_compressor, TupleTableSlot *row);
 static bool row_compressor_new_row_is_in_new_group(RowCompressor *row_compressor,
 												   TupleTableSlot *row);
@@ -1805,6 +1803,19 @@ row_compressor_append_sorted_rows(RowCompressor *row_compressor, Tuplesortstate 
 	ExecDropSingleTupleTableSlot(slot);
 }
 
+/*
+ * Flush the rows that the compressor holds, after the last call of
+ * row_compressor_process_ordered_slot().
+ */
+void
+row_compressor_finish(RowCompressor *row_compressor, BulkWriter *writer)
+{
+	if (row_compressor->rows_compressed_into_current_value > 0)
+	{
+		row_compressor_flush(row_compressor, writer, true);
+	}
+}
+
 static bool
 row_compressor_is_full(RowCompressor *row_compressor, TupleTableSlot *row)
 {
@@ -1871,7 +1882,7 @@ row_compressor_append_ordered_slot(RowCompressor *row_compressor, TupleTableSlot
 	MemoryContextSwitchTo(old_ctx);
 }
 
-static void
+void
 row_compressor_process_ordered_slot(RowCompressor *row_compressor, TupleTableSlot *slot,
 									BulkWriter *writer)
 {
@@ -2212,6 +2223,7 @@ row_compressor_flush(RowCompressor *row_compressor, BulkWriter *writer, bool cha
 		ts_catalog_index_insert(writer->indexstate, compressed_tuple);
 	}
 
+	row_compressor->flushed_tid = compressed_tuple->t_self;
 	heap_freetuple(compressed_tuple);
 
 	if (row_compressor->on_flush)
@@ -3147,7 +3159,7 @@ row_decompressor_decompress_row_to_table(RowDecompressor *decompressor, BulkWrit
 					   decompressor->decompressed_slots,
 					   n_batch_rows,
 					   writer->mycid,
-					   /* options = */ 0,
+					   TS_TABLE_INSERT_NO_COMPRESS,
 					   writer->bistate);
 
 	/*

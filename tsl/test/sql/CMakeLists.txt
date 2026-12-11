@@ -195,6 +195,7 @@ if(CMAKE_BUILD_TYPE MATCHES Debug)
     hypercore_cursor.sql
     hypercore_ddl.sql
     hypercore_delete.sql
+    hypercore_direct_compress.sql
     hypercore_dump_restore.sql
     hypercore_index_btree.sql
     hypercore_index_hash.sql

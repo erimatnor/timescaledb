@@ -339,6 +339,15 @@ typedef struct InvalidationSettings
 	bool tenant_tracking_enabled;
 } InvalidationSettings;
 
+/*
+ * Table insert option bit that marks rows that are moving between the
+ * compressed and the uncompressed parts of a chunk, such as rows that
+ * decompression writes back. A table access method that compresses
+ * batches on insert must store these rows uncompressed. The bit is
+ * above the range PostgreSQL uses for TABLE_INSERT_* options.
+ */
+#define TS_TABLE_INSERT_NO_COMPRESS 0x10000
+
 typedef struct RowCompressor
 {
 	/* memory context for row compressor parts */
@@ -385,6 +394,10 @@ typedef struct RowCompressor
 	/* Callback called on every flush. The ntuples argument is the number of
 	 * tuples flushed. Typically used for progress reporting. */
 	void (*on_flush)(struct RowCompressor *rowcompress, uint64 ntuples);
+	void *on_flush_arg;
+
+	/* TID of the compressed tuple that the last flush inserted */
+	ItemPointerData flushed_tid;
 
 	Tuplesortstate *sort_state;
 	int64 tuples_to_sort;	/* number of tuples to sort with tuplesort */
@@ -514,6 +527,9 @@ extern void row_compressor_close(RowCompressor *row_compressor);
 extern HeapTuple row_compressor_build_tuple(RowCompressor *row_compressor);
 extern void row_compressor_clear_batch(RowCompressor *row_compressor, bool changed_groups);
 extern void row_compressor_append_ordered_slot(RowCompressor *row_compressor, TupleTableSlot *slot);
+extern void row_compressor_process_ordered_slot(RowCompressor *row_compressor, TupleTableSlot *slot,
+												BulkWriter *writer);
+extern void row_compressor_finish(RowCompressor *row_compressor, BulkWriter *writer);
 extern void row_compressor_append_sorted_rows(RowCompressor *row_compressor,
 											  Tuplesortstate *sorted_rel, Relation in_rel,
 											  BulkWriter *writer);

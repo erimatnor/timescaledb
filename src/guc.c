@@ -292,6 +292,7 @@ TSDLLEXPORT bool ts_guc_enable_hypercore_scankey_pushdown = true;
 TSDLLEXPORT bool ts_guc_enable_hypercore_sparse_btree = true;
 TSDLLEXPORT bool ts_guc_enable_arrow_index_scan = true;
 TSDLLEXPORT int ts_guc_hypercore_arrow_cache_max_entries;
+TSDLLEXPORT int ts_guc_hypercore_direct_compress_min_rows = 10;
 TSDLLEXPORT int ts_guc_enable_transparent_decompression = 1;
 
 static bool ts_guc_enable_hypertable_create = true;
@@ -1869,6 +1870,23 @@ _guc_init(void)
 							 /* check_hook= */ NULL,
 							 /* assign_hook= */ NULL,
 							 /* show_hook= */ NULL);
+
+	DefineCustomIntVariable(/* name= */ MAKE_EXTOPTION("hypercore_direct_compress_min_rows"),
+							/* short_desc= */
+							"Minimum batch size that Hypercore compresses on insert",
+							/* long_desc= */
+							"Batches of inserted rows, as COPY makes, with at least this many "
+							"rows go straight to the columnstore of a Hypercore chunk. "
+							"Smaller batches go to the rowstore. Zero turns it off.",
+							/* valueAddr= */ &ts_guc_hypercore_direct_compress_min_rows,
+							/* bootValue= */ 10,
+							/* minValue= */ 0,
+							/* maxValue= */ INT_MAX,
+							/* context= */ PGC_USERSET,
+							/* flags= */ 0,
+							/* check_hook= */ NULL,
+							/* assign_hook= */ NULL,
+							/* show_hook= */ NULL);
 
 	DefineCustomIntVariable(/* name= */ MAKE_EXTOPTION("hypercore_arrow_cache_max_entries"),
 							/* short_desc= */

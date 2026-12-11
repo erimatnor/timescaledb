@@ -66,6 +66,7 @@
 #include "compression/compression.h"
 #include "compression/create.h"
 #include "debug_assert.h"
+#include "direct_compress.h"
 #include "extension.h"
 #include "guc.h"
 #include "hypercore_handler.h"
@@ -1135,11 +1136,29 @@ hypercore_get_latest_tid(TableScanDesc sscan, ItemPointer tid)
 	}
 }
 
+/* Set while converting a relation to Hypercore (see below) */
+typedef struct ConversionState ConversionState;
+static ConversionState *conversionstate;
+
 static void
 hypercore_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples, CommandId cid,
 					   int options, BulkInsertStateData *bistate)
 {
-	/* Inserts only supported in non-compressed relation, so simply forward to the heap AM */
+	bool may_compress = (options & TS_TABLE_INSERT_NO_COMPRESS) == 0;
+
+	options &= ~TS_TABLE_INSERT_NO_COMPRESS;
+
+	/*
+	 * A large enough batch goes straight to the compressed relation, unless
+	 * the rows come from decompression or a conversion is in progress.
+	 */
+	if (may_compress && conversionstate == NULL &&
+		hypercore_should_direct_compress(relation, ntuples))
+	{
+		hypercore_direct_compress(relation, slots, ntuples, cid, options);
+		return;
+	}
+
 	const TableAmRoutine *oldtam = switch_to_heapam(relation);
 	relation->rd_tableam->multi_insert(relation, slots, ntuples, cid, options, bistate);
 	relation->rd_tableam = oldtam;
@@ -1526,6 +1545,14 @@ hypercore_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid, S
 
 	ItemPointerData decoded_tid;
 
+	/*
+	 * The slot can carry the OID of another table here: a consumer of the
+	 * scan, such as the receiver of CREATE TABLE AS, can insert the slot
+	 * into its own table, which sets tts_tableOid. The arrow slot looks up
+	 * the Hypercore information by that OID, so restore it first.
+	 */
+	slot->tts_tableOid = RelationGetRelid(rel);
+
 	if (cscan->arrow_cache != NULL)
 	{
 		arrow_slot_set_arrow_cache(slot, cscan->arrow_cache);
@@ -1669,6 +1696,9 @@ hypercore_fetch_row_version(Relation relation, ItemPointer tid, Snapshot snapsho
 {
 	bool result;
 	uint16 tuple_index = InvalidTupleIndex;
+
+	/* The slot can carry the OID of another table, see index_fetch_tuple */
+	slot->tts_tableOid = RelationGetRelid(relation);
 
 	if (!is_compressed_tid(tid))
 	{
