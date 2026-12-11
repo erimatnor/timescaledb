@@ -117,3 +117,32 @@ DROP FUNCTION _timescaledb_functions.continuous_agg_validate(integer, integer, n
 
 ALTER TABLE _timescaledb_catalog.dimension DROP CONSTRAINT dimension_validate_check;
 DROP FUNCTION _timescaledb_functions.dimension_validate(integer, name, regtype, smallint, name, name, name, name);
+
+-- Hypercore table access method
+DO $$
+BEGIN
+  IF EXISTS (SELECT FROM pg_catalog.pg_class c
+             JOIN pg_catalog.pg_am am ON c.relam = am.oid
+             WHERE am.amname IN ('hypercore', 'hypercore_proxy')) THEN
+    RAISE EXCEPTION 'cannot downgrade while relations use the hypercore access method'
+      USING HINT = 'Convert all tables to the heap access method and drop hypercore indexes before downgrading.';
+  END IF;
+END
+$$;
+
+DROP OPERATOR CLASS IF EXISTS int4_ops USING hypercore_proxy;
+DROP ACCESS METHOD IF EXISTS hypercore_proxy;
+DROP ACCESS METHOD IF EXISTS hypercore;
+DROP FUNCTION IF EXISTS ts_hypercore_proxy_handler(internal);
+DROP FUNCTION IF EXISTS ts_hypercore_handler(internal);
+DROP FUNCTION IF EXISTS _timescaledb_debug.is_compressed_tid(tid);
+DROP SCHEMA IF EXISTS _timescaledb_debug;
+
+-- Drop the signatures with the hypercore_use_access_method parameter so
+-- that the previous version's signatures can be re-created.
+DROP FUNCTION IF EXISTS @extschema@.compress_chunk(REGCLASS, BOOLEAN, BOOLEAN, BOOL);
+DROP PROCEDURE IF EXISTS @extschema@.convert_to_columnstore(REGCLASS, BOOLEAN, BOOLEAN, BOOL);
+DROP FUNCTION IF EXISTS @extschema@.add_compression_policy(REGCLASS, "any", BOOL, INTERVAL, TIMESTAMPTZ, TEXT, INTERVAL, BOOL);
+DROP PROCEDURE IF EXISTS @extschema@.add_columnstore_policy(REGCLASS, "any", BOOL, INTERVAL, TIMESTAMPTZ, TEXT, INTERVAL, BOOL);
+DROP FUNCTION IF EXISTS timescaledb_experimental.add_policies(REGCLASS, BOOL, "any", "any", "any", "any", BOOL);
+DROP PROCEDURE IF EXISTS _timescaledb_functions.policy_compression_execute(INTEGER, INTEGER, ANYELEMENT, INTEGER, BOOLEAN, BOOLEAN, BOOLEAN, BOOLEAN, BOOLEAN, BOOLEAN);

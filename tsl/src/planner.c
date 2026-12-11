@@ -17,7 +17,9 @@
 #include "chunkwise_agg.h"
 #include "continuous_aggs/planner.h"
 #include "guc.h"
+#include "hypercore/hypercore_handler.h"
 #include "hypertable.h"
+#include "nodes/arrow_scan/arrow_scan.h"
 #include "nodes/columnar_index_scan/columnar_index_scan.h"
 #include "nodes/columnar_scan/columnar_scan.h"
 #include "nodes/gapfill/gapfill.h"
@@ -150,10 +152,44 @@ tsl_set_rel_pathlist_query(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeT
 		return;
 	}
 
-	if (use_columnar_scan(rel, rte, chunk))
+	if (ts_is_hypercore_am(chunk->amoid))
+	{
+		/*
+		 * Hypercore TAM chunk: use ArrowScan (TAM-aware columnar scan) and
+		 * hypercore-specific paths.
+		 */
+		if (ts_guc_debug_enable_columnarscan)
+		{
+			arrow_scan_set_rel_pathlist(root, rel, ht);
+		}
+
+		hypercore_set_rel_pathlist(root, rel, ht);
+	}
+	else if (use_columnar_scan(rel, rte, chunk))
 	{
 		ts_columnar_scan_generate_paths(root, rel, ht, chunk);
 	}
+}
+
+/*
+ * Check if a MERGE has any WHEN MATCHED ... UPDATE or DELETE actions.
+ */
+static bool
+merge_has_update_or_delete(const Query *parse)
+{
+	ListCell *lc;
+
+	foreach (lc, parse->mergeActionList)
+	{
+		const MergeAction *action = lfirst_node(MergeAction, lc);
+
+		if (action->commandType == CMD_UPDATE || action->commandType == CMD_DELETE)
+		{
+			return true;
+		}
+	}
+
+	return false;
 }
 
 void
@@ -164,6 +200,19 @@ tsl_set_rel_pathlist_dml(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTbl
 	{
 		if (!ts_guc_enable_compressed_merge && root->parse->commandType == CMD_MERGE)
 		{
+			/*
+			 * Hypercore chunks handle inserts in the table access method, so
+			 * MERGE with only INSERT (or DO NOTHING) actions works without
+			 * compressed DML support.
+			 */
+			const Chunk *chunk = ts_planner_chunk_fetch(root, rel);
+
+			if (chunk != NULL && ts_is_hypercore_am(chunk->amoid) &&
+				!merge_has_update_or_delete(root->parse))
+			{
+				return;
+			}
+
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg(
@@ -214,8 +263,8 @@ tsl_postprocess_plan(PlannedStmt *stmt)
 
 	if (ts_guc_enable_vectorized_aggregation)
 	{
-		stmt->planTree = try_insert_vector_agg_node(stmt->planTree);
-		stmt->subplans = (List *) try_insert_vector_agg_node((Plan *) stmt->subplans);
+		stmt->planTree = try_insert_vector_agg_node(stmt->planTree, stmt->rtable);
+		stmt->subplans = (List *) try_insert_vector_agg_node((Plan *) stmt->subplans, stmt->rtable);
 	}
 
 #ifdef TS_DEBUG

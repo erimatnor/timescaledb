@@ -262,6 +262,17 @@ modify_hypertable_init_child_plan_states(CustomScanState *node)
 
 	modify_hypertable_state->deferred_modify_table_subplan = NULL;
 
+	/*
+	 * The ExecutorStart attribute capture hook ran before the child plan
+	 * states were initialized, so run attribute capture on the newly
+	 * initialized subtree (needed for Hypercore TAM segmentby index
+	 * detection).
+	 */
+	if (ts_cm_functions->attr_capture_planstate)
+	{
+		ts_cm_functions->attr_capture_planstate(subplan_state, estate->es_plannedstmt->rtable);
+	}
+
 	if (modify_table_state->operation == CMD_INSERT || modify_table_state->operation == CMD_MERGE)
 	{
 		/* setup chunk tuple routing state for INSERT/MERGE */

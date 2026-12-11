@@ -41,8 +41,14 @@
 #include "continuous_aggs/utils.h"
 #include "cross_module_fn.h"
 #include "export.h"
+#include "hypercore/arrow_cache_explain.h"
+#include "hypercore/arrow_tts.h"
+#include "hypercore/attr_capture.h"
+#include "hypercore/hypercore_handler.h"
+#include "hypercore/hypercore_proxy.h"
 #include "hypertable.h"
 #include "license_guc.h"
+#include "nodes/arrow_scan/arrow_scan.h"
 #include "nodes/columnar_index_scan/columnar_index_scan.h"
 #include "nodes/columnar_scan/planner.h"
 #include "nodes/gapfill/gapfill_functions.h"
@@ -73,6 +79,10 @@ CrossModuleFunctions tsl_cm_functions = {
 	.create_upper_paths_hook = tsl_create_upper_paths_hook,
 	.set_rel_pathlist_dml = tsl_set_rel_pathlist_dml,
 	.set_rel_pathlist_query = tsl_set_rel_pathlist_query,
+	.process_explain_def = tsl_process_explain_def,
+	.ddl_command_start = tsl_ddl_command_start,
+	.ddl_command_end = tsl_ddl_command_end,
+	.attr_capture_planstate = tsl_attr_capture_planstate,
 
 	/* bgw policies */
 	.policy_compression_add = policy_compression_add,
@@ -198,6 +208,11 @@ CrossModuleFunctions tsl_cm_functions = {
 	.compact_chunk = tsl_compact_chunk,
 	.get_compressed_chunk_index_for_recompression =
 		tsl_get_compressed_chunk_index_for_recompression,
+	.hypercore_handler = hypercore_handler,
+	.hypercore_proxy_handler = hypercore_proxy_handler,
+	.is_compressed_tid = tsl_is_compressed_tid,
+	.hypercore_decompress_update_segment = hypercore_decompress_update_segment,
+
 	.preprocess_query_tsl = tsl_preprocess_query,
 	.merge_chunks = chunk_merge_chunks,
 	.split_chunk = chunk_split_chunk,
@@ -228,10 +243,14 @@ ts_module_init(PG_FUNCTION_ARGS)
 
 	_continuous_aggs_cache_inval_init();
 	_tenant_tracker_init();
+	_arrow_scan_init();
+	_arrow_cache_explain_init();
+	_attr_capture_init();
 	_columnar_index_scan_init();
 	_columnar_scan_init();
 	_skip_scan_init();
 	_vector_agg_init();
+	RegisterXactCallback(hypercore_xact_event, NULL);
 
 	/* Register a cleanup function to be called when the backend exits */
 	if (register_proc_exit)

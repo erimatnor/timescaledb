@@ -75,7 +75,9 @@ if(CMAKE_BUILD_TYPE MATCHES Debug)
     # all later major versions.
     deadlock_recompress_chunk.spec
     detach_chunk_isolation.spec
-    attach_chunk_isolation.spec)
+    attach_chunk_isolation.spec
+    hypercore_tuple_lock.spec
+    hypercore_concurrent_vacuum.spec)
 
 endif(CMAKE_BUILD_TYPE MATCHES Debug)
 

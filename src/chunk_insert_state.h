@@ -122,6 +122,10 @@ typedef struct ChunkInsertState
 	int32 chunk_id;
 	Oid user_id;
 
+	/* Chunk uses a table access method (Hypercore TAM) that handles its own
+	 * compressed data, so skip the compressed-batch conflict handling. */
+	bool use_tam;
+
 	/* for tracking compressed chunks */
 	bool chunk_compressed;
 	bool chunk_partial;

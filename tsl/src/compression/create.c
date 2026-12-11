@@ -476,6 +476,18 @@ should_create_bloom_sparse_index(Oid atttypid, TypeCacheEntry *type, Oid src_rel
 	}
 
 	/*
+	 * Bloom filter pushdown is not implemented for TAM at the moment, so keep
+	 * the old behavior with minmax sparse indexes. This check is actually not
+	 * enough, because the compressed chunk table is created when the
+	 * uncompressed chunk table is converted to TAM, and at this time it still
+	 * has the normal heap access method.
+	 */
+	if (ts_is_hypercore_am(ts_get_rel_am(src_reloid)))
+	{
+		return false;
+	}
+
+	/*
 	 * For time types, we expect:
 	 * 1) range queries, not equality,
 	 * 2) correlation with the orderby columns, e.g. creation time correlates
@@ -1665,7 +1677,8 @@ enable_direct_compress_policies(Hypertable *ht, Interval *schedule_interval,
 									true /* if_not_exists */,
 									false /* fixed_schedule */,
 									DT_NOBEGIN,
-									NULL /* timezone */);
+									NULL /* timezone */,
+									USE_AM_NULL /* use_access_method */);
 
 	List *compression_jobs = ts_bgw_job_find_by_proc_and_hypertable_id(POLICY_COMPRESSION_PROC_NAME,
 																	   FUNCTIONS_SCHEMA_NAME,
@@ -1970,13 +1983,15 @@ validate_hypertable_for_compression(Hypertable *ht)
 		Form_pg_trigger trigrec = (Form_pg_trigger) GETSTRUCT(tuple);
 
 		/*
-		 * We currently don't support transition tables for DELETE triggers
-		 * on compressed tables because deleting a complete segment will not build a
+		 * We currently cannot support transition tables for DELETE triggers
+		 * on compressed tables that are not using hypercore table access
+		 * method since deleting a complete segment will not build a
 		 * transition table for the delete.
 		 */
 		fastgetattr(tuple, Anum_pg_trigger_tgoldtable, pg_trigger->rd_att, &oldtable_isnull);
 		if (!oldtable_isnull && !TRIGGER_FOR_ROW(trigrec->tgtype) &&
-			TRIGGER_FOR_DELETE(trigrec->tgtype))
+			TRIGGER_FOR_DELETE(trigrec->tgtype) &&
+			!ts_is_hypercore_am(ts_get_rel_am(ht->main_table_relid)))
 		{
 			ereport(ERROR,
 					errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -2991,7 +3006,8 @@ tsl_columnstore_setup(Hypertable *ht, WithClauseResult *with_clause_options)
 			true,								   /* if_not_exists */
 			false,								   /* fixed_schedule */
 			GetCurrentTimestamp() + USECS_PER_DAY, /* initial_start */
-			NULL /* timezone */);
+			NULL /* timezone */,
+			USE_AM_NULL /* use_access_method */);
 	}
 
 	if (!with_clause_options[CreateTableFlagDirectCompressScheduleInterval].is_default &&

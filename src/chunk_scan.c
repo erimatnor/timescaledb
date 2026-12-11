@@ -5,6 +5,7 @@
  */
 #include <postgres.h>
 #include <catalog/namespace.h>
+#include <catalog/pg_class.h>
 #include <storage/lmgr.h>
 #include <utils/builtins.h>
 #include <utils/syscache.h>
@@ -122,7 +123,19 @@ ts_chunk_scan_by_chunk_ids(const Hyperspace *hs, const List *chunk_ids, unsigned
 	for (int i = 0; i < locked_chunk_count; i++)
 	{
 		Chunk *chunk = locked_chunks[i];
-		chunk->relkind = get_rel_relkind(chunk->fd.relid);
+		HeapTuple tp = SearchSysCache1(RELOID, ObjectIdGetDatum(chunk->fd.relid));
+
+		if (HeapTupleIsValid(tp))
+		{
+			Form_pg_class reltup = (Form_pg_class) GETSTRUCT(tp);
+			chunk->relkind = reltup->relkind;
+			chunk->amoid = reltup->relam;
+			ReleaseSysCache(tp);
+		}
+		else
+		{
+			chunk->relkind = get_rel_relkind(chunk->fd.relid);
+		}
 	}
 
 	/*

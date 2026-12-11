@@ -41,6 +41,7 @@
 #include <nodes/columnar_scan/vector_predicates.h>
 #include <nodes/modify_hypertable.h>
 #include <ts_catalog/array_utils.h>
+#include <utils.h>
 
 /*
  * Context for tracking continuous aggregate invalidation during direct batch delete.
@@ -1978,6 +1979,18 @@ decompress_chunk_plan_walker(Plan *plan, EState *estate, struct decompress_chunk
 		{
 			RangeTblEntry *rte = rt_fetch(scanrelid, estate->es_range_table);
 			Chunk *current_chunk = ts_chunk_get_by_relid(rte->relid, false);
+
+			/*
+			 * A MERGE on a Hypercore chunk does not need decompression: the
+			 * Hypercore scan returns compressed rows, so the MERGE join sees
+			 * all rows, and the planner only allows MERGE actions that the
+			 * table access method can handle (INSERT and DO NOTHING).
+			 */
+			if (current_chunk && ts_is_hypercore_am(current_chunk->amoid) &&
+				ctx->ht_state->mt->operation == CMD_MERGE)
+			{
+				current_chunk = NULL;
+			}
 
 			if (current_chunk && ts_chunk_is_compressed(current_chunk))
 			{

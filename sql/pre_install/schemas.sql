@@ -9,6 +9,7 @@ CREATE SCHEMA _timescaledb_config;
 CREATE SCHEMA _timescaledb_functions;
 CREATE SCHEMA _timescaledb_internal;
 CREATE SCHEMA _timescaledb_cache;
+CREATE SCHEMA _timescaledb_debug;
 CREATE SCHEMA timescaledb_experimental;
 CREATE SCHEMA timescaledb_information;
 
@@ -16,6 +17,7 @@ GRANT USAGE ON SCHEMA
       _timescaledb_cache,
       _timescaledb_catalog,
       _timescaledb_config,
+      _timescaledb_debug,
       _timescaledb_functions,
       _timescaledb_internal,
       timescaledb_experimental,

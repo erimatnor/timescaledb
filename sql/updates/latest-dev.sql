@@ -434,3 +434,40 @@ BEGIN
   END LOOP;
 END
 $$;
+
+-- Hypercore table access method
+--
+-- The schema, access methods, and operator classes are created in
+-- pre_install files on a fresh install, so they need to be created
+-- here on update. The handler functions are re-created later in the
+-- update by tam.functions.sql but must exist before creating the access
+-- methods.
+CREATE SCHEMA IF NOT EXISTS _timescaledb_debug;
+GRANT USAGE ON SCHEMA _timescaledb_debug TO PUBLIC;
+
+CREATE OR REPLACE FUNCTION ts_hypercore_handler(internal) RETURNS table_am_handler
+AS '@MODULE_PATHNAME@', 'ts_hypercore_handler' LANGUAGE C;
+
+CREATE OR REPLACE FUNCTION ts_hypercore_proxy_handler(internal) RETURNS index_am_handler
+AS '@MODULE_PATHNAME@', 'ts_hypercore_proxy_handler' LANGUAGE C;
+
+CREATE ACCESS METHOD hypercore TYPE TABLE HANDLER ts_hypercore_handler;
+COMMENT ON ACCESS METHOD hypercore IS 'Storage engine using hybrid row/columnar compression';
+
+CREATE ACCESS METHOD hypercore_proxy TYPE INDEX HANDLER ts_hypercore_proxy_handler;
+COMMENT ON ACCESS METHOD hypercore_proxy IS 'Hypercore proxy index access method';
+
+CREATE OPERATOR CLASS int4_ops
+DEFAULT FOR TYPE int4 USING hypercore_proxy AS
+	OPERATOR 1 = (int4, int4),
+	FUNCTION 1 hashint4(int4);
+
+-- Functions that got a new hypercore_use_access_method parameter. Drop
+-- the old signatures so that they are re-created with the new ones
+-- instead of adding overloads.
+DROP FUNCTION IF EXISTS @extschema@.compress_chunk(REGCLASS, BOOLEAN, BOOLEAN);
+DROP PROCEDURE IF EXISTS @extschema@.convert_to_columnstore(REGCLASS, BOOLEAN, BOOLEAN);
+DROP FUNCTION IF EXISTS @extschema@.add_compression_policy(REGCLASS, "any", BOOL, INTERVAL, TIMESTAMPTZ, TEXT, INTERVAL);
+DROP PROCEDURE IF EXISTS @extschema@.add_columnstore_policy(REGCLASS, "any", BOOL, INTERVAL, TIMESTAMPTZ, TEXT, INTERVAL);
+DROP FUNCTION IF EXISTS timescaledb_experimental.add_policies(REGCLASS, BOOL, "any", "any", "any", "any");
+DROP PROCEDURE IF EXISTS _timescaledb_functions.policy_compression_execute(INTEGER, INTEGER, ANYELEMENT, INTEGER, BOOLEAN, BOOLEAN, BOOLEAN, BOOLEAN, BOOLEAN);

@@ -27,6 +27,7 @@
 #include "compression/compression.h"
 #include "compression/create.h"
 #include "debug_point.h"
+#include "hypercore/hypercore_handler.h"
 #include "hypercube.h"
 #include "hypertable_cache.h"
 #include "partitioning.h"
@@ -518,6 +519,12 @@ copy_tuples_for_split(SplitContext *scontext)
 	 * concurrent transactions.
 	 */
 	scan = table_beginscan_compat(srcrel, SnapshotAny, 0, NULL, 0);
+
+	/*
+	 * If a Hypercore TAM relation, we only want to read uncompressed data
+	 * since the compressed relation is split separately.
+	 */
+	hypercore_scan_set_skip_compressed(scan, true);
 
 	/*
 	 * Switch to per-tuple memory context and reset it for each tuple

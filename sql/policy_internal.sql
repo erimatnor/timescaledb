@@ -138,8 +138,8 @@ _timescaledb_functions.policy_compression_execute(
   recompress_enabled  BOOLEAN,
   reindex_enabled     BOOLEAN,
   use_creation_time   BOOLEAN,
-  recompress_unordered BOOLEAN
-)
+  recompress_unordered BOOLEAN,
+  useam               BOOLEAN = NULL)
 AS $$
 DECLARE
   htoid       REGCLASS;
@@ -208,7 +208,7 @@ BEGIN
   LOOP
     BEGIN
       IF chunk_rec.status = bit_uncompressed OR recompress_enabled IS TRUE THEN
-        PERFORM @extschema@.compress_chunk(chunk_rec.oid);
+        PERFORM @extschema@.compress_chunk(chunk_rec.oid, hypercore_use_access_method => useam);
         numchunks_compressed := numchunks_compressed + 1;
       END IF;
     EXCEPTION WHEN OTHERS THEN
@@ -297,6 +297,7 @@ DECLARE
   reindex_enabled     BOOL;
   recompress_unordered BOOL;
   use_creation_time   BOOL := FALSE;
+  hypercore_use_access_method   BOOL;
 BEGIN
 
   -- procedures with SET clause cannot execute transaction
@@ -317,6 +318,7 @@ BEGIN
   recompress_enabled  := COALESCE(jsonb_object_field_text(config, 'recompress')::BOOLEAN, TRUE);
   reindex_enabled     := COALESCE(jsonb_object_field_text(config, 'reindex')::BOOLEAN, TRUE);
   recompress_unordered := COALESCE(jsonb_object_field_text(config, 'recompress_unordered')::BOOLEAN, TRUE);
+  hypercore_use_access_method := jsonb_object_field_text(config, 'hypercore_use_access_method')::bool;
 
   -- find primary dimension type --
   SELECT dim.column_type INTO dimtype
@@ -342,13 +344,13 @@ BEGIN
   -- execute the properly type casts for the lag value
   CASE dimtype
     WHEN 'TIMESTAMP'::regtype, 'TIMESTAMPTZ'::regtype, 'DATE'::regtype, 'INTERVAL' ::regtype, 'UUID'::regtype THEN
-      CALL _timescaledb_functions.policy_compression_execute(job_id, htid, lag_value::INTERVAL, maxchunks, verbose_log, recompress_enabled, reindex_enabled, use_creation_time, recompress_unordered);
+      CALL _timescaledb_functions.policy_compression_execute(job_id, htid, lag_value::INTERVAL, maxchunks, verbose_log, recompress_enabled, reindex_enabled, use_creation_time, recompress_unordered, hypercore_use_access_method);
     WHEN 'BIGINT'::regtype THEN
-      CALL _timescaledb_functions.policy_compression_execute(job_id, htid, lag_value::BIGINT, maxchunks, verbose_log, recompress_enabled, reindex_enabled, use_creation_time, recompress_unordered);
+      CALL _timescaledb_functions.policy_compression_execute(job_id, htid, lag_value::BIGINT, maxchunks, verbose_log, recompress_enabled, reindex_enabled, use_creation_time, recompress_unordered, hypercore_use_access_method);
     WHEN 'INTEGER'::regtype THEN
-      CALL _timescaledb_functions.policy_compression_execute(job_id, htid, lag_value::INTEGER, maxchunks, verbose_log, recompress_enabled, reindex_enabled, use_creation_time, recompress_unordered);
+      CALL _timescaledb_functions.policy_compression_execute(job_id, htid, lag_value::INTEGER, maxchunks, verbose_log, recompress_enabled, reindex_enabled, use_creation_time, recompress_unordered, hypercore_use_access_method);
     WHEN 'SMALLINT'::regtype THEN
-      CALL _timescaledb_functions.policy_compression_execute(job_id, htid, lag_value::SMALLINT, maxchunks, verbose_log, recompress_enabled, reindex_enabled, use_creation_time, recompress_unordered);
+      CALL _timescaledb_functions.policy_compression_execute(job_id, htid, lag_value::SMALLINT, maxchunks, verbose_log, recompress_enabled, reindex_enabled, use_creation_time, recompress_unordered, hypercore_use_access_method);
   END CASE;
   COMMIT;
 END;

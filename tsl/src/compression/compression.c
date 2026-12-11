@@ -58,6 +58,7 @@
 #include "debug_assert.h"
 #include "debug_point.h"
 #include "guc.h"
+#include "hypercore/hypercore_handler.h"
 #include "import/compression_toast.h"
 #include "nodes/columnar_scan/compressed_batch.h"
 #include "nodes/modify_hypertable.h"
@@ -267,6 +268,10 @@ RelationDeleteAllRows(Relation rel, Snapshot snap)
 {
 	TupleTableSlot *slot = table_slot_create(rel, NULL);
 	TableScanDesc scan = table_beginscan_compat(rel, snap, 0, NULL, 0);
+
+	/* On a Hypercore TAM relation, only delete rows from the rowstore;
+	 * the columnstore data is handled separately. */
+	hypercore_scan_set_skip_compressed(scan, true);
 
 	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
 	{
@@ -730,6 +735,10 @@ compress_chunk_sort_relation(CompressionSettings *settings, Relation in_rel)
 	TupleTableSlot *slot;
 	tuplesortstate = compression_create_tuplesort_state(settings, in_rel, false);
 	scan = table_beginscan_compat(in_rel, GetActiveSnapshot(), 0, NULL, 0);
+
+	/* On a Hypercore TAM relation, only read rows from the rowstore when
+	 * (re)compressing; columnstore rows must not be compressed again. */
+	hypercore_scan_set_skip_compressed(scan, true);
 	slot = table_slot_create(in_rel, NULL);
 
 	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))

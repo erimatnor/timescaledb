@@ -170,6 +170,30 @@ extern TSDLLEXPORT DebugRequireOption ts_guc_debug_require_deferred_chunk_append
 
 extern TSDLLEXPORT bool ts_guc_debug_compression_path_info;
 extern TSDLLEXPORT bool ts_guc_enable_rowlevel_compression_locking;
+extern TSDLLEXPORT bool ts_guc_default_hypercore_use_access_method;
+extern TSDLLEXPORT char *ts_guc_hypercore_indexam_whitelist;
+
+/*
+ * Defines the behavior of COPY TO when used on a Hypercore table.
+ */
+typedef enum HypercoreCopyToBehavior
+{
+	HYPERCORE_COPY_NO_COMPRESSED_DATA,
+	HYPERCORE_COPY_ALL_DATA,
+} HypercoreCopyToBehavior;
+
+extern TSDLLEXPORT HypercoreCopyToBehavior ts_guc_hypercore_copy_to_behavior;
+
+typedef enum UseAccessMethod
+{
+	USE_AM_FALSE = 0,
+	USE_AM_TRUE = 1,
+	USE_AM_NULL = 2,
+} UseAccessMethod;
+
+extern TSDLLEXPORT bool ts_guc_enable_hypercore_scankey_pushdown;
+extern TSDLLEXPORT int ts_guc_hypercore_arrow_cache_max_entries;
+extern TSDLLEXPORT int ts_guc_enable_transparent_decompression;
 
 extern TSDLLEXPORT DebugRequireOption ts_guc_debug_require_batch_sorted_merge;
 
@@ -193,6 +217,8 @@ typedef enum
 } FeatureFlagType;
 
 extern TSDLLEXPORT void ts_feature_flag_check(FeatureFlagType);
+
+extern TSDLLEXPORT bool ts_is_whitelisted_indexam(const char *amname);
 
 #define TARGET_COMPRESSED_BATCH_SIZE 1000
 

@@ -32,6 +32,8 @@
 #include "debug_assert.h"
 #include "foreach_ptr.h"
 #include "guc.h"
+#include "hypercore/hypercore_handler.h"
+#include "hypercore/utils.h"
 #include "hypertable.h"
 #include "indexing.h"
 #include "recompress.h"
@@ -923,6 +925,19 @@ finish:
 	tuplesort_end(recompress_tuplesortstate);
 
 	free_chunk_recompress_ctx(recompress_ctx);
+
+	/* Need to rebuild indexes if the relation is using hypercore
+	 * TAM. Alternatively, we could insert into indexes when inserting into
+	 * the compressed rel. */
+	if (uncompressed_chunk_rel->rd_tableam == hypercore_routine())
+	{
+		ReindexParams params = {
+			.options = 0,
+			.tablespaceOid = InvalidOid,
+		};
+
+		reindex_relation_compat(NULL, RelationGetRelid(uncompressed_chunk_rel), 0, &params);
+	}
 
 	/* If we can quickly upgrade the lock, lets try updating the chunk status to fully
 	 * compressed. But we need to check if there are any uncompressed tuples in the
@@ -1908,6 +1923,18 @@ recompress_chunk_in_memory_rewrite(Chunk *uncompressed_chunk, bool keep_settings
 	LockRelationOid(uncompressed_chunk->fd.relid, AccessExclusiveLock);
 	LockRelationOid(compressed_relid, AccessExclusiveLock);
 	ts_chunk_drop_by_relid(compressed_relid, DROP_RESTRICT, -1);
+
+	/*
+	 * Since a new compressed relation was created, it is necessary to
+	 * invalidate the relcache entry for the chunk because Hypercore TAM
+	 * caches information about the compressed relation in the relcache.
+	 */
+	if (ts_is_hypercore_am(uncompressed_chunk->amoid))
+	{
+		CacheInvalidateRelcacheByRelid(uncompressed_chunk->fd.relid);
+		RelationCacheInvalidateEntry(uncompressed_chunk->fd.relid);
+	}
+
 	if (ts_chunk_clear_status(uncompressed_chunk, CHUNK_STATUS_COMPRESSED_UNORDERED))
 	{
 		ereport(DEBUG1,
@@ -2050,7 +2077,10 @@ fetch_uncompressed_chunk_into_tuplesort(Tuplesortstate *tuplesortstate,
 {
 	bool matching_exist = false;
 
+	/* Let the Hypercore TAM know it should only return tuples from the
+	 * non-compressed (rowstore) relation. */
 	TableScanDesc scan = table_beginscan_compat(uncompressed_chunk_rel, snapshot, 0, 0, 0);
+	hypercore_scan_set_skip_compressed(scan, true);
 	TupleTableSlot *slot = table_slot_create(uncompressed_chunk_rel, NULL);
 
 	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
@@ -2268,7 +2298,10 @@ try_updating_chunk_status(Chunk *uncompressed_chunk, Relation uncompressed_chunk
 	PushActiveSnapshot(GetLatestSnapshot());
 	TableScanDesc scan =
 		table_beginscan_compat(uncompressed_chunk_rel, GetActiveSnapshot(), 0, 0, 0);
-	ScanDirection scan_dir = BackwardScanDirection;
+	hypercore_scan_set_skip_compressed(scan, true);
+	ScanDirection scan_dir = uncompressed_chunk_rel->rd_tableam == hypercore_routine() ?
+								 ForwardScanDirection :
+								 BackwardScanDirection;
 	TupleTableSlot *slot = table_slot_create(uncompressed_chunk_rel, NULL);
 
 	/* Doing a backwards scan with assumption that newly inserted tuples

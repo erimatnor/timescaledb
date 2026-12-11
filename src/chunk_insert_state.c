@@ -33,6 +33,7 @@
 #include "indexing.h"
 #include "nodes/modify_hypertable.h"
 #include "ts_catalog/continuous_agg.h"
+#include "utils.h"
 
 /* Just like ExecPrepareExpr except that it doesn't switch to the query memory context */
 static inline ExprState *
@@ -522,6 +523,7 @@ ts_chunk_insert_state_create(Oid chunk_relid, const ChunkTupleRouting *ctr)
 	state->rel = rel;
 	state->result_relation_info = relinfo;
 	state->estate = ctr->estate;
+	state->use_tam = ts_is_hypercore_am(chunk->amoid);
 	ts_set_compression_status(state, chunk);
 
 	if (relinfo->ri_RelationDesc->rd_rel->relhasindex && relinfo->ri_IndexRelationDescs == NULL)

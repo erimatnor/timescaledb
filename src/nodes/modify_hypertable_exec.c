@@ -2282,6 +2282,38 @@ ExecOnConflictUpdate(ModifyTableContext *context,
 							 mtstate->ps.state);
 	}
 
+	/*
+	 * If the target relation is using Hypercore TAM, the conflict resolution
+	 * index might point to a compressed segment containing the conflicting
+	 * row. It is possible to decompress the segment immediately so that the
+	 * update can proceed on the decompressed row.
+	 */
+	if (ts_is_hypercore_am(resultRelInfo->ri_RelationDesc->rd_rel->relam))
+	{
+		ItemPointerData new_tid;
+		int ntuples =
+			ts_cm_functions->hypercore_decompress_update_segment(resultRelInfo->ri_RelationDesc,
+															 conflictTid,
+															 existing,
+															 context->estate->es_snapshot,
+															 &new_tid);
+
+		if (ntuples > 0)
+		{
+			/*
+			 * The conflicting row was decompressed, so must update the
+			 * conflictTid to point to the decompressed row.
+			 */
+			ItemPointerCopy(&new_tid, conflictTid);
+			/*
+			 * Since data was decompressed, the command counter was
+			 * incremented to make it visible. Make sure the executor uses the
+			 * latest command ID to see the changes.
+			 */
+			context->estate->es_output_cid = GetCurrentCommandId(true);
+		}
+	}
+
 	/* Project the new tuple version */
 	ExecProject(resultRelInfo->ri_onConflict->oc_ProjInfo);
 
@@ -2723,9 +2755,16 @@ ExecModifyTable(CustomScanState *cs_node, PlanState *pstate)
 
 			/* Find or create the insert state matching the point */
 			ctr->cis = ts_chunk_tuple_routing_find_chunk(ctr, point);
-			error_on_compressed_unique_conflict_update(ctr);
-			bool update_counter = ctr->cis->onConflictAction == ONCONFLICT_UPDATE;
-			ts_chunk_tuple_routing_decompress_for_insert(ctr, ctr->cis, hypertable_slot, update_counter);
+
+			/* Chunks using Hypercore TAM handle compressed data and unique
+			 * conflicts themselves, so skip the compressed-batch conflict
+			 * handling. */
+			if (!ctr->cis->use_tam)
+			{
+				error_on_compressed_unique_conflict_update(ctr);
+				bool update_counter = ctr->cis->onConflictAction == ONCONFLICT_UPDATE;
+				ts_chunk_tuple_routing_decompress_for_insert(ctr, ctr->cis, hypertable_slot, update_counter);
+			}
 			MemoryContextSwitchTo(oldctx);
 
 			/* ON CONFLICT DO NOTHING optimization for columnstore */

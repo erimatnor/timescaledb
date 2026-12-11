@@ -1,0 +1,26 @@
+/*
+ * This file and its contents are licensed under the Timescale License.
+ * Please see the included NOTICE for copyright information and
+ * LICENSE-TIMESCALE for a copy of the license.
+ */
+#ifndef TIMESCALEDB_ARROW_SCAN_H
+#define TIMESCALEDB_ARROW_SCAN_H
+
+#include <postgres.h>
+#include <nodes/bitmapset.h>
+#include <nodes/extensible.h>
+
+#include "hypertable.h"
+
+typedef struct ArrowScanPath
+{
+	CustomPath custom_path;
+} ArrowScanPath;
+
+extern ArrowScanPath *arrow_scan_path_create(PlannerInfo *root, RelOptInfo *rel,
+											 Relids required_outer, int parallel_workers);
+extern void arrow_scan_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Hypertable *ht);
+extern bool is_arrow_scan(const Plan *plan);
+extern void _arrow_scan_init(void);
+
+#endif /* TIMESCALEDB_ARROW_SCAN_H */

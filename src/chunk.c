@@ -1958,6 +1958,7 @@ ts_chunk_build_from_tuple(Chunk **chunkptr, TupleInfo *ti)
 
 	chunk->hypertable_relid = ts_hypertable_id_to_relid(chunk->fd.hypertable_id, false);
 	chunk->relkind = get_rel_relkind(chunk->fd.relid);
+	chunk->amoid = ts_get_rel_am(chunk->fd.relid);
 
 	Ensure(chunk->relkind > 0,
 		   "relkind for chunk \"%s\".\"%s\" is invalid",

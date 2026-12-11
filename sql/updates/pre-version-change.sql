@@ -8,6 +8,35 @@
 -- itself.
 SET LOCAL search_path TO pg_catalog, pg_temp;
 
+-- The planner calls the handler of every index access method that has an
+-- operator class containing an operator it looks up (e.g., when planning
+-- a join on an int4 equality). If the handlers of the Hypercore access
+-- methods point to the shared library of the version we are moving away
+-- from, planning a query in this script would load that library and
+-- trigger a version mismatch error. Point the handlers to built-in
+-- handlers for the duration of the update. The real handlers are
+-- re-created later in the script, or dropped when downgrading to a
+-- version without them. BRIN is used for index access methods since it
+-- does not translate strategies, so the planner ignores those operator
+-- families.
+DO $$
+DECLARE
+  _fn regprocedure;
+BEGIN
+  -- Avoid queries with joins here: planning them could trigger the
+  -- problem described above.
+  _fn := pg_catalog.to_regprocedure('pg_catalog.ts_hypercore_handler(internal)');
+  IF _fn IS NOT NULL THEN
+    EXECUTE pg_catalog.format('CREATE OR REPLACE FUNCTION %s RETURNS table_am_handler AS %L LANGUAGE internal', _fn, 'heap_tableam_handler');
+  END IF;
+
+  _fn := pg_catalog.to_regprocedure('pg_catalog.ts_hypercore_proxy_handler(internal)');
+  IF _fn IS NOT NULL THEN
+    EXECUTE pg_catalog.format('CREATE OR REPLACE FUNCTION %s RETURNS index_am_handler AS %L LANGUAGE internal', _fn, 'brinhandler');
+  END IF;
+END
+$$;
+
 -- Disable parallel execution for the duration of the update process.
 -- This avoids version mismatch errors that would have been triggered by the
 -- parallel workers in ts_extension_check_version().

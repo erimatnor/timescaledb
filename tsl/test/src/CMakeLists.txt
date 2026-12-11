@@ -5,7 +5,8 @@ set(SOURCES
     test_fastlanes.c
     compression_sql_test.c
     decompress_text_test_impl.c
-    test_continuous_agg.c)
+    test_continuous_agg.c
+    test_hypercore.c)
 
 include(${PROJECT_SOURCE_DIR}/tsl/src/build-defs.cmake)
 

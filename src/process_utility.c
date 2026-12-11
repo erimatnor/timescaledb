@@ -1232,8 +1232,9 @@ add_chunk_to_vacuum(Hypertable *ht, Oid chunk_relid, void *arg)
 		makeVacuumRelation(chunk_range_var, chunk_relid, ctx->ht_vacuum_rel->va_cols);
 	ctx->chunk_rels = lappend(ctx->chunk_rels, chunk_vacuum_rel);
 
-	/* If we have a compressed chunk make sure to analyze it as well */
-	if (ts_chunk_is_compressed(chunk))
+	/* If we have a compressed chunk and the chunk is not using hypercore
+	 * access method, make sure to analyze it as well */
+	if (ts_chunk_is_compressed(chunk) && !ts_is_hypercore_am(chunk->amoid))
 	{
 		Oid compressed_relid = ts_relation_get_compressed_relid(chunk->fd.relid);
 		/* Compressed chunk might be missing due to concurrent operations */
@@ -1690,8 +1691,8 @@ process_truncate(ProcessUtilityArgs *args)
 						{
 							ts_continuous_agg_invalidate_chunk(ht, chunk);
 						}
-						/* Truncate the compressed chunk too */
-						if (ts_chunk_is_compressed(chunk))
+						/* Truncate the compressed chunk too, unless the chunk is using TAM. */
+						if (ts_chunk_is_compressed(chunk) && !ts_is_hypercore_am(chunk->amoid))
 						{
 							Oid compressed_relid =
 								ts_relation_get_compressed_relid(chunk->fd.relid);
@@ -3178,7 +3179,8 @@ typedef struct ChunkConstraintInfo
 static void
 validate_index_constraints(Chunk *chunk, const IndexStmt *stmt)
 {
-	if ((stmt->primary || stmt->unique) && ts_chunk_is_compressed(chunk))
+	if ((stmt->primary || stmt->unique) && ts_chunk_is_compressed(chunk) &&
+		!ts_is_hypercore_am(chunk->amoid))
 	{
 		StringInfoData command;
 		Oid nspcid = get_rel_namespace(chunk->fd.relid);
@@ -3277,7 +3279,7 @@ validate_index_constraints(Chunk *chunk, const IndexStmt *stmt)
 static void
 validate_check_constraint(Chunk *chunk, const char *conname, const char *deparsed)
 {
-	if (ts_chunk_is_compressed(chunk))
+	if (ts_chunk_is_compressed(chunk) && !ts_is_hypercore_am(chunk->amoid))
 	{
 		StringInfoData command;
 		Oid nspcid = get_rel_namespace(chunk->fd.relid);
@@ -3344,7 +3346,7 @@ process_add_constraint_chunk(Hypertable *ht, Oid chunk_relid, void *arg)
 	switch (info->cmd->subtype)
 	{
 		case AT_AddIndex:
-			if (ts_chunk_is_compressed(chunk))
+			if (ts_chunk_is_compressed(chunk) && !ts_is_hypercore_am(chunk->amoid))
 			{
 				validate_index_constraints(chunk, castNode(IndexStmt, info->cmd->def));
 			}
@@ -3386,7 +3388,7 @@ process_add_constraint_chunk(Hypertable *ht, Oid chunk_relid, void *arg)
 					break;
 				}
 				default:
-					if (ts_chunk_is_compressed(chunk))
+					if (ts_chunk_is_compressed(chunk) && !ts_is_hypercore_am(chunk->amoid))
 					{
 						ereport(ERROR,
 								(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -3479,7 +3481,7 @@ static void
 validate_set_not_null(Hypertable *ht, Oid chunk_relid, void *arg)
 {
 	Chunk *chunk = ts_chunk_get_by_relid(chunk_relid, true);
-	if (ts_chunk_is_compressed(chunk))
+	if (ts_chunk_is_compressed(chunk) && !ts_is_hypercore_am(chunk->amoid))
 	{
 		StringInfoData command;
 		AlterTableCmd *cmd = (AlterTableCmd *) arg;
@@ -3814,6 +3816,25 @@ process_index_chunk(Hypertable *ht, Oid chunk_relid, void *arg)
 	chunk_rel = table_open(chunk_relid, ShareLock);
 	hypertable_index_rel = index_open(info->obj.objectId, AccessShareLock);
 	indexinfo = ts_indexing_build_index_info_as_owner(hypertable_index_rel);
+
+	/* Hypercore does not support arbitrary index, so abort if a non-approved
+	 * index type is used.
+	 *
+	 * We are using a whitelist rather than a blacklist because supporting
+	 * indexes on Hypercore requires special considerations given its
+	 * dual-heap implementation. */
+	if (ts_is_hypercore_am(chunk->amoid))
+	{
+		Assert(OidIsValid(hypertable_index_rel->rd_rel->relam));
+		const char *amname = get_am_name(hypertable_index_rel->rd_rel->relam);
+		if (!ts_is_whitelisted_indexam(amname))
+		{
+			ereport(ERROR,
+					errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					errmsg("index access method \"%s\" not supported", amname),
+					errdetail("Available candidates: %s", ts_guc_hypercore_indexam_whitelist));
+		}
+	}
 
 	if (chunk_index_need_attnos_adjustment(info->extended_options.ht_desc,
 										   RelationGetDescr(chunk_rel)))
@@ -5139,6 +5160,39 @@ process_altertable_chunk_propagate_to_compressed(AlterTableCmd *cmd, Oid relid)
 	}
 }
 
+/*
+ * Set the access method for a table.
+ *
+ * If called on a hypertable, this will set the compression flag on the
+ * hypertable in addition to running the set access method code.
+ */
+static void
+process_set_access_method(AlterTableCmd *cmd, ProcessUtilityArgs *args)
+{
+	AlterTableStmt *stmt = castNode(AlterTableStmt, args->parsetree);
+	Oid relid = AlterTableLookupRelation(stmt, NoLock);
+	Cache *hcache;
+	Hypertable *ht = ts_hypertable_cache_get_cache_and_entry(relid, CACHE_FLAG_MISSING_OK, &hcache);
+	if (ht && cmd->name && (strcmp(cmd->name, TS_HYPERCORE_TAM_NAME) == 0))
+	{
+		/* For hypertables, we automatically add command to set the
+		 * compression flag if we are setting the access method to be a
+		 * hypercore table access method. */
+		DefElem *elem = makeDefElemExtended(EXTENSION_NAMESPACE,
+											"compress",
+											(Node *) makeInteger(1),
+											DEFELEM_UNSPEC,
+											-1);
+
+		AlterTableCmd *cmd = makeNode(AlterTableCmd);
+		cmd->type = T_AlterTableCmd;
+		cmd->subtype = AT_SetRelOptions;
+		cmd->def = (Node *) list_make1(elem);
+		stmt->cmds = lappend(stmt->cmds, cmd);
+	}
+	ts_cache_release(&hcache);
+}
+
 static DDLResult
 process_altertable_start_table(ProcessUtilityArgs *args)
 {
@@ -5330,6 +5384,9 @@ process_altertable_start_table(ProcessUtilityArgs *args)
 				{
 					process_altertable_chunk_propagate_to_compressed(cmd, reloid);
 				}
+				break;
+			case AT_SetAccessMethod:
+				process_set_access_method(cmd, args);
 				break;
 			default:
 				break;
@@ -5961,11 +6018,13 @@ process_create_trigger_start(ProcessUtilityArgs *args)
 
 	/*
 	 * We currently don't support delete triggers with transition tables on
-	 * compressed tables because deleting a complete segment will not build
-	 * a transition table for the delete.
+	 * compressed tables that are not using the hypercore table access method
+	 * because deleting a complete segment will not build a transition table
+	 * for the delete.
 	 */
 	if (stmt->transitionRels && TRIGGER_FOR_DELETE(tgtype) &&
-		TS_HYPERTABLE_HAS_COMPRESSION_ENABLED(ht))
+		TS_HYPERTABLE_HAS_COMPRESSION_ENABLED(ht) &&
+		!ts_is_hypercore_am(ts_get_rel_am(ht->main_table_relid)))
 	{
 		ts_cache_release(&hcache);
 		ereport(ERROR,
@@ -6489,6 +6548,26 @@ preprocess_execute(ProcessUtilityArgs *args)
 	return DDL_CONTINUE;
 }
 
+static DDLResult
+process_explain_start(ProcessUtilityArgs *args)
+{
+	ExplainStmt *stmt = castNode(ExplainStmt, args->parsetree);
+	ListCell *lc;
+
+	if (ts_cm_functions->process_explain_def)
+	{
+		foreach (lc, stmt->options)
+		{
+			DefElem *opt = (DefElem *) lfirst(lc);
+			if (ts_cm_functions->process_explain_def(opt))
+			{
+				foreach_delete_current(stmt->options, lc);
+			}
+		}
+	}
+	return DDL_CONTINUE;
+}
+
 /*
  * Collect the Oids of schemas named by FOR TABLES IN SCHEMA in a
  * CREATE/ALTER PUBLICATION object list. Mirrors PostgreSQL's schema handling
@@ -6666,6 +6745,10 @@ process_ddl_command_start(ProcessUtilityArgs *args)
 		case T_ExecuteStmt:
 			check_read_only = false;
 			handler = preprocess_execute;
+			break;
+		case T_ExplainStmt:
+			check_read_only = false;
+			handler = process_explain_start;
 			break;
 
 		/* ALTER PUBLICATION is reconciled here; CREATE PUBLICATION is reconciled
@@ -6987,7 +7070,7 @@ timescaledb_ddl_command_start(PlannedStmt *pstmt, const char *query_string, bool
 								.parse_state = make_parsestate(NULL) };
 
 	bool altering_timescaledb = false;
-	DDLResult result;
+	DDLResult result = DDL_CONTINUE;
 
 	args.parse_state->p_sourcetext = query_string;
 
@@ -7021,7 +7104,20 @@ timescaledb_ddl_command_start(PlannedStmt *pstmt, const char *query_string, bool
 
 	PG_TRY();
 	{
-		result = process_ddl_command_start(&args);
+		/*
+		 * We need to run tsl-side ddl_command_start hook before
+		 * standard process utility hook to maintain proper invocation
+		 * order of sql_drop and ddl_command_end triggers.
+		 */
+		if (ts_cm_functions->ddl_command_start)
+		{
+			result = ts_cm_functions->ddl_command_start(&args);
+		}
+
+		if (result == DDL_CONTINUE)
+		{
+			result = process_ddl_command_start(&args);
+		}
 
 		if (result == DDL_CONTINUE)
 		{
@@ -7042,6 +7138,11 @@ process_ddl_event_command_end(EventTriggerData *trigdata)
 
 	/* Inhibit collecting new commands while in the trigger */
 	EventTriggerInhibitCommandCollection();
+
+	if (ts_cm_functions->ddl_command_end)
+	{
+		ts_cm_functions->ddl_command_end(trigdata);
+	}
 
 	switch (nodeTag(trigdata->parsetree))
 	{

@@ -15,6 +15,7 @@
 #include "compat/compat.h"
 #include "config.h"
 #include "extension.h"
+#include "extension_constants.h"
 #include "guc.h"
 #include "hypertable_cache.h"
 #include "license_guc.h"
@@ -49,6 +50,34 @@ static const struct config_enum_entry telemetry_level_options[] = {
 };
 #endif
 
+bool
+ts_is_whitelisted_indexam(const char *amname)
+{
+	ListCell *cell;
+	char *rawname = pstrdup(ts_guc_hypercore_indexam_whitelist);
+
+	List *namelist;
+	if (!SplitIdentifierString(rawname, ',', &namelist))
+	{
+		pfree(rawname);
+		list_free(namelist);
+		elog(ERROR, "List syntax is invalid");
+	}
+	foreach (cell, namelist)
+	{
+		const char *curname = (char *) lfirst(cell);
+		if (strcmp(curname, amname) == 0)
+		{
+			pfree(rawname);
+			list_free(namelist);
+			return true;
+		}
+	}
+	pfree(rawname);
+	list_free(namelist);
+	return false;
+}
+
 /* Copied from contrib/auto_explain/auto_explain.c */
 #if PG19_LT
 /*
@@ -77,6 +106,30 @@ static const struct config_enum_entry compress_truncate_behaviour_options[] = {
 	{ "truncate_only", COMPRESS_TRUNCATE_ONLY, false },
 	{ "truncate_or_delete", COMPRESS_TRUNCATE_OR_DELETE, false },
 	{ "truncate_disabled", COMPRESS_TRUNCATE_DISABLED, false },
+	{ NULL, 0, false }
+};
+
+static const struct config_enum_entry hypercore_copy_to_options[] = {
+	{ "all_data", HYPERCORE_COPY_ALL_DATA, false },
+	{ "no_compressed_data", HYPERCORE_COPY_NO_COMPRESSED_DATA, false },
+	{ NULL, 0, false }
+};
+
+/*
+ * GUC for transparent decompression mode:
+ *
+ * (0) = off, transparent decompression disabled
+ * (1) = on (default), transparent decompression enabled
+ * (2) = hypercore, only for Hypercore TAM (debug only)
+ */
+static const struct config_enum_entry transparent_decompression_options[] = {
+	{ "on", 1, false },
+	{ "true", 1, false },
+	{ "off", 0, false },
+	{ "false", 0, false },
+#ifdef TS_DEBUG
+	{ TS_HYPERCORE_TAM_NAME, 2, false },
+#endif
 	{ NULL, 0, false }
 };
 
@@ -231,6 +284,13 @@ DebugRequireOption ts_guc_debug_require_batch_sorted_merge = DRO_Allow;
 
 bool ts_guc_debug_compression_path_info = false;
 bool ts_guc_enable_rowlevel_compression_locking = false;
+TSDLLEXPORT bool ts_guc_default_hypercore_use_access_method = false;
+TSDLLEXPORT char *ts_guc_hypercore_indexam_whitelist;
+TSDLLEXPORT HypercoreCopyToBehavior ts_guc_hypercore_copy_to_behavior =
+	HYPERCORE_COPY_NO_COMPRESSED_DATA;
+TSDLLEXPORT bool ts_guc_enable_hypercore_scankey_pushdown = true;
+TSDLLEXPORT int ts_guc_hypercore_arrow_cache_max_entries;
+TSDLLEXPORT int ts_guc_enable_transparent_decompression = 1;
 
 static bool ts_guc_enable_hypertable_create = true;
 static bool ts_guc_enable_hypertable_compression = true;
@@ -1729,6 +1789,87 @@ _guc_init(void)
 							 /* show_hook= */ NULL);
 
 #endif
+
+	DefineCustomBoolVariable(MAKE_EXTOPTION("default_hypercore_use_access_method"),
+							 "Use Hypercore TAM by default when compressing",
+							 NULL,
+							 &ts_guc_default_hypercore_use_access_method,
+							 false,
+							 PGC_USERSET,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
+
+	DefineCustomStringVariable(MAKE_EXTOPTION("hypercore_indexam_whitelist"),
+							   gettext_noop(
+								   "Whitelist for index access methods supported by hypercore."),
+							   gettext_noop(
+								   "List of index access method names supported by hypercore."),
+							   /* valueAddr= */ &ts_guc_hypercore_indexam_whitelist,
+							   /* bootValue= */ "btree, hash",
+							   PGC_USERSET,
+							   GUC_LIST_INPUT,
+							   NULL,
+							   NULL,
+							   NULL);
+
+	DefineCustomEnumVariable(MAKE_EXTOPTION("hypercore_copy_to_behavior"),
+							 "The behavior of COPY TO on a hypercore table",
+							 NULL,
+							 /* valueAddr= */ (int *) &ts_guc_hypercore_copy_to_behavior,
+							 /* bootValue= */ HYPERCORE_COPY_NO_COMPRESSED_DATA,
+							 /* options= */ hypercore_copy_to_options,
+							 PGC_USERSET,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
+
+	DefineCustomBoolVariable(/* name= */ MAKE_EXTOPTION("enable_hypercore_scankey_pushdown"),
+							 /* short_desc= */
+							 "Enable scan key pushdown for hypercore TAM",
+							 /* long_desc= */ NULL,
+							 /* valueAddr= */ &ts_guc_enable_hypercore_scankey_pushdown,
+							 /* bootValue= */ true,
+							 /* context= */ PGC_USERSET,
+							 /* flags= */ 0,
+							 /* check_hook= */ NULL,
+							 /* assign_hook= */ NULL,
+							 /* show_hook= */ NULL);
+
+	DefineCustomIntVariable(/* name= */ MAKE_EXTOPTION("hypercore_arrow_cache_max_entries"),
+							/* short_desc= */
+							"Maximum number of entries in the arrow cache",
+							/* long_desc= */
+							"The max number of decompressed arrow segments that can be "
+							"cached before entries are evicted. This mainly affects the "
+							"performance of index scans on the Hypercore TAM "
+							"when segments are accessed in non-sequential order.",
+							/* valueAddr= */ &ts_guc_hypercore_arrow_cache_max_entries,
+							/* bootValue= */ 25000,
+							/* minValue= */ 1,
+							/* maxValue= */ INT_MAX,
+							/* context= */ PGC_USERSET,
+							/* flags= */ 0,
+							/* check_hook= */ NULL,
+							/* assign_hook= */ NULL,
+							/* show_hook= */ NULL);
+
+	DefineCustomEnumVariable(MAKE_EXTOPTION("enable_transparent_decompression"),
+							 "Enable transparent decompression",
+							 "Controls how transparent decompression is applied. "
+							 "'on' enables it for all compressed tables. "
+							 "'off' disables it. "
+							 "'hypercore' (debug only) enables it only for Hypercore TAM.",
+							 &ts_guc_enable_transparent_decompression,
+							 1,
+							 transparent_decompression_options,
+							 PGC_USERSET,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
 
 	/* register feature flags */
 	ts_feature_flag_add(FEATURE_HYPERTABLE);

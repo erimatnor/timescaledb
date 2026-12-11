@@ -531,6 +531,12 @@ vectoragg_plan_possible(Plan *childplan, VectorQualInfo *vqinfo)
 {
 	if (!ts_is_columnar_scan_plan(childplan))
 	{
+		/*
+		 * TODO: Hypercore TAM vectorized aggregation is not yet
+		 * implemented. The vector_agg exec path needs an arrow slot
+		 * reader (arrow_get_next_slot) to support TAM-based scans that
+		 * return ArrowTupleTableSlots.
+		 */
 		return false;
 	}
 
@@ -589,9 +595,9 @@ finalize_agg_reference_mutator(Node *node, void *context)
 static Plan *insert_vector_agg(Plan *plan, void *context);
 
 Plan *
-try_insert_vector_agg_node(Plan *plan)
+try_insert_vector_agg_node(Plan *plan, List *rtable)
 {
-	return ts_plan_tree_walker(plan, insert_vector_agg, NULL);
+	return ts_plan_tree_walker(plan, insert_vector_agg, rtable);
 }
 
 static Plan *

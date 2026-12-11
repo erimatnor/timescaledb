@@ -187,6 +187,33 @@ if(CMAKE_BUILD_TYPE MATCHES Debug)
     compression_delete_bitmapscan.sql
     compression_errors.sql
     compression_hypertable.sql
+    hypercore.sql
+    hypercore_columnar.sql
+    hypercore_constraints.sql
+    hypercore_copy.sql
+    hypercore_create.sql
+    hypercore_cursor.sql
+    hypercore_ddl.sql
+    hypercore_delete.sql
+    hypercore_dump_restore.sql
+    hypercore_index_btree.sql
+    hypercore_index_hash.sql
+    hypercore_insert.sql
+    hypercore_join.sql
+    hypercore_merge.sql
+    hypercore_parallel.sql
+    hypercore_policy.sql
+    hypercore_scans.sql
+    hypercore_smoke.sql
+    hypercore_stats.sql
+    hypercore_trigger.sql
+    hypercore_types.sql
+    hypercore_update.sql
+    hypercore_vacuum.sql
+    hypercore_vacuum_full.sql
+    # hypercore_vectoragg.sql: VectorAgg on Hypercore TAM is not yet ported
+    # (the vector_agg exec path needs an ArrowTupleTableSlot reader, see
+    # vectoragg_plan_possible() in tsl/src/nodes/vector_agg/plan.c)
     compression_merge.sql
     compression_indexscan.sql
     compression_aic.sql
@@ -290,6 +317,7 @@ set(SOLO_TESTS
     cagg_dump
     cagg_policy_incremental
     explain_wal
+    hypercore
     move
     reorder
     split_chunk
