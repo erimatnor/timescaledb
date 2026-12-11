@@ -233,6 +233,55 @@ typedef DecompressionIterator *(*DecompressionInitializer)(Datum, Oid);
 typedef ArrowArray *(*DecompressAllFunction)(Datum compressed, Oid element_type,
 											 MemoryContext dest_mctx);
 
+/*
+ * A decoder that decompresses into an Arrow array a chunk of rows at a time.
+ *
+ * Bulk decompression of a whole segment is several times faster per row
+ * than the row iterators, but a reader of a few rows pays for all of them.
+ * The chunked decoder keeps the speed of bulk decompression for the rows it
+ * decodes, and decodes only up to the last row that the reader needs.
+ *
+ * The array has the length and buffers of the whole segment from the start,
+ * but only the first n_decoded rows are valid, and null_count is set once
+ * all rows are decoded. The decoder keeps pointers into the compressed data,
+ * which must stay valid until all rows are decoded or the decoder is
+ * released. The value buffer is not zeroed, except for its padding.
+ */
+#define ARROW_DECODER_CHUNK_ROWS 64
+
+typedef struct ArrowChunkedDecoder
+{
+	ArrowArray *array;
+	uint32 n_total;	  /* Rows in the array */
+	uint32 n_decoded; /* Rows decoded so far */
+	void (*decode_chunk)(struct ArrowChunkedDecoder *decoder);
+	/* Free the decoder's state, but not the array */
+	void (*release)(struct ArrowChunkedDecoder *decoder);
+} ArrowChunkedDecoder;
+
+typedef ArrowChunkedDecoder *(*ChunkedDecoderInit)(Datum compressed, Oid element_type,
+												   MemoryContext dest_mctx);
+
+/*
+ * Decode at least the first nrows rows of the array.
+ */
+static inline void
+arrow_chunked_decoder_decode(ArrowChunkedDecoder *decoder, uint32 nrows)
+{
+	nrows = Min(nrows, decoder->n_total);
+
+	while (decoder->n_decoded < nrows)
+	{
+		decoder->decode_chunk(decoder);
+	}
+}
+
+static inline bool
+arrow_chunked_decoder_done(const ArrowChunkedDecoder *decoder)
+{
+	return decoder->n_decoded == decoder->n_total;
+}
+
 typedef struct CompressionAlgorithmDefinition
 {
 	DecompressionInitializer iterator_init_forward;
@@ -423,6 +472,7 @@ extern void decompress_chunk(Oid in_table, Oid out_table);
 extern DecompressionIterator *(*tsl_get_decompression_iterator_init(
 	CompressionAlgorithm algorithm, bool reverse))(Datum, Oid element_type);
 
+extern ChunkedDecoderInit tsl_get_chunked_decoder_init(CompressionAlgorithm algorithm, Oid type);
 extern DecompressAllFunction tsl_get_decompress_all_function(CompressionAlgorithm algorithm,
 															 Oid type);
 

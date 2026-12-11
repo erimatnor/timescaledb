@@ -524,8 +524,14 @@ is_compressed_col(const TupleDesc tupdesc, AttrNumber attno)
 	return coltypid == typinfo->type_oid;
 }
 
+/*
+ * Set the value of an attribute from the arrow array of its column, which
+ * is decoded for at least its first nrows rows. The slot's row is enough
+ * to get the value, but a caller that wants the whole array can ask for
+ * more.
+ */
 static pg_attribute_always_inline ArrowArray *
-set_attr_value(TupleTableSlot *slot, const int16 attoff)
+set_attr_value(TupleTableSlot *slot, const int16 attoff, uint32 nrows)
 {
 	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
 	ArrowArray *arrow_array = NULL;
@@ -549,7 +555,7 @@ set_attr_value(TupleTableSlot *slot, const int16 attoff)
 	else
 	{
 		const AttrNumber attnum = AttrOffsetGetAttrNumber(attoff);
-		ArrowArray **arrow_arrays = arrow_column_cache_read_one(aslot, attnum);
+		ArrowArray **arrow_arrays = arrow_column_cache_read_rows(aslot, attnum, nrows);
 
 		arrow_array = arrow_arrays[attoff];
 
@@ -635,7 +641,7 @@ tts_arrow_getsomeattrs(TupleTableSlot *slot, int natts)
 	{
 		if (!aslot->valid_attrs[attoff] && is_used_attr(slot, attoff))
 		{
-			set_attr_value(slot, attoff);
+			set_attr_value(slot, attoff, aslot->tuple_index);
 		}
 	}
 
@@ -1105,9 +1111,10 @@ arrow_slot_get_array(TupleTableSlot *slot, AttrNumber attno)
 		return NULL;
 	}
 
+	/* The caller wants the whole array, not only the slot's row */
 	if (!aslot->valid_attrs[attoff])
 	{
-		return set_attr_value(slot, attoff);
+		return set_attr_value(slot, attoff, UINT32_MAX);
 	}
 
 	arrow_arrays = arrow_column_cache_read_one(aslot, attno);

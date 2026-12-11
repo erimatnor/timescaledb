@@ -13,5 +13,10 @@
 extern ArrowArray *arrow_create_with_buffers(MemoryContext mcxt, int n_buffers);
 extern NullableDatum arrow_get_datum(const ArrowArray *array, Oid typid, int16 typlen,
 									 uint16 index);
+struct ArrowChunkedDecoder;
+extern struct ArrowChunkedDecoder *arrow_chunked_decoder_begin(Datum compressed, Oid typid,
+															   MemoryContext dest_mcxt,
+															   MemoryContext tmp_mcxt,
+															   void **compressed_copy);
 extern ArrowArray *arrow_from_compressed(Datum compressed, Oid typid, MemoryContext dest_mcxt,
 										 MemoryContext tmp_mcxt);

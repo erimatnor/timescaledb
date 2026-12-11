@@ -88,6 +88,8 @@ typedef struct ArrowTupleTableSlot ArrowTupleTableSlot;
 extern void arrow_column_cache_init(ArrowColumnCache *acache, MemoryContext mcxt);
 extern void arrow_column_cache_release(ArrowColumnCache *acache);
 extern ArrowArray **arrow_column_cache_read_one(ArrowTupleTableSlot *aslot, AttrNumber attno);
+extern ArrowArray **arrow_column_cache_read_rows(ArrowTupleTableSlot *aslot, AttrNumber attno,
+												 uint32 nrows);
 extern ArrowColumnCache *arrow_column_cache_create_shared(void);
 extern void arrow_column_cache_ref(ArrowColumnCache *acache);
 extern void arrow_column_cache_unref(ArrowColumnCache *acache);

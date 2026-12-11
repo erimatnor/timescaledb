@@ -26,6 +26,7 @@
 #include "guc.h"
 #include "simple8b_rle.h"
 #include "simple8b_rle_bitmap.h"
+#include "simple8b_rle_reader.h"
 
 static uint64 zig_zag_encode(uint64 value);
 static uint64 zig_zag_decode(uint64 value);
@@ -785,6 +786,95 @@ delta_delta_decompress_all(Datum compressed_data, Oid element_type, MemoryContex
 			return delta_delta_decompress_all_uint32(compressed_data, dest_mctx);
 		case INT2OID:
 			return delta_delta_decompress_all_uint16(compressed_data, dest_mctx);
+		default:
+			elog(ERROR,
+				 "type '%s' is not supported for deltadelta decompression",
+				 format_type_be(element_type));
+			pg_unreachable();
+	}
+}
+
+/* Chunked deltadelta decompression */
+
+typedef struct DeltaDeltaChunkedDecoder
+{
+	ArrowChunkedDecoder base;
+	const DeltaDeltaCompressed *header;
+	Simple8bRleValueReader deltas;
+	Simple8bRleBitmapReader nulls;
+	uint64 current_delta;
+	uint64 current_element;
+	bool has_nulls;
+	uint32 n_notnull_decoded;
+	void *values;
+	uint64 *validity;
+} DeltaDeltaChunkedDecoder;
+
+static void
+delta_delta_chunked_decoder_release(ArrowChunkedDecoder *decoder)
+{
+	pfree(decoder);
+}
+
+#define ELEMENT_TYPE uint16
+#include "deltadelta_chunked_impl.c"
+#undef ELEMENT_TYPE
+
+#define ELEMENT_TYPE uint32
+#include "deltadelta_chunked_impl.c"
+#undef ELEMENT_TYPE
+
+#define ELEMENT_TYPE uint64
+#include "deltadelta_chunked_impl.c"
+#undef ELEMENT_TYPE
+
+bool
+delta_delta_chunked_decoder_supports(Oid element_type)
+{
+	switch (element_type)
+	{
+		case INT8OID:
+		case TIMESTAMPOID:
+		case TIMESTAMPTZOID:
+		case INT4OID:
+		case DATEOID:
+		case INT2OID:
+			return true;
+		default:
+			return false;
+	}
+}
+
+ArrowChunkedDecoder *
+delta_delta_chunked_decoder_init(Datum compressed, Oid element_type, MemoryContext dest_mctx)
+{
+	DeltaDeltaChunkedDecoder *decoder =
+		MemoryContextAllocZero(dest_mctx, sizeof(DeltaDeltaChunkedDecoder));
+	StringInfoData si = { .data = DatumGetPointer(compressed),
+						  .len = VARSIZE(DatumGetPointer(compressed)) };
+
+	decoder->header = consumeCompressedData(&si, sizeof(DeltaDeltaCompressed));
+	CheckCompressedData(decoder->header->has_nulls == 0 || decoder->header->has_nulls == 1);
+
+	Simple8bRleSerialized *deltas = bytes_deserialize_simple8b_and_advance(&si);
+	Simple8bRleSerialized *nulls = NULL;
+
+	if (decoder->header->has_nulls == 1)
+	{
+		nulls = bytes_deserialize_simple8b_and_advance(&si);
+	}
+
+	switch (element_type)
+	{
+		case INT8OID:
+		case TIMESTAMPOID:
+		case TIMESTAMPTZOID:
+			return delta_delta_chunked_decoder_init_uint64(decoder, deltas, nulls, dest_mctx);
+		case INT4OID:
+		case DATEOID:
+			return delta_delta_chunked_decoder_init_uint32(decoder, deltas, nulls, dest_mctx);
+		case INT2OID:
+			return delta_delta_chunked_decoder_init_uint16(decoder, deltas, nulls, dest_mctx);
 		default:
 			elog(ERROR,
 				 "type '%s' is not supported for deltadelta decompression",

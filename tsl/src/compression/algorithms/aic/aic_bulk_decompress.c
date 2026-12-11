@@ -231,3 +231,219 @@ aic_decompress_all(Datum compressed, Oid element_type, MemoryContext dest_mctx)
 
 	return array;
 }
+
+/*
+ * Chunked decompression: decode one block per step, so that a reader of the
+ * first rows decodes only the blocks that hold them.
+ *
+ * Without NULLs, blocks are decoded in place into the output buffer, where
+ * they follow each other. With NULLs, the valid values are decoded into a
+ * separate buffer and scattered forward into their rows as blocks become
+ * available. Like in bulk decompression, a block can write up to a full
+ * block of values past its end, which the buffers have room for.
+ */
+typedef struct AICChunkedDecoder
+{
+	ArrowChunkedDecoder base;
+	StringInfoData si; /* Positioned at the next block */
+	fl_elem_width_t T;
+	uint32 num_blocks;
+	uint32 blocks_decoded;
+	uint32 valid_count;
+	uint32 n_valid_decoded;
+	uint8 *values;			/* Output buffer */
+	uint8 *packed;			/* Decoded valid values, the same as values without NULLs */
+	const uint64 *validity; /* NULL if there are no NULLs */
+	uint32 n_scattered;		/* Valid values scattered into rows */
+	uint8 *scratch;			/* Allocation of the scratch buffer */
+	uint8 *scratch_buffer;	/* Aligned scratch buffer */
+} AICChunkedDecoder;
+
+static void
+aic_chunked_decoder_release(ArrowChunkedDecoder *base)
+{
+	AICChunkedDecoder *decoder = (AICChunkedDecoder *) base;
+
+	if (decoder->packed != decoder->values)
+	{
+		pfree(decoder->packed);
+	}
+
+	pfree(decoder->scratch);
+	pfree(decoder);
+}
+
+static void
+aic_decode_chunk(ArrowChunkedDecoder *base)
+{
+	AICChunkedDecoder *decoder = (AICChunkedDecoder *) base;
+	const size_t elem_bytes = (uint8) decoder->T / 8;
+	AICBlock block;
+
+	CheckCompressedData(decoder->blocks_decoded < decoder->num_blocks);
+
+	const size_t count = aic_parse_one_block(&block, &decoder->si, decoder->T);
+
+	CheckCompressedData(decoder->n_valid_decoded + count <= decoder->valid_count);
+	aic_decompress_one_block(&block,
+							 decoder->packed + decoder->n_valid_decoded * elem_bytes,
+							 decoder->scratch_buffer,
+							 decoder->T);
+	decoder->n_valid_decoded += count;
+	decoder->blocks_decoded++;
+
+	const bool last_block = decoder->blocks_decoded == decoder->num_blocks;
+
+	if (last_block)
+	{
+		CheckCompressedData(decoder->n_valid_decoded == decoder->valid_count);
+	}
+
+	if (decoder->validity == NULL)
+	{
+		base->n_decoded = decoder->n_valid_decoded;
+	}
+	else
+	{
+		/*
+		 * Scatter the new valid values into their rows. A row can be
+		 * decoded when it is NULL or its value is decoded, so the rows up to
+		 * the next valid row without a decoded value are complete.
+		 */
+		uint32 row = base->n_decoded;
+		uint32 src = decoder->n_scattered;
+
+		while (row < base->n_total)
+		{
+			if (arrow_row_is_valid(decoder->validity, row))
+			{
+				if (src == decoder->n_valid_decoded)
+				{
+					break;
+				}
+
+				memcpy(decoder->values + row * elem_bytes,
+					   decoder->packed + src * elem_bytes,
+					   elem_bytes);
+				src++;
+			}
+			else
+			{
+				memset(decoder->values + row * elem_bytes, 0, elem_bytes);
+			}
+
+			row++;
+		}
+
+		decoder->n_scattered = src;
+		base->n_decoded = row;
+	}
+
+	if (last_block)
+	{
+		CheckCompressedData(base->n_decoded == base->n_total);
+	}
+}
+
+bool
+aic_chunked_decoder_supports(Oid element_type)
+{
+	switch (element_type)
+	{
+		case INT2OID:
+		case INT4OID:
+		case DATEOID:
+		case INT8OID:
+		case TIMESTAMPOID:
+		case TIMESTAMPTZOID:
+			return true;
+		default:
+			return false;
+	}
+}
+
+ArrowChunkedDecoder *
+aic_chunked_decoder_init(Datum compressed, Oid element_type, MemoryContext dest_mctx)
+{
+	AICChunkedDecoder *decoder = MemoryContextAllocZero(dest_mctx, sizeof(AICChunkedDecoder));
+	StringInfo si = &decoder->si;
+
+	si->data = DatumGetPointer(compressed);
+	si->len = VARSIZE(DatumGetPointer(compressed));
+	si->cursor = 0;
+
+	AICCompressed *header = (AICCompressed *) consumeCompressedData(si, sizeof(AICCompressed));
+
+	CheckCompressedData(header->valid_count > 0);
+	CheckCompressedData(header->num_blocks > 0);
+	CheckCompressedData(header->num_blocks <=
+						((GLOBAL_MAX_ROWS_PER_COMPRESSION / AIC_DELTA_RLE_CHECKPOINT) + 1));
+
+	const fl_elem_width_t T = aic_global_flag_to_elem_width(header->flags);
+
+	CheckCompressedData(aic_oid_to_elem_width_t(element_type) == T);
+
+	const size_t total_count = header->valid_count + header->null_count;
+
+	CheckCompressedData(total_count <= GLOBAL_MAX_ROWS_PER_COMPRESSION);
+
+	/* Same sizes as in bulk decompression, with room for a block past the end */
+	const size_t values_to_alloc = total_count + 256;
+	const size_t values_size = (((values_to_alloc * (uint8) T) + 63) / 64) * 8;
+	uint64 *validity_bitmap = NULL;
+
+	if (header->null_count > 0)
+	{
+		const size_t validity_size = ((total_count + 63) / 64) * 8;
+		size_t n_valid_runs = 0;
+
+		validity_bitmap = MemoryContextAlloc(dest_mctx, validity_size);
+
+		const size_t decoded = cm_validity_bitmap_decode(si,
+														 total_count,
+														 header->null_count,
+														 validity_bitmap,
+														 header->flags,
+														 &n_valid_runs);
+
+		CheckCompressedData(
+			(decoded == validity_size && (header->flags & AIC_FLAG_VALIDITY_SUMMARY) == 0) ||
+			(decoded < validity_size && (header->flags & AIC_FLAG_VALIDITY_SUMMARY) != 0));
+	}
+
+	decoder->T = T;
+	decoder->num_blocks = header->num_blocks;
+	decoder->valid_count = header->valid_count;
+	decoder->validity = validity_bitmap;
+	/* Only the padding needs zeroing: every row is written when decoded */
+	const size_t elem_bytes = (uint8) T / 8;
+	decoder->values = MemoryContextAlloc(dest_mctx, values_size);
+	memset(decoder->values + total_count * elem_bytes, 0, values_size - total_count * elem_bytes);
+	decoder->packed =
+		validity_bitmap != NULL ? MemoryContextAlloc(dest_mctx, values_size) : decoder->values;
+
+	uint8 *scratch = MemoryContextAlloc(dest_mctx, sizeof(uint64) * AIC_SCRATCH_WORDS);
+
+	decoder->scratch = scratch;
+	decoder->scratch_buffer = (uint8 *) (((uintptr_t) scratch + (FL_MAX_ALIGNMENT - 1)) &
+										 ~(uintptr_t) (FL_MAX_ALIGNMENT - 1));
+
+	ArrowArray *array = MemoryContextAllocZero(dest_mctx, sizeof(ArrowArray) + sizeof(void *) * 2);
+	const void **buffers = (const void **) &array[1];
+
+	buffers[0] = validity_bitmap;
+	buffers[1] = decoder->values;
+	array->n_buffers = 2;
+	array->buffers = buffers;
+	array->length = total_count;
+	/* The NULL count is known from the header */
+	array->null_count = header->null_count;
+
+	decoder->base.array = array;
+	decoder->base.n_total = total_count;
+	decoder->base.n_decoded = 0;
+	decoder->base.decode_chunk = aic_decode_chunk;
+	decoder->base.release = aic_chunked_decoder_release;
+
+	return &decoder->base;
+}

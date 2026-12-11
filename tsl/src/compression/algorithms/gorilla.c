@@ -22,6 +22,7 @@
 #include "guc.h"
 #include "simple8b_rle.h"
 #include "simple8b_rle_bitmap.h"
+#include "simple8b_rle_reader.h"
 
 #include "adts/bit_array.h"
 
@@ -1123,6 +1124,69 @@ gorilla_decompress_all(Datum datum, Oid element_type, MemoryContext dest_mctx)
 			return gorilla_decompress_all_uint64(&gorilla_data, dest_mctx);
 		case FLOAT4OID:
 			return gorilla_decompress_all_uint32(&gorilla_data, dest_mctx);
+		default:
+			elog(ERROR,
+				 "type '%s' is not supported for gorilla decompression",
+				 format_type_be(element_type));
+			pg_unreachable();
+	}
+}
+
+/* Chunked gorilla decompression */
+
+typedef struct GorillaChunkedDecoder
+{
+	ArrowChunkedDecoder base;
+	CompressedGorillaData gorilla_data;
+	Simple8bRleBitmapReader nulls;
+	Simple8bRleBitmapReader tag0s;
+	Simple8bRleBitmapReader tag1s;
+	Simple8bRleValueReader bit_widths;
+	BitArrayIterator leading_zeros_iterator;
+	BitArrayIterator xors_iterator;
+	uint64 prev;
+	uint8 leading_zeros;
+	uint8 xor_bits;
+	bool has_nulls;
+	uint32 n_notnull_decoded;
+	void *values;
+	uint64 *validity;
+} GorillaChunkedDecoder;
+
+static void
+gorilla_chunked_decoder_release(ArrowChunkedDecoder *decoder)
+{
+	pfree(decoder);
+}
+
+#define ELEMENT_TYPE uint32
+#include "gorilla_chunked_impl.c"
+#undef ELEMENT_TYPE
+
+#define ELEMENT_TYPE uint64
+#include "gorilla_chunked_impl.c"
+#undef ELEMENT_TYPE
+
+bool
+gorilla_chunked_decoder_supports(Oid element_type)
+{
+	return element_type == FLOAT8OID || element_type == FLOAT4OID;
+}
+
+ArrowChunkedDecoder *
+gorilla_chunked_decoder_init(Datum datum, Oid element_type, MemoryContext dest_mctx)
+{
+	GorillaChunkedDecoder *decoder =
+		MemoryContextAllocZero(dest_mctx, sizeof(GorillaChunkedDecoder));
+
+	compressed_gorilla_data_init_from_datum(&decoder->gorilla_data, datum);
+
+	switch (element_type)
+	{
+		case FLOAT8OID:
+			return gorilla_chunked_decoder_init_uint64(decoder, dest_mctx);
+		case FLOAT4OID:
+			return gorilla_chunked_decoder_init_uint32(decoder, dest_mctx);
 		default:
 			elog(ERROR,
 				 "type '%s' is not supported for gorilla decompression",

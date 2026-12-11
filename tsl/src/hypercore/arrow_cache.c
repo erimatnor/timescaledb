@@ -31,6 +31,15 @@ typedef struct ArrowColumnKey
 } ArrowColumnKey;
 
 /*
+ * A column of an entry that is being decoded a chunk of rows at a time.
+ */
+typedef struct ArrowColumnDecoding
+{
+	ArrowChunkedDecoder *decoder;
+	void *compressed; /* Copy of the compressed data that the decoder reads */
+} ArrowColumnDecoding;
+
+/*
  * Cache entry for an arrow tuple.
  *
  * We just cache the column data right now. We could potentially cache more
@@ -44,6 +53,12 @@ typedef struct ArrowColumnCacheEntry
 	ArrowArray **arrow_arrays;
 	int16 num_arrays; /* Number of entries in arrow_arrays */
 	int32 pins;		  /* Number of users that prevent eviction */
+
+	/*
+	 * Columns that are decoded in chunks, allocated on first use. An array
+	 * with a decoder has valid values only for the decoded rows.
+	 */
+	ArrowColumnDecoding *decodings;
 } ArrowColumnCacheEntry;
 
 void
@@ -154,8 +169,29 @@ arrow_column_cache_release(ArrowColumnCache *acache)
 }
 
 static void
+release_decoding(ArrowColumnDecoding *decoding)
+{
+	if (decoding->decoder != NULL)
+	{
+		decoding->decoder->release(decoding->decoder);
+		pfree(decoding->compressed);
+		decoding->decoder = NULL;
+		decoding->compressed = NULL;
+	}
+}
+
+/*
+ * Decompress the attribute, at least its first nrows rows.
+ *
+ * A request for some rows starts a chunked decoder, if the compression
+ * algorithm has one, so that a reader of a few rows, such as an index scan,
+ * does not decompress the whole segment. Later requests continue decoding
+ * from where it stopped. A request for all rows (nrows = UINT32_MAX)
+ * decompresses in bulk, or finishes the chunked decoding.
+ */
+static void
 decompress_one_attr(const ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *entry,
-					AttrNumber attno, AttrNumber cattno)
+					AttrNumber attno, AttrNumber cattno, uint32 nrows)
 {
 	const ArrowColumnCache *acache = aslot->acache;
 	const TupleDesc tupdesc = aslot->base.base.tts_tupleDescriptor;
@@ -203,12 +239,52 @@ decompress_one_attr(const ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *ent
 		if (!isnull)
 		{
 			const Form_pg_attribute attr = TupleDescAttr(tupdesc, attoff);
-			entry->arrow_arrays[attoff] = arrow_from_compressed(value,
-																attr->atttypid,
-																acache->mcxt,
-																acache->decompression_mcxt);
+			ArrowChunkedDecoder *decoder = NULL;
+			void *compressed = NULL;
+
+			if (nrows != UINT32_MAX)
+			{
+				decoder = arrow_chunked_decoder_begin(value,
+													  attr->atttypid,
+													  acache->mcxt,
+													  acache->decompression_mcxt,
+													  &compressed);
+			}
+
+			if (decoder != NULL)
+			{
+				if (entry->decodings == NULL)
+				{
+					entry->decodings =
+						MemoryContextAllocZero(acache->mcxt,
+											   sizeof(ArrowColumnDecoding) * entry->num_arrays);
+				}
+
+				entry->decodings[attoff].decoder = decoder;
+				entry->decodings[attoff].compressed = compressed;
+				entry->arrow_arrays[attoff] = decoder->array;
+			}
+			else
+			{
+				entry->arrow_arrays[attoff] = arrow_from_compressed(value,
+																	attr->atttypid,
+																	acache->mcxt,
+																	acache->decompression_mcxt);
+			}
 
 			DECOMPRESS_CACHE_STATS_INCREMENT(decompressions);
+		}
+	}
+
+	if (entry->decodings != NULL && entry->decodings[attoff].decoder != NULL)
+	{
+		ArrowColumnDecoding *decoding = &entry->decodings[attoff];
+
+		arrow_chunked_decoder_decode(decoding->decoder, nrows);
+
+		if (arrow_chunked_decoder_done(decoding->decoder))
+		{
+			release_decoding(decoding);
 		}
 	}
 }
@@ -216,6 +292,17 @@ decompress_one_attr(const ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *ent
 static void
 arrow_cache_clear_entry(ArrowColumnCacheEntry *restrict entry)
 {
+	if (entry->decodings != NULL)
+	{
+		for (int i = 0; i < entry->num_arrays; ++i)
+		{
+			release_decoding(&entry->decodings[i]);
+		}
+
+		pfree(entry->decodings);
+		entry->decodings = NULL;
+	}
+
 	for (int i = 0; i < entry->num_arrays; ++i)
 	{
 		if (entry->arrow_arrays[i])
@@ -340,6 +427,7 @@ arrow_cache_get_entry_resolve(ArrowColumnCache *acache, const TupleDesc tupdesc,
 	{
 		entry->num_arrays = tupdesc->natts;
 		entry->pins = 0;
+		entry->decodings = NULL;
 		entry->arrow_arrays =
 			(ArrowArray **) MemoryContextAllocZero(acache->mcxt,
 												   sizeof(ArrowArray *) * entry->num_arrays);
@@ -389,19 +477,46 @@ arrow_column_cache_get_entry(ArrowTupleTableSlot *aslot)
  * are actually referenced in a query), so some returned arrays may be NULL
  * for this reason.
  */
-ArrowArray **
-arrow_column_cache_read_one(ArrowTupleTableSlot *aslot, AttrNumber attno)
+static pg_attribute_always_inline ArrowArray **
+arrow_column_cache_read(ArrowTupleTableSlot *aslot, AttrNumber attno, uint32 nrows)
 {
 	const int16 *attrs_offset_map = arrow_slot_get_attribute_offset_map(&aslot->base.base);
 	const AttrNumber cattno =
 		AttrOffsetGetAttrNumber(attrs_offset_map[AttrNumberGetAttrOffset(attno)]);
 	const TupleDesc compressed_tupdesc = aslot->compressed_slot->tts_tupleDescriptor;
 	ArrowColumnCacheEntry *restrict entry = arrow_cache_get_entry(aslot);
+	const int16 attoff = AttrNumberGetAttrOffset(attno);
+
+	/* Fast path: the requested rows are already decoded */
+	if (entry->arrow_arrays[attoff] != NULL &&
+		(entry->decodings == NULL || entry->decodings[attoff].decoder == NULL ||
+		 entry->decodings[attoff].decoder->n_decoded >= nrows))
+	{
+		DECOMPRESS_CACHE_STATS_INCREMENT(decompress_calls);
+		return entry->arrow_arrays;
+	}
 
 	if (is_compressed_col(compressed_tupdesc, cattno))
 	{
-		decompress_one_attr(aslot, entry, attno, cattno);
+		decompress_one_attr(aslot, entry, attno, cattno, nrows);
 	}
 
 	return entry->arrow_arrays;
+}
+
+ArrowArray **
+arrow_column_cache_read_one(ArrowTupleTableSlot *aslot, AttrNumber attno)
+{
+	return arrow_column_cache_read(aslot, attno, UINT32_MAX);
+}
+
+/*
+ * Like arrow_column_cache_read_one(), but the array of the attribute is only
+ * guaranteed to be decoded for its first nrows rows. The arrays of other
+ * attributes may be partially decoded.
+ */
+ArrowArray **
+arrow_column_cache_read_rows(ArrowTupleTableSlot *aslot, AttrNumber attno, uint32 nrows)
+{
+	return arrow_column_cache_read(aslot, attno, nrows);
 }

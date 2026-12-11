@@ -165,6 +165,27 @@ tsl_get_decompress_all_function(CompressionAlgorithm algorithm, Oid type)
 	return definitions[algorithm].decompress_all;
 }
 
+/*
+ * Get a chunked decoder for the algorithm and type, or NULL if there is none
+ * and the data must be decompressed in bulk.
+ */
+ChunkedDecoderInit
+tsl_get_chunked_decoder_init(CompressionAlgorithm algorithm, Oid type)
+{
+	switch (algorithm)
+	{
+		case COMPRESSION_ALGORITHM_GORILLA:
+			return gorilla_chunked_decoder_supports(type) ? gorilla_chunked_decoder_init : NULL;
+		case COMPRESSION_ALGORITHM_DELTADELTA:
+			return delta_delta_chunked_decoder_supports(type) ? delta_delta_chunked_decoder_init :
+																NULL;
+		case COMPRESSION_ALGORITHM_AIC:
+			return aic_chunked_decoder_supports(type) ? aic_chunked_decoder_init : NULL;
+		default:
+			return NULL;
+	}
+}
+
 static Tuplesortstate *compress_chunk_sort_relation(CompressionSettings *settings, Relation in_rel);
 static void row_compressor_process_ordered_slot(RowCompressor *row_compressor, TupleTableSlot *slot,
 												BulkWriter *writer);

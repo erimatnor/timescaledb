@@ -28,6 +28,9 @@ typedef struct DeltaDeltaCompressed DeltaDeltaCompressed;
 typedef struct DeltaDeltaDecompressionIterator DeltaDeltaDecompressionIterator;
 
 extern bool deltadelta_compressed_has_nulls(const CompressedDataHeader *header);
+extern bool delta_delta_chunked_decoder_supports(Oid element_type);
+extern struct ArrowChunkedDecoder *delta_delta_chunked_decoder_init(Datum compressed, Oid element_type,
+														MemoryContext dest_mctx);
 extern Compressor *delta_delta_compressor_for_type(Oid element_type);
 extern DeltaDeltaCompressor *delta_delta_compressor_alloc(void);
 extern void delta_delta_compressor_append_null(DeltaDeltaCompressor *compressor);

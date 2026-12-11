@@ -400,6 +400,56 @@ verify_offsets(const ArrowArray *array)
 }
 #endif
 
+/*
+ * Start decoding a compressed column a chunk of rows at a time.
+ *
+ * Returns NULL if the column's compression algorithm has no chunked decoder,
+ * or if all values are NULL, in which case the caller should use
+ * arrow_from_compressed(). Otherwise, *compressed_copy is set to a copy of
+ * the detoasted compressed data, which the decoder reads from: the caller
+ * frees it after releasing the decoder.
+ */
+ArrowChunkedDecoder *
+arrow_chunked_decoder_begin(Datum compressed, Oid typid, MemoryContext dest_mcxt,
+							MemoryContext tmp_mcxt, void **compressed_copy)
+{
+	/* Detoast in the temporary memory context, as in arrow_from_compressed() */
+	MemoryContext oldcxt = MemoryContextSwitchTo(tmp_mcxt);
+	const CompressedDataHeader *header = (CompressedDataHeader *) PG_DETOAST_DATUM(compressed);
+	ChunkedDecoderInit init = NULL;
+
+	if (header->compression_algorithm != COMPRESSION_ALGORITHM_NULL)
+	{
+		init = tsl_get_chunked_decoder_init(header->compression_algorithm, typid);
+	}
+
+	if (init == NULL)
+	{
+		MemoryContextSwitchTo(oldcxt);
+		MemoryContextReset(tmp_mcxt);
+		return NULL;
+	}
+
+	/* The decoder reads the compressed data until it is done */
+	const Size size = VARSIZE(header);
+	void *copy = MemoryContextAlloc(dest_mcxt, size);
+
+	memcpy(copy, header, size);
+	MemoryContextSwitchTo(dest_mcxt);
+
+	ArrowChunkedDecoder *decoder = init(PointerGetDatum(copy), typid, dest_mcxt);
+	ArrowArray *array = decoder->array;
+
+	array->release = arrow_release_buffers;
+	arrow_private_create(array, typid);
+
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextReset(tmp_mcxt);
+	*compressed_copy = copy;
+
+	return decoder;
+}
+
 ArrowArray *
 arrow_from_compressed(Datum compressed, Oid typid, MemoryContext dest_mcxt, MemoryContext tmp_mcxt)
 {

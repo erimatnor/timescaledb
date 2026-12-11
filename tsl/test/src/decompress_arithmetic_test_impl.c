@@ -107,6 +107,64 @@ FUNCTION_NAME3(check_arrow, CTYPE, ALGO)(ArrowArray *arrow, int error_type,
 }
 
 /*
+ * Check the chunked decoder, if the algorithm has one, against the row-by-row
+ * results. Decoding one more row at a time decodes each chunk separately and
+ * checks that the decoder always makes progress.
+ */
+static void
+FUNCTION_NAME3(check_chunked, CTYPE, ALGO)(Datum compressed_data, int error_type,
+										   DecompressResult *results, int n)
+{
+	ChunkedDecoderInit init =
+		tsl_get_chunked_decoder_init(FUNCTION_NAME2(COMPRESSION_ALGORITHM, ALGO), PG_TYPE_OID);
+
+	if (init == NULL)
+	{
+		return;
+	}
+
+	ArrowChunkedDecoder *decoder = init(compressed_data, PG_TYPE_OID, CurrentMemoryContext);
+	ArrowArray *arrow = decoder->array;
+
+	for (uint32 nrows = 1; nrows <= decoder->n_total; nrows++)
+	{
+		arrow_chunked_decoder_decode(decoder, nrows);
+
+		if (decoder->n_decoded < nrows)
+		{
+			ereport(error_type,
+					(errcode(ERRCODE_INTERNAL_ERROR),
+					 errmsg("the chunked decompression did not decode the requested rows")));
+		}
+	}
+
+	if (!arrow_chunked_decoder_done(decoder))
+	{
+		ereport(error_type,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("the chunked decompression did not decode all rows")));
+	}
+
+	int null_count = 0;
+
+	for (int i = 0; i < n; i++)
+	{
+		null_count += results[i].is_null ? 1 : 0;
+	}
+
+	if (arrow->null_count != null_count)
+	{
+		ereport(error_type,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("the chunked decompression null count does not match"),
+				 errdetail("Expected %d, got %d.", null_count, (int) arrow->null_count)));
+	}
+
+	FUNCTION_NAME3(check_arrow, CTYPE, ALGO)(arrow, error_type, results, n);
+	decoder->release(decoder);
+}
+
+/*
  * Try to decompress the given compressed data and compare the results
  * between the bulk, forward and reverse iterator. This is a generic
  * implementation for arithmetic types.
@@ -137,6 +195,40 @@ FUNCTION_NAME3(decompress, ALGO, PG_TYPE_PREFIX)(const uint8 *Data, size_t Size,
 	ArrowArray *arrow = NULL;
 	if (bulk)
 	{
+		/*
+		 * Run the chunked decoder on any data, corrupt or not, before the
+		 * other checks reject it. It must either decode or report corrupt
+		 * data, which is ignored here.
+		 */
+		ChunkedDecoderInit init =
+			tsl_get_chunked_decoder_init(FUNCTION_NAME2(COMPRESSION_ALGORITHM, ALGO), PG_TYPE_OID);
+
+		if (init != NULL)
+		{
+			MemoryContext oldcxt = CurrentMemoryContext;
+
+			PG_TRY();
+			{
+				ArrowChunkedDecoder *decoder = init(compressed_data, PG_TYPE_OID, oldcxt);
+
+				arrow_chunked_decoder_decode(decoder, decoder->n_total);
+				decoder->release(decoder);
+			}
+			PG_CATCH();
+			{
+				MemoryContextSwitchTo(oldcxt);
+				ErrorData *error = CopyErrorData();
+
+				if (error->sqlerrcode != ERRCODE_DATA_CORRUPTED)
+				{
+					PG_RE_THROW();
+				}
+
+				FlushErrorState();
+			}
+			PG_END_TRY();
+		}
+
 		/*
 		 * Test bulk decompression. Have to do this before row-by-row decompression
 		 * so that the latter doesn't hide the errors.
@@ -181,6 +273,7 @@ FUNCTION_NAME3(decompress, ALGO, PG_TYPE_PREFIX)(const uint8 *Data, size_t Size,
 	{
 		FUNCTION_NAME3(check_arrow, CTYPE, ALGO)(arrow, ERROR, results, n);
 		FUNCTION_NAME3(check_arrow, CTYPE, ALGO)(arrow, ERROR, results_rev, n);
+		FUNCTION_NAME3(check_chunked, CTYPE, ALGO)(compressed_data, ERROR, results, n);
 		return n;
 	}
 	else
@@ -270,6 +363,18 @@ FUNCTION_NAME3(decompress, ALGO, PG_TYPE_PREFIX)(const uint8 *Data, size_t Size,
 	PG_END_TRY();
 
 	FUNCTION_NAME3(check_arrow, CTYPE, ALGO)(arrow, PANIC, results, n);
+
+	/* So must the chunked decompression */
+	PG_TRY();
+	{
+		FUNCTION_NAME3(check_chunked, CTYPE, ALGO)(compressed_data, PANIC, results, n);
+	}
+	PG_CATCH();
+	{
+		EmitErrorReport();
+		elog(PANIC, "chunked decompression failed for data that we've just compressed");
+	}
+	PG_END_TRY();
 
 	return n;
 }

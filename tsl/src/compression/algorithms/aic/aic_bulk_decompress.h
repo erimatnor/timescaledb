@@ -9,3 +9,8 @@
 #include "compression/arrow_c_data_interface.h"
 
 extern ArrowArray *aic_decompress_all(Datum compressed, Oid element_type, MemoryContext dest_mctx);
+
+struct ArrowChunkedDecoder;
+extern bool aic_chunked_decoder_supports(Oid element_type);
+extern struct ArrowChunkedDecoder *aic_chunked_decoder_init(Datum compressed, Oid element_type,
+															MemoryContext dest_mctx);
