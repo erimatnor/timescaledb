@@ -130,6 +130,7 @@ SELECT count(*) FROM readings WHERE device = 3;
          ->  Custom Scan (ArrowIndexScan) on _hyper_1_1_chunk
                Index: _hyper_1_1_chunk_readings_device_zonemap
                Pruning Cond: (device = 3)
+               Segment Filter: (device = 3)
 
 SELECT count(*) FROM readings WHERE device = 3;
  count 

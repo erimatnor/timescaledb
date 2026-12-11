@@ -527,9 +527,8 @@ create_segment_filter_scankey(Relation in_rel, char *segment_filter_col_name,
 							  Datum value, bool is_null_check, bool is_array_op)
 {
 	AttrNumber cmp_attno = get_attnum(in_rel->rd_id, segment_filter_col_name);
-	Assert(cmp_attno != InvalidAttrNumber);
-	/* This should never happen but if it does happen, we can't generate a scan key for
-	 * the filter column so just skip it */
+	/* The metadata column is missing in the Hypercore format of the compressed
+	 * relation, so there is no scan key for the filter column */
 	if (cmp_attno == InvalidAttrNumber)
 	{
 		return false;

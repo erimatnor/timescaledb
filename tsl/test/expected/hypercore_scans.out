@@ -1,6 +1,8 @@
 -- This file and its contents are licensed under the Timescale License.
 -- Please see the included NOTICE for copyright information and
 -- LICENSE-TIMESCALE for a copy of the license.
+-- This test is about scans that do not use the sparse btree indexes
+SET timescaledb.enable_hypercore_sparse_btree = false;
 -- Avoid chunkwise aggregation to make the test stable
 set timescaledb.enable_chunkwise_aggregation to off;
 -- Hypercore TAM uses alternative sparse index predicate pushdown code which
@@ -415,10 +417,9 @@ order by time desc;
    Sort Key: "time" DESC
    Sort Method: quicksort 
    ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk (actual rows=88.00 loops=1)
-         Scankey: (location = '1'::text)
          Vectorized Filter: (location = '1'::text)
-         Rows Removed by Filter: 113
- Array: cache misses=27, decompress count=81 calls=239
+         Rows Removed by Filter: 319
+ Array: cache misses=30, decompress count=84 calls=242
 
 --  Save the data for comparison with seqscan
 create temp table chunk_saved as
@@ -486,10 +487,9 @@ select count(*) from :chunk where location = 1::text;
  Finalize Aggregate (actual rows=1.00 loops=1)
    ->  Custom Scan (VectorAgg) (actual rows=1.00 loops=1)
          ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk (actual rows=131.00 loops=1)
-               Scankey: (location = '1'::text)
                Vectorized Filter: (location = '1'::text)
-               Rows Removed by Filter: 29
- Array: cache misses=27, decompress count=27 calls=54
+               Rows Removed by Filter: 236
+ Array: cache misses=30, decompress count=30 calls=57
 
 -- Testing same thing with SeqScan. It still decompresses in the
 -- count(*) case, although it shouldn't have to. So, probably an
@@ -572,7 +572,7 @@ select * from readings
 where time between '2022-06-03' and '2022-06-05' and device = 1;
 --- QUERY PLAN ---
  Custom Scan (ArrowScan) on _hyper_1_2_chunk
-   Scankey: (("time" >= 'Fri Jun 03 00:00:00 2022 PDT'::timestamp with time zone) AND ("time" <= 'Sun Jun 05 00:00:00 2022 PDT'::timestamp with time zone) AND (device = 1))
+   Scankey: (device = 1)
    Vectorized Filter: (("time" >= 'Fri Jun 03 00:00:00 2022 PDT'::timestamp with time zone) AND ("time" <= 'Sun Jun 05 00:00:00 2022 PDT'::timestamp with time zone))
 
 select sum(humidity) from readings
@@ -608,7 +608,7 @@ where time < '2022-06-05' and device > 5;
    ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
          Scankey: (device > 5)
    ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
-         Scankey: (("time" < 'Sun Jun 05 00:00:00 2022 PDT'::timestamp with time zone) AND (device > 5))
+         Scankey: (device > 5)
          Vectorized Filter: ("time" < 'Sun Jun 05 00:00:00 2022 PDT'::timestamp with time zone)
 
 select sum(humidity) from readings
@@ -645,7 +645,7 @@ where time >= '2022-06-05' and device > 5;
 --- QUERY PLAN ---
  Append
    ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
-         Scankey: (("time" >= 'Sun Jun 05 00:00:00 2022 PDT'::timestamp with time zone) AND (device > 5))
+         Scankey: (device > 5)
          Vectorized Filter: ("time" >= 'Sun Jun 05 00:00:00 2022 PDT'::timestamp with time zone)
    ->  Custom Scan (ArrowScan) on _hyper_1_3_chunk
          Scankey: (device > 5)
@@ -695,7 +695,7 @@ select * from readings
 where time = '2022-06-01' and 5 < device;
 --- QUERY PLAN ---
  Custom Scan (ArrowScan) on _hyper_1_1_chunk
-   Scankey: ((5 < device) AND ("time" = 'Wed Jun 01 00:00:00 2022 PDT'::timestamp with time zone))
+   Scankey: (5 < device)
    Vectorized Filter: ("time" = 'Wed Jun 01 00:00:00 2022 PDT'::timestamp with time zone)
 
 select sum(humidity) from readings
@@ -728,7 +728,6 @@ select * from readings
 where time = '2022-06-01' and '5' = location;
 --- QUERY PLAN ---
  Custom Scan (ArrowScan) on _hyper_1_1_chunk
-   Scankey: (("time" = 'Wed Jun 01 00:00:00 2022 PDT'::timestamp with time zone) AND ('5'::text = location))
    Vectorized Filter: (("time" = 'Wed Jun 01 00:00:00 2022 PDT'::timestamp with time zone) AND (location = '5'::text))
 
 select sum(humidity) from readings
@@ -766,7 +765,6 @@ where time <= '2022-06-02' and device <> 1;
                Filter: (device <> 1)
          ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
                Filter: (device <> 1)
-               Scankey: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
                Vectorized Filter: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
 
 select sum(humidity) from readings
@@ -785,7 +783,6 @@ where time <= '2022-06-02' and device != 1;
                Filter: (device <> 1)
          ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
                Filter: (device <> 1)
-               Scankey: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
                Vectorized Filter: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
 
 select sum(humidity) from readings
@@ -827,7 +824,6 @@ where time <= '2022-06-02' and temp <> 1;
          ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
                Vectorized Filter: (temp <> '1'::double precision)
          ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
-               Scankey: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
                Vectorized Filter: (("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone) AND (temp <> '1'::double precision))
 
 select sum(humidity) from readings
@@ -845,7 +841,6 @@ where time <= '2022-06-02' and temp != 1;
          ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
                Vectorized Filter: (temp <> '1'::double precision)
          ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
-               Scankey: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
                Vectorized Filter: (("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone) AND (temp <> '1'::double precision))
 
 select sum(humidity) from readings
@@ -888,7 +883,6 @@ where time <= '2022-06-02' and device in (1, 4);
          Filter: (device = ANY ('{1,4}'::integer[]))
    ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
          Filter: (device = ANY ('{1,4}'::integer[]))
-         Scankey: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
          Vectorized Filter: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
 
 select sum(humidity) from readings
@@ -930,7 +924,6 @@ where time <= '2022-06-02' and device in (1, 4);
          Filter: (device = ANY ('{1,4}'::integer[]))
    ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
          Filter: (device = ANY ('{1,4}'::integer[]))
-         Scankey: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
          Vectorized Filter: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
 
 select sum(humidity) from readings
@@ -958,14 +951,13 @@ where time <= '2022-06-02' and ceil(random()*6)::int = 2;
          Filter: ((ceil((random() * '6'::double precision)))::integer = 2)
    ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
          Filter: ((ceil((random() * '6'::double precision)))::integer = 2)
-         Scankey: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
          Vectorized Filter: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
 
 select sum(humidity) from readings
 where time <= '2022-06-02' and ceil(random()*6)::int = 2;
        sum        
 ------------------
- 4529.94420055751
+ 4518.67613961601
 
 --
 -- Test filter that doesn't have a Const on left or right side.
@@ -979,7 +971,6 @@ where time <= '2022-06-02' and location::int = device;
          Filter: ((location)::integer = device)
    ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
          Filter: ((location)::integer = device)
-         Scankey: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
          Vectorized Filter: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
 
 select sum(humidity) from readings
@@ -1001,7 +992,6 @@ where time <= '2022-06-02' and '1' = device::text;
          Filter: ('1'::text = (device)::text)
    ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
          Filter: ('1'::text = (device)::text)
-         Scankey: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
          Vectorized Filter: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
 
 select sum(humidity) from readings
@@ -1022,7 +1012,7 @@ where time <= '2022-06-02' and '1'::oid = device;
    ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
          Scankey: ('1'::oid = (device)::oid)
    ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
-         Scankey: (("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone) AND ('1'::oid = (device)::oid))
+         Scankey: ('1'::oid = (device)::oid)
          Vectorized Filter: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
 
 select sum(humidity) from readings
@@ -1040,7 +1030,7 @@ where time <= '2022-06-02' and device = '1'::oid;
          ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
                Scankey: ((device)::oid = '1'::oid)
          ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
-               Scankey: (("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone) AND ((device)::oid = '1'::oid))
+               Scankey: ((device)::oid = '1'::oid)
                Vectorized Filter: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
 
 select sum(humidity) from readings

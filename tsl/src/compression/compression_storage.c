@@ -50,13 +50,14 @@
 		}                                                                                          \
 	} while (0);
 
-static void create_compressed_chunk_indexes(Oid relid, CompressionSettings *settings);
+static void create_compressed_chunk_indexes(Oid relid, CompressionSettings *settings,
+											bool hypercore_format);
 static void set_toast_tuple_target_on_chunk(Oid compressed_table_id);
 static void set_statistics_on_compressed_chunk(Oid compressed_table_id);
 
 Oid
 compression_table_create(Chunk *src_chunk, List *column_defs, Oid tablespace_oid,
-						 CompressionSettings *settings)
+						 CompressionSettings *settings, bool hypercore_format)
 {
 	ObjectAddress tbladdress;
 	Datum toast_options;
@@ -110,7 +111,7 @@ compression_table_create(Chunk *src_chunk, List *column_defs, Oid tablespace_oid
 	set_toast_tuple_target_on_chunk(table_id);
 	ts_security_context_exit(&secctx);
 
-	create_compressed_chunk_indexes(table_id, settings);
+	create_compressed_chunk_indexes(table_id, settings, hypercore_format);
 
 	return table_id;
 }
@@ -248,8 +249,8 @@ modify_compressed_toast_table_storage(CompressionSettings *settings, List *colde
 	}
 }
 
-void
-create_compressed_chunk_indexes(Oid relid, CompressionSettings *settings)
+static void
+create_compressed_chunk_indexes(Oid relid, CompressionSettings *settings, bool hypercore_format)
 {
 	/*
 	 * The index covers the segmentby columns followed by each orderby column's
@@ -257,6 +258,17 @@ create_compressed_chunk_indexes(Oid relid, CompressionSettings *settings)
 	 * two metadata columns as `first` then `last`, inheriting that column's
 	 * ASC/DESC and NULLS FIRST/LAST options.
 	 */
+	/*
+	 * The Hypercore format has no orderby metadata columns. The index then
+	 * only covers the segmentby columns, and there is no index without
+	 * segmentby columns. Range lookups on Hypercore chunks use the indexes
+	 * on the chunk instead.
+	 */
+	if (hypercore_format && ts_array_length(settings->fd.segmentby) == 0)
+	{
+		return;
+	}
+
 	RangeVar *rv =
 		makeRangeVar(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid), -1);
 	IndexStmt stmt = {
@@ -295,7 +307,7 @@ create_compressed_chunk_indexes(Oid relid, CompressionSettings *settings)
 
 	StringInfoData orderby_buf;
 	initStringInfo(&orderby_buf);
-	for (int i = 1; i <= ts_array_length(settings->fd.orderby); i++)
+	for (int i = 1; !hypercore_format && i <= ts_array_length(settings->fd.orderby); i++)
 	{
 		char *first_name;
 		char *last_name;

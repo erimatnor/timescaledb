@@ -289,6 +289,7 @@ TSDLLEXPORT char *ts_guc_hypercore_indexam_whitelist;
 TSDLLEXPORT HypercoreCopyToBehavior ts_guc_hypercore_copy_to_behavior =
 	HYPERCORE_COPY_NO_COMPRESSED_DATA;
 TSDLLEXPORT bool ts_guc_enable_hypercore_scankey_pushdown = true;
+TSDLLEXPORT bool ts_guc_enable_hypercore_sparse_btree = true;
 TSDLLEXPORT bool ts_guc_enable_arrow_index_scan = true;
 TSDLLEXPORT int ts_guc_hypercore_arrow_cache_max_entries;
 TSDLLEXPORT int ts_guc_enable_transparent_decompression = 1;
@@ -1832,6 +1833,22 @@ _guc_init(void)
 							 "Enable scan key pushdown for hypercore TAM",
 							 /* long_desc= */ NULL,
 							 /* valueAddr= */ &ts_guc_enable_hypercore_scankey_pushdown,
+							 /* bootValue= */ true,
+							 /* context= */ PGC_USERSET,
+							 /* flags= */ 0,
+							 /* check_hook= */ NULL,
+							 /* assign_hook= */ NULL,
+							 /* show_hook= */ NULL);
+
+	DefineCustomBoolVariable(/* name= */ MAKE_EXTOPTION("enable_hypercore_sparse_btree"),
+							 /* short_desc= */
+							 "Use sparse btree indexes on hypercore chunks",
+							 /* long_desc= */
+							 "Create the chunk index of a hypertable btree index as a sparse "
+							 "btree index on hypercore chunks, when the sparse btree supports "
+							 "the index definition. The sparse btree stores one entry per "
+							 "compressed segment instead of one per row.",
+							 /* valueAddr= */ &ts_guc_enable_hypercore_sparse_btree,
 							 /* bootValue= */ true,
 							 /* context= */ PGC_USERSET,
 							 /* flags= */ 0,

@@ -3,6 +3,8 @@
 -- LICENSE-TIMESCALE for a copy of the license.
 
 \c :TEST_DBNAME :ROLE_SUPERUSER
+-- This test is about regular btree indexes on Hypercore chunks
+SET timescaledb.enable_hypercore_sparse_btree = false;
 create extension pgstattuple;
 create extension pageinspect;
 set role :ROLE_DEFAULT_PERM_USER;

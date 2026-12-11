@@ -5,11 +5,14 @@
  */
 #include <postgres.h>
 #include <access/table.h>
+#include <access/xact.h>
 #include <catalog/dependency.h>
+#include <catalog/index.h>
 #include <catalog/indexing.h>
 #include <catalog/objectaddress.h>
 #include <catalog/pg_am.h>
 #include <catalog/pg_class.h>
+#include <catalog/pg_constraint.h>
 #include <commands/defrem.h>
 #include <nodes/makefuncs.h>
 #include <postgres_ext.h>
@@ -20,6 +23,8 @@
 #include <utils/syscache.h>
 
 #include "compat/compat.h"
+#include "chunk.h"
+#include "chunk_index.h"
 #include "extension_constants.h"
 #include "src/utils.h"
 #include "ts_catalog/compression_settings.h"
@@ -135,4 +140,113 @@ hypercore_set_am(const RangeVar *rv, const char *amname)
 	}
 
 	table_close(class_rel, RowExclusiveLock);
+}
+
+/*
+ * Drop the chunk indexes that have another type on the target table access
+ * method, before converting a chunk between heap and Hypercore.
+ *
+ * On Hypercore, the chunk index of a hypertable btree index is a sparse
+ * btree index when the sparse btree supports the index definition (see
+ * ts_chunk_index_use_sparse_btree()), and on heap it is a btree index. The
+ * dropped indexes are created again with
+ * hypercore_create_missing_chunk_indexes() after the conversion, which saves
+ * rebuilding them on the new access method before they are replaced.
+ *
+ * Indexes created directly on the chunk are not changed.
+ */
+void
+hypercore_drop_replaced_chunk_indexes(Oid relid, bool to_hypercore)
+{
+	Chunk *chunk = ts_chunk_get_by_relid(relid, false);
+
+	if (chunk == NULL)
+	{
+		return;
+	}
+
+	Relation chunkrel = table_open(relid, AccessExclusiveLock);
+	Relation htrel = table_open(chunk->hypertable_relid, AccessShareLock);
+	List *indexlist = RelationGetIndexList(htrel);
+	ObjectAddresses *objects = new_object_addresses();
+	const Oid sbtree_amoid = get_index_am_oid("sparse_btree", true);
+
+	ListCell *lc;
+
+	foreach (lc, indexlist)
+	{
+		const Oid ht_indexoid = lfirst_oid(lc);
+		Oid chunk_indexoid = ts_chunk_index_get_by_hypertable_indexrelid(chunkrel, ht_indexoid);
+
+		if (!OidIsValid(chunk_indexoid))
+		{
+			continue;
+		}
+
+		Relation ht_indexrel = index_open(ht_indexoid, AccessShareLock);
+		Relation chunk_indexrel = index_open(chunk_indexoid, AccessShareLock);
+		bool drop = false;
+
+		if (to_hypercore)
+		{
+			if (chunk_indexrel->rd_rel->relam == BTREE_AM_OID)
+			{
+				IndexInfo *indexinfo = BuildIndexInfo(chunk_indexrel);
+
+				drop =
+					ts_chunk_index_use_sparse_btree(chunkrel,
+													chunk->hypertable_relid,
+													ht_indexrel,
+													indexinfo,
+													OidIsValid(get_index_constraint(ht_indexoid)),
+													true);
+			}
+		}
+		else
+		{
+			drop = OidIsValid(sbtree_amoid) && chunk_indexrel->rd_rel->relam == sbtree_amoid;
+		}
+
+		if (drop)
+		{
+			ObjectAddress addr = {
+				.classId = RelationRelationId,
+				.objectId = chunk_indexoid,
+			};
+
+			add_exact_object_address(&addr, objects);
+		}
+
+		index_close(chunk_indexrel, AccessShareLock);
+		index_close(ht_indexrel, AccessShareLock);
+	}
+
+	performMultipleDeletions(objects, DROP_RESTRICT, PERFORM_DELETION_INTERNAL);
+	free_object_addresses(objects);
+	CommandCounterIncrement();
+
+	table_close(htrel, AccessShareLock);
+	table_close(chunkrel, NoLock);
+}
+
+/*
+ * Create the chunk indexes of the hypertable indexes that the chunk does not
+ * have, with the type of index for the chunk's table access method.
+ */
+void
+hypercore_create_missing_chunk_indexes(Oid relid)
+{
+	Chunk *chunk = ts_chunk_get_by_relid(relid, false);
+
+	if (chunk == NULL)
+	{
+		return;
+	}
+
+	CommandCounterIncrement();
+	ts_chunk_index_create_all(chunk->fd.hypertable_id,
+							  chunk->hypertable_relid,
+							  chunk->fd.id,
+							  relid,
+							  InvalidOid);
 }

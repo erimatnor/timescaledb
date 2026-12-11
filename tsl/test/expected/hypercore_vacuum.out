@@ -2,6 +2,8 @@
 -- Please see the included NOTICE for copyright information and
 -- LICENSE-TIMESCALE for a copy of the license.
 \c :TEST_DBNAME :ROLE_SUPERUSER
+-- This test is about regular btree indexes on Hypercore chunks
+SET timescaledb.enable_hypercore_sparse_btree = false;
 create extension pgstattuple;
 create extension pageinspect;
 set role :ROLE_DEFAULT_PERM_USER;
@@ -269,14 +271,14 @@ inner join pg_am am on (cl.relam = am.oid);
 select indexrelid::regclass
 from pg_index i inner join
 compressed_rels crels on (i.indrelid = crels.compressed_relid);
-                                      indexrelid                                       
----------------------------------------------------------------------------------------
+                                indexrelid                                
+--------------------------------------------------------------------------
  _timescaledb_internal._hyper_1_2_chunk_compressed_ts_hypercore_proxy_idx
- _timescaledb_internal._hyper_1_2_chunk_compressed_location__ts_meta_v2_first_time_idx
+ _timescaledb_internal._hyper_1_2_chunk_compressed_location_idx
  _timescaledb_internal._hyper_1_5_chunk_compressed_ts_hypercore_proxy_idx
- _timescaledb_internal._hyper_1_5_chunk_compressed_location__ts_meta_v2_first_time_idx
+ _timescaledb_internal._hyper_1_5_chunk_compressed_location_idx
  _timescaledb_internal._hyper_1_6_chunk_compressed_ts_hypercore_proxy_idx
- _timescaledb_internal._hyper_1_6_chunk_compressed_location__ts_meta_v2_first_time_idx
+ _timescaledb_internal._hyper_1_6_chunk_compressed_location_idx
 
 select tuple_count from pgstattuple(:'hystable_device_chunk_idx');
  tuple_count 
@@ -374,14 +376,11 @@ inner join pg_am am on (cl.relam = am.oid);
 select indexrelid::regclass
 from pg_index i inner join
 compressed_rels crels on (i.indrelid = crels.compressed_relid);
-                                      indexrelid                                       
----------------------------------------------------------------------------------------
+                                indexrelid                                
+--------------------------------------------------------------------------
  _timescaledb_internal._hyper_3_7_chunk_compressed_ts_hypercore_proxy_idx
- _timescaledb_internal._hyper_3_7_chunk_compressed__ts_meta_v2_first_time__ts_meta_idx
  _timescaledb_internal._hyper_3_8_chunk_compressed_ts_hypercore_proxy_idx
- _timescaledb_internal._hyper_3_8_chunk_compressed__ts_meta_v2_first_time__ts_meta_idx
  _timescaledb_internal._hyper_3_9_chunk_compressed_ts_hypercore_proxy_idx
- _timescaledb_internal._hyper_3_9_chunk_compressed__ts_meta_v2_first_time__ts_meta_idx
 
 -- delete some data to generate garbage
 delete from hystable where temp > 20;

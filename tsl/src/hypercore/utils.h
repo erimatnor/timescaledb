@@ -9,3 +9,5 @@
 
 extern void hypercore_set_am(const RangeVar *rv, const char *amname);
 extern void hypercore_set_compressed_autovacuum_reloption(Oid relid, bool enabled);
+extern void hypercore_drop_replaced_chunk_indexes(Oid relid, bool to_hypercore);
+extern void hypercore_create_missing_chunk_indexes(Oid relid);

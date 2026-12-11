@@ -2,6 +2,9 @@
 -- Please see the included NOTICE for copyright information and
 -- LICENSE-TIMESCALE for a copy of the license.
 
+-- This test is about scans that do not use the sparse btree indexes
+SET timescaledb.enable_hypercore_sparse_btree = false;
+
 -- Avoid chunkwise aggregation to make the test stable
 set timescaledb.enable_chunkwise_aggregation to off;
 

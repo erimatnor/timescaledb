@@ -76,6 +76,7 @@
 #include "ts_catalog/catalog.h"
 #include "ts_catalog/compression_chunk_size.h"
 #include "ts_catalog/compression_settings.h"
+#include "utils.h"
 #include "zonemap.h"
 
 #if PG17_GE
@@ -264,7 +265,7 @@ lazy_build_hypercore_info_cache(Relation rel, bool create_chunk_constraints,
 		/* Creates the compressed chunk relation and also records the
 		 * mapping in the compression settings and updates the chunk
 		 * status. */
-		Oid compressed_relid = create_compress_chunk(chunk, InvalidOid, false, NULL);
+		Oid compressed_relid = create_compress_chunk_ext(chunk, InvalidOid, false, NULL, true);
 
 		if (create_chunk_constraints)
 		{
@@ -3743,11 +3744,14 @@ hypercore_index_build_range_scan(Relation relation, Relation indexRelation, Inde
 			const Var *v = lfirst_node(Var, lc);
 			bool found = false;
 
-			for (int i = 0; i < compress_iinfo.ii_NumIndexAttrs; i++)
+			/*
+			 * Compare with the attribute numbers of the relation, not the
+			 * compressed relation, and include predicate attributes already
+			 * added for an earlier reference to the same column.
+			 */
+			for (int i = 0; i < indexInfo->ii_NumIndexAttrs + icstate.num_non_index_predicates; i++)
 			{
-				AttrNumber attno = compress_iinfo.ii_IndexAttrNumbers[i];
-
-				if (v->varattno == attno)
+				if (v->varattno == indexInfo->ii_IndexAttrNumbers[i])
 				{
 					found = true;
 					break;
@@ -4443,6 +4447,8 @@ convert_to_hypercore_finish(Oid relid)
 void
 hypercore_alter_access_method_begin(Oid relid, bool to_other_am)
 {
+	hypercore_drop_replaced_chunk_indexes(relid, !to_other_am);
+
 	if (to_other_am)
 	{
 		check_guc_setting_compatible_with_scan();
@@ -4482,7 +4488,10 @@ hypercore_alter_access_method_finish(Oid relid, bool to_other_am)
 	}
 
 	/* Finishing the conversion to Hypercore is handled in the
-	 * finish_bulk_insert callback */
+	 * finish_bulk_insert callback. The indexes replaced in
+	 * hypercore_alter_access_method_begin() are created after the data is
+	 * converted. */
+	hypercore_create_missing_chunk_indexes(relid);
 }
 
 /*

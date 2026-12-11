@@ -78,7 +78,7 @@ select chunk from show_chunks('hyperdump') chunk offset 2 limit 1 \gset
  tempf  | double precision         |           |          | generated always as (tempc * 2::double precision + 30::double precision) stored | plain    |              | 
  status | text                     |           |          | 'idle'::text                                                                    | extended |              | 
 Indexes:
-    "_hyper_1_3_chunk_time_device_idx" btree (device, "time" DESC)
+    "_hyper_1_3_chunk_time_device_idx" sparse_btree (device, "time" DESC, "time" DESC)
 Check constraints:
     "constraint_3" CHECK ("time" >= 'Wed Jun 08 17:00:00 2022 PDT'::timestamp with time zone AND "time" < 'Wed Jun 15 17:00:00 2022 PDT'::timestamp with time zone)
 Not-null constraints:
@@ -156,7 +156,7 @@ Child tables: _timescaledb_internal._hyper_1_1_chunk,
  tempf  | double precision         |           |          | generated always as (tempc * 2::double precision + 30::double precision) stored | plain    |              | 
  status | text                     |           |          | 'idle'::text                                                                    | extended |              | 
 Indexes:
-    "_hyper_1_3_chunk_time_device_idx" btree (device, "time" DESC)
+    "_hyper_1_3_chunk_time_device_idx" sparse_btree (device, "time" DESC, "time" DESC)
 Check constraints:
     "constraint_3" CHECK ("time" >= 'Wed Jun 08 17:00:00 2022 PDT'::timestamp with time zone AND "time" < 'Wed Jun 15 17:00:00 2022 PDT'::timestamp with time zone)
 Not-null constraints:
@@ -169,7 +169,6 @@ select * from hyperdump where time < '2022-06-03';
  Append
    ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
    ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
-         Scankey: ("time" < 'Fri Jun 03 00:00:00 2022 PDT'::timestamp with time zone)
          Vectorized Filter: ("time" < 'Fri Jun 03 00:00:00 2022 PDT'::timestamp with time zone)
 
 reindex table hyperdump;
@@ -179,7 +178,6 @@ select * from hyperdump where time < '2022-06-03';
  Append
    ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
    ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
-         Scankey: ("time" < 'Fri Jun 03 00:00:00 2022 PDT'::timestamp with time zone)
          Vectorized Filter: ("time" < 'Fri Jun 03 00:00:00 2022 PDT'::timestamp with time zone)
 
 select format('\! diff -u --label "hypercore original" --label "hypercore restored" %s %s', :'TEST_RESULTS_ORIGINAL', :'TEST_RESULTS_RESTORED') as "DIFF_CMD" \gset

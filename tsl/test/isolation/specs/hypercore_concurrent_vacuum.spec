@@ -3,6 +3,9 @@
 # LICENSE-TIMESCALE for a copy of the license.
 
 setup {
+	-- The test inspects regular btree indexes
+	set timescaledb.enable_hypercore_sparse_btree = false;
+
 	create table metrics (
 		metric_id serial,
 		created_at timestamptz not null,

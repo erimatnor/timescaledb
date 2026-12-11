@@ -930,7 +930,10 @@ compressed_chunk_index_matches(Relation index_relation, IndexInfo *index_info,
 	Form_pg_index index = index_relation->rd_index;
 	Oid compressed_relid = index->indrelid;
 	int num_segmentby_columns = ts_array_length(settings->fd.segmentby);
-	int num_orderby_columns = ts_array_length(settings->fd.orderby);
+	/* The index of the Hypercore format only has the segmentby columns */
+	int num_orderby_columns = compressed_relation_is_hypercore_format(compressed_relid) ?
+								  0 :
+								  ts_array_length(settings->fd.orderby);
 
 	if (index_relation->rd_rel->relam != BTREE_AM_OID || !index->indisvalid || !index->indisready ||
 		!index->indislive || index_info->ii_Expressions != NIL || index_info->ii_Predicate != NIL ||
@@ -1149,6 +1152,38 @@ validate_compressed_chunk_columns(const CompressionSettings *settings, Relation 
 	}
 }
 
+/*
+ * Check if a compressed relation has the Hypercore format, where the batch
+ * row count is the only metadata column.
+ */
+bool
+compressed_relation_is_hypercore_format(Oid compress_relid)
+{
+	Relation rel = table_open(compress_relid, AccessShareLock);
+	TupleDesc desc = RelationGetDescr(rel);
+	bool result = true;
+
+	for (int i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(desc, i);
+		const char *name = NameStr(attr->attname);
+
+		if (!attr->attisdropped &&
+			strncmp(name,
+					COMPRESSION_COLUMN_METADATA_PREFIX,
+					strlen(COMPRESSION_COLUMN_METADATA_PREFIX)) == 0 &&
+			strcmp(name, COMPRESSION_COLUMN_METADATA_COUNT_NAME) != 0)
+		{
+			result = false;
+			break;
+		}
+	}
+
+	table_close(rel, AccessShareLock);
+
+	return result;
+}
+
 static void
 build_column_map(const CompressionSettings *settings, const TupleDesc in_desc,
 				 const TupleDesc out_desc, PerColumn **pcolumns, int16 **pmap,
@@ -1336,7 +1371,9 @@ build_column_map(const CompressionSettings *settings, const TupleDesc in_desc,
 																		last_attr_offset));
 				}
 
-				Ensure(!is_orderby || has_minmax_metadata || has_firstlast_metadata,
+				/* The Hypercore format keeps no metadata in the compressed relation */
+				Ensure(!is_orderby || has_minmax_metadata || has_firstlast_metadata ||
+						   compressed_relation_is_hypercore_format(settings->fd.compress_relid),
 					   "orderby columns must have sparse index metadata");
 
 				*column = (PerColumn){

@@ -35,6 +35,10 @@ extern void ts_chunk_index_create_constraint(Relation htrel, Relation ht_idxrel,
 extern void ts_chunk_index_create_from_adjusted_index_info(int32 hypertable_id,
 														   Relation hypertable_idxrel,
 														   Relation chunkrel, IndexInfo *indexinfo);
+extern TSDLLEXPORT bool ts_chunk_index_use_sparse_btree(Relation chunkrel, Oid hypertable_relid,
+														Relation template_indexrel,
+														const IndexInfo *indexinfo,
+														bool isconstraint, bool as_hypercore);
 extern TSDLLEXPORT void ts_chunk_index_create_all(int32 hypertable_id, Oid hypertable_relid,
 												  int32 chunk_id, Oid chunkrelid, Oid index_tblspc);
 extern TSDLLEXPORT void ts_chunk_index_move_all(Oid chunk_relid, Oid index_tblspc);

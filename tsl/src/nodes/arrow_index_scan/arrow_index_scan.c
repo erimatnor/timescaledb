@@ -344,6 +344,7 @@ arrow_index_scan_explain(CustomScanState *node, List *ancestors, ExplainState *e
 		ts_show_scan_qual(cstate->indexqual_exprs, "Pruning Cond", &node->ss.ps, ancestors, es);
 	}
 
+	ts_show_scan_qual(cstate->segmentby_quals, "Segment Filter", &node->ss.ps, ancestors, es);
 	ts_show_scan_qual(cstate->vectorized_quals_orig,
 					  "Vectorized Filter",
 					  &node->ss.ps,

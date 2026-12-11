@@ -11,6 +11,7 @@
 #include <catalog/indexing.h>
 #include <catalog/namespace.h>
 #include <catalog/objectaddress.h>
+#include <catalog/pg_am.h>
 #include <catalog/pg_constraint.h>
 #include <catalog/pg_depend.h>
 #include <catalog/pg_index.h>
@@ -30,12 +31,16 @@
 #include "compat/compat.h"
 #include "chunk.h"
 #include "chunk_index.h"
+#include "guc.h"
 #include "hypertable.h"
 #include "hypertable_cache.h"
 #include "indexing.h"
 #include "scan_iterator.h"
 #include "scanner.h"
+#include "ts_catalog/array_utils.h"
 #include "ts_catalog/catalog.h"
+#include "ts_catalog/compression_settings.h"
+#include "utils.h"
 
 static Oid chunk_index_create_from_indexinfo(int32 hypertable_id, Relation template_indexrel,
 											 Relation chunkrel, IndexInfo *indexinfo,
@@ -262,6 +267,219 @@ chunk_relation_index_create(Relation htrel, Relation template_indexrel, Relation
 											 constr_flags);
 }
 
+/*
+ * Sparse btree indexes on Hypercore chunks.
+ *
+ * Hypercore chunks keep per-segment metadata in indexes instead of in the
+ * compressed relation. A btree index on a hypertable is therefore created as
+ * a sparse btree index on its Hypercore chunks, when the sparse btree
+ * supports the index definition: a plain (non-unique, non-partial) index on
+ * columns without expressions where all key columns but the last are
+ * segmentby columns and the last one is not. A sparse btree stores the
+ * last column twice, as the maximum and the minimum of each segment.
+ *
+ * Indexes on only segmentby columns stay regular btree indexes, since
+ * Hypercore already indexes them with one entry per segment. Unique indexes
+ * stay regular btree indexes since they enforce a constraint per row.
+ */
+#define SPARSE_BTREE_AM_NAME "sparse_btree"
+
+static Oid
+sparse_btree_am_oid(void)
+{
+	return get_index_am_oid(SPARSE_BTREE_AM_NAME, true);
+}
+
+/*
+ * Check if the chunk index of a hypertable btree index should be a sparse
+ * btree index.
+ *
+ * The attribute numbers of the index info are the chunk's. With
+ * as_hypercore, the chunk is about to be converted to Hypercore and is
+ * treated as such.
+ */
+TSDLLEXPORT bool
+ts_chunk_index_use_sparse_btree(Relation chunkrel, Oid hypertable_relid, Relation template_indexrel,
+								const IndexInfo *indexinfo, bool isconstraint, bool as_hypercore)
+{
+	const Form_pg_index index = template_indexrel->rd_index;
+	const int nkeys = indexinfo->ii_NumIndexKeyAttrs;
+	Oid sbtree_amoid;
+
+	if (!ts_guc_enable_hypercore_sparse_btree)
+	{
+		return false;
+	}
+
+	if (!as_hypercore && !ts_is_hypercore_am(chunkrel->rd_rel->relam))
+	{
+		return false;
+	}
+
+	if (template_indexrel->rd_rel->relam != BTREE_AM_OID || isconstraint || index->indisunique ||
+		index->indisprimary || index->indisexclusion || indexinfo->ii_Expressions != NIL ||
+		indexinfo->ii_Predicate != NIL || indexinfo->ii_NumIndexAttrs != nkeys ||
+		nkeys + 1 > INDEX_MAX_KEYS)
+	{
+		return false;
+	}
+
+	sbtree_amoid = sparse_btree_am_oid();
+
+	if (!OidIsValid(sbtree_amoid))
+	{
+		return false;
+	}
+
+	CompressionSettings *settings = ts_compression_settings_get(RelationGetRelid(chunkrel));
+
+	if (settings == NULL && OidIsValid(hypertable_relid))
+	{
+		settings = ts_compression_settings_get(hypertable_relid);
+	}
+
+	if (settings == NULL)
+	{
+		return false;
+	}
+
+	for (int i = 0; i < nkeys; i++)
+	{
+		const AttrNumber attno = indexinfo->ii_IndexAttrNumbers[i];
+
+		if (attno <= 0)
+		{
+			return false;
+		}
+
+		const Form_pg_attribute attr =
+			TupleDescAttr(RelationGetDescr(chunkrel), AttrNumberGetAttrOffset(attno));
+		const bool is_segmentby =
+			ts_array_is_member(settings->fd.segmentby, NameStr(attr->attname));
+
+		/* Leading columns must be segmentby columns and the last one not */
+		if (is_segmentby != (i < nkeys - 1))
+		{
+			return false;
+		}
+
+		if (!OidIsValid(GetDefaultOpClass(attr->atttypid, sbtree_amoid)))
+		{
+			return false;
+		}
+	}
+
+	return true;
+}
+
+/*
+ * Pick a column name for the index that is not in the list.
+ */
+static char *
+index_colname_choose(List *colnames, const char *base)
+{
+	char buf[NAMEDATALEN];
+
+	for (int i = 1;; i++)
+	{
+		bool found = false;
+		char suffix[12];
+
+		snprintf(suffix, sizeof(suffix), "%d", i);
+		strlcpy(buf, base, NAMEDATALEN - strlen(suffix));
+		strcat(buf, suffix);
+
+		ListCell *lc;
+
+		foreach (lc, colnames)
+		{
+			if (strcmp(lfirst(lc), buf) == 0)
+			{
+				found = true;
+				break;
+			}
+		}
+
+		if (!found)
+		{
+			return pstrdup(buf);
+		}
+	}
+}
+
+/*
+ * Create the sparse btree index of a chunk from a hypertable btree index.
+ *
+ * The sparse btree has the key columns of the btree index with the last one
+ * repeated, using the default sparse btree operator classes and the same
+ * ordering options.
+ */
+static Oid
+chunk_index_create_sparse_btree(Relation template_indexrel, Relation chunkrel, IndexInfo *indexinfo,
+								Oid tablespace, const char *indexname)
+{
+	const int nkeys = indexinfo->ii_NumIndexKeyAttrs;
+	const int natts = nkeys + 1;
+	const Oid sbtree_amoid = sparse_btree_am_oid();
+	IndexInfo *sbinfo = palloc(sizeof(IndexInfo));
+	Oid *classoids = palloc(sizeof(Oid) * natts);
+	Oid *collations = palloc(sizeof(Oid) * natts);
+	int16 *indoptions = palloc(sizeof(int16) * natts);
+	/* Not used before PG17 */
+	Datum *opclass_options pg_attribute_unused() = palloc0(sizeof(Datum) * natts);
+	List *colnames = NIL;
+
+	memcpy(sbinfo, indexinfo, sizeof(IndexInfo));
+	sbinfo->ii_NumIndexAttrs = natts;
+	sbinfo->ii_NumIndexKeyAttrs = natts;
+	sbinfo->ii_IndexAttrNumbers[nkeys] = indexinfo->ii_IndexAttrNumbers[nkeys - 1];
+	sbinfo->ii_Am = sbtree_amoid;
+	sbinfo->ii_Unique = false;
+
+	for (int i = 0; i < natts; i++)
+	{
+		const int src = Min(i, nkeys - 1);
+		const AttrNumber attno = sbinfo->ii_IndexAttrNumbers[i];
+		const Form_pg_attribute attr =
+			TupleDescAttr(RelationGetDescr(chunkrel), AttrNumberGetAttrOffset(attno));
+
+		classoids[i] = GetDefaultOpClass(attr->atttypid, sbtree_amoid);
+		collations[i] = template_indexrel->rd_indcollation[src];
+		indoptions[i] = template_indexrel->rd_indoption[src];
+
+		if (i < nkeys)
+		{
+			colnames = lappend(colnames, pstrdup(NameStr(attr->attname)));
+		}
+		else
+		{
+			colnames = lappend(colnames, index_colname_choose(colnames, NameStr(attr->attname)));
+		}
+	}
+
+	return index_create_compat(chunkrel,
+							   indexname,
+							   InvalidOid,
+							   InvalidOid,
+							   InvalidOid,
+							   InvalidOid,
+							   sbinfo,
+							   colnames,
+							   sbtree_amoid,
+							   tablespace,
+							   collations,
+							   classoids,
+							   opclass_options,
+							   indoptions,
+							   NULL,	  /* stattargets */
+							   (Datum) 0, /* reloptions */
+							   0,		  /* flags */
+							   0,		  /* constr_flags */
+							   false,	  /* allow system table mods */
+							   false,	  /* is internal */
+							   NULL);	  /* constraintId */
+}
+
 static Oid
 chunk_index_create_from_indexinfo(int32 hypertable_id, Relation template_indexrel,
 								  Relation chunkrel, IndexInfo *indexinfo, bool isconstraint,
@@ -335,6 +553,22 @@ chunk_index_create_from_indexinfo(int32 hypertable_id, Relation template_indexre
 	else
 	{
 		tablespace = ts_chunk_index_get_tablespace(hypertable_id, template_indexrel, chunkrel);
+	}
+
+	if (hypertable_id != INVALID_HYPERTABLE_ID &&
+		ts_chunk_index_use_sparse_btree(chunkrel,
+										ts_hypertable_id_to_relid(hypertable_id, true),
+										template_indexrel,
+										indexinfo,
+										isconstraint,
+										false))
+	{
+		ReleaseSysCache(tuple);
+		return chunk_index_create_sparse_btree(template_indexrel,
+											   chunkrel,
+											   indexinfo,
+											   tablespace,
+											   indexname);
 	}
 
 	/* assign flags for index creation and constraint creation */

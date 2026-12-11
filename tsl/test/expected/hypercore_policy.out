@@ -118,9 +118,11 @@ where time = '2022-06-01 10:14' and device = 1;
 explain (costs off)
 select * from readings where time = '2022-06-01 10:14' and device = 1;
 --- QUERY PLAN ---
- Index Scan using _hyper_1_1_chunk_readings_device_idx on _hyper_1_1_chunk
-   Index Cond: (device = 1)
-   Filter: ("time" = 'Wed Jun 01 10:14:00 2022 PDT'::timestamp with time zone)
+ Custom Scan (ArrowIndexScan) on _hyper_1_1_chunk
+   Index: _hyper_1_1_chunk_readings_time_idx
+   Pruning Cond: ("time" = 'Wed Jun 01 10:14:00 2022 PDT'::timestamp with time zone)
+   Segment Filter: (device = 1)
+   Vectorized Filter: ("time" = 'Wed Jun 01 10:14:00 2022 PDT'::timestamp with time zone)
 
 select * from readings where time = '2022-06-01 10:14' and device = 1;
              time             | device | temp 

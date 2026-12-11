@@ -9,6 +9,7 @@
 #include <catalog/index.h>
 #include <catalog/indexing.h>
 #include <catalog/namespace.h>
+#include <catalog/pg_am.h>
 #include <catalog/pg_inherits.h>
 #include <catalog/pg_tablespace.h>
 #include <commands/defrem.h>
@@ -662,6 +663,66 @@ ts_indexing_build_index_info_as_owner(Relation indexrel)
 }
 
 /* Returns true if the indexes are equivalent */
+/*
+ * Check if a sparse btree index is the sparse version of a btree index.
+ *
+ * The sparse btree has the key columns of the btree with the last one
+ * repeated, and the same ordering options. Only plain btree indexes on
+ * columns have a sparse version. The attribute map maps the attributes of
+ * the relation of the first index given to ts_indexing_compare() to those of
+ * the second one, so it is reversed when the sparse btree was the second.
+ */
+static bool
+sparse_btree_matches_btree(Relation sbtree_rel, const IndexInfo *sbtree_info, Relation btree_rel,
+						   const IndexInfo *btree_info, const AttrMap *attmap,
+						   bool sbtree_is_second)
+{
+	const int nkeys = btree_info->ii_NumIndexKeyAttrs;
+
+	if (btree_rel->rd_rel->relam != BTREE_AM_OID || btree_rel->rd_index->indisunique ||
+		btree_info->ii_Expressions != NIL || btree_info->ii_Predicate != NIL ||
+		sbtree_info->ii_Expressions != NIL || sbtree_info->ii_Predicate != NIL ||
+		btree_info->ii_NumIndexAttrs != nkeys || sbtree_info->ii_NumIndexKeyAttrs != nkeys + 1 ||
+		sbtree_info->ii_NumIndexAttrs != nkeys + 1)
+	{
+		return false;
+	}
+
+	for (int i = 0; i <= nkeys; i++)
+	{
+		const int bi = Min(i, nkeys - 1);
+		AttrNumber sb_attno = sbtree_info->ii_IndexAttrNumbers[i];
+		AttrNumber bt_attno = btree_info->ii_IndexAttrNumbers[bi];
+
+		if (sb_attno <= 0 || bt_attno <= 0)
+		{
+			return false;
+		}
+
+		/* The map gives the attribute of the first relation for each
+		 * attribute of the second one */
+		if (sbtree_is_second)
+		{
+			if (sb_attno > attmap->maplen || attmap->attnums[sb_attno - 1] != bt_attno)
+			{
+				return false;
+			}
+		}
+		else if (bt_attno > attmap->maplen || attmap->attnums[bt_attno - 1] != sb_attno)
+		{
+			return false;
+		}
+
+		if (sbtree_rel->rd_indoption[i] != btree_rel->rd_indoption[bi] ||
+			sbtree_rel->rd_indcollation[i] != btree_rel->rd_indcollation[bi])
+		{
+			return false;
+		}
+	}
+
+	return true;
+}
+
 bool
 ts_indexing_compare(Oid index1, Oid index2)
 {
@@ -683,14 +744,38 @@ ts_indexing_compare(Oid index1, Oid index2)
 	IndexInfo *info2 = ts_indexing_build_index_info_as_owner(indexrel2);
 
 	AttrMap *attmap = build_attrmap_by_name(RelationGetDescr(rel1), RelationGetDescr(rel2), false);
+	bool result;
+	const Oid sbtree_amoid = get_index_am_oid("sparse_btree", true);
 
-	bool result = CompareIndexInfo(info1,
-								   info2,
-								   indexrel1->rd_indcollation,
-								   indexrel2->rd_indcollation,
-								   indexrel1->rd_opfamily,
-								   indexrel2->rd_opfamily,
-								   attmap);
+	if (OidIsValid(sbtree_amoid) && indexrel1->rd_rel->relam != indexrel2->rd_rel->relam &&
+		(indexrel1->rd_rel->relam == sbtree_amoid || indexrel2->rd_rel->relam == sbtree_amoid))
+	{
+		/* A sparse btree index on a Hypercore chunk stands in for the btree
+		 * index of the hypertable */
+		if (indexrel1->rd_rel->relam == sbtree_amoid)
+		{
+			result = sparse_btree_matches_btree(indexrel1, info1, indexrel2, info2, attmap, false);
+		}
+		else
+		{
+			result = sparse_btree_matches_btree(indexrel2, info2, indexrel1, info1, attmap, true);
+		}
+
+		index_close(indexrel1, NoLock);
+		index_close(indexrel2, NoLock);
+		table_close(rel1, NoLock);
+		table_close(rel2, NoLock);
+
+		return result;
+	}
+
+	result = CompareIndexInfo(info1,
+							  info2,
+							  indexrel1->rd_indcollation,
+							  indexrel2->rd_indcollation,
+							  indexrel1->rd_opfamily,
+							  indexrel2->rd_opfamily,
+							  attmap);
 
 	if (result)
 	{

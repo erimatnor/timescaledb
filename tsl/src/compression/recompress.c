@@ -416,6 +416,13 @@ compress_chunk_populate_recompress_ctx(CompressionSettings *settings,
 										  position,
 										  &first_attno,
 										  &last_attno);
+
+		/* No metadata in the Hypercore format of the compressed relation */
+		if (first_attno == InvalidAttrNumber || last_attno == InvalidAttrNumber)
+		{
+			continue;
+		}
+
 		AttrNumber key1 = index_rel->rd_index->indkey.values[base];
 		AttrNumber key2 = index_rel->rd_index->indkey.values[base + 1];
 		if (key1 == first_attno && key2 == last_attno)
@@ -509,6 +516,21 @@ recompress_chunk_segmentwise_rewrite(Chunk *uncompressed_chunk, bool fullrecompr
 	 */
 	Ensure(settings->fd.orderby, "empty order by, cannot recompress segmentwise");
 
+	/*
+	 * The Hypercore format of the compressed relation has no orderby
+	 * metadata to find the batches that overlap the new rows, so all batches
+	 * of a segment are recompressed. The index on the compressed relation
+	 * only has the segmentby columns, and there is none without segmentby
+	 * columns, in which case the whole chunk is one segment read with a
+	 * table scan.
+	 */
+	const bool hypercore_format =
+		compressed_relation_is_hypercore_format(settings->fd.compress_relid);
+	if (hypercore_format)
+	{
+		fullrecompress = true;
+	}
+
 	ereport(DEBUG1,
 			(errmsg("acquiring locks for recompression: \"%s.%s\"",
 					ts_chunk_get_schema_name(uncompressed_chunk),
@@ -579,7 +601,9 @@ recompress_chunk_segmentwise_rewrite(Chunk *uncompressed_chunk, bool fullrecompr
 
 	BulkWriter writer = bulk_writer_build(compressed_chunk_rel, 0);
 	Oid index_oid = get_compressed_chunk_index(writer.indexstate, settings);
-	if (!OidIsValid(index_oid))
+	const bool use_table_scan =
+		!OidIsValid(index_oid) && hypercore_format && ts_array_length(settings->fd.segmentby) == 0;
+	if (!OidIsValid(index_oid) && !use_table_scan)
 	{
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -591,13 +615,16 @@ recompress_chunk_segmentwise_rewrite(Chunk *uncompressed_chunk, bool fullrecompr
 	/* For chunks with no segmentby settings, we can still do segmentwise recompression
 	 * The entire chunk is treated as a single segment
 	 */
-	elog(ts_guc_debug_compression_path_info ? INFO : DEBUG1,
-		 "Using index \"%s\" for recompression",
-		 get_rel_name(index_oid));
+	if (OidIsValid(index_oid))
+	{
+		elog(ts_guc_debug_compression_path_info ? INFO : DEBUG1,
+			 "Using index \"%s\" for recompression",
+			 get_rel_name(index_oid));
+	}
 
 	LOCKMODE index_lockmode =
 		ts_guc_enable_exclusive_locking_recompression ? ExclusiveLock : RowExclusiveLock;
-	Relation index_rel = index_open(index_oid, index_lockmode);
+	Relation index_rel = use_table_scan ? NULL : index_open(index_oid, index_lockmode);
 	ereport(DEBUG1,
 			(errmsg("locks acquired for recompression: \"%s.%s\"",
 					ts_chunk_get_schema_name(uncompressed_chunk),
@@ -650,12 +677,22 @@ recompress_chunk_segmentwise_rewrite(Chunk *uncompressed_chunk, bool fullrecompr
 	bool *isnulls = palloc(sizeof(bool) * recompress_ctx->n_keys);
 
 	HeapTuple compressed_tuple;
-	IndexScanDesc index_scan = index_beginscan_compat(compressed_chunk_rel,
-													  index_rel,
-													  snapshot,
-													  NULL,
-													  recompress_ctx->num_segmentby,
-													  0);
+	IndexScanDesc index_scan = NULL;
+	TableScanDesc table_scan = NULL;
+
+	if (use_table_scan)
+	{
+		table_scan = table_beginscan(compressed_chunk_rel, snapshot, 0, NULL);
+	}
+	else
+	{
+		index_scan = index_beginscan_compat(compressed_chunk_rel,
+											index_rel,
+											snapshot,
+											NULL,
+											recompress_ctx->num_segmentby,
+											0);
+	}
 
 	bool found_tuple = fetch_uncompressed_chunk_into_tuplesort(input_tuplesortstate,
 															   uncompressed_chunk_rel,
@@ -708,11 +745,18 @@ recompress_chunk_segmentwise_rewrite(Chunk *uncompressed_chunk, bool fullrecompr
 									recompress_ctx->key_byval,
 									recompress_ctx->key_typlen);
 		}
-		index_rescan(index_scan,
-					 recompress_ctx->index_scankeys,
-					 recompress_ctx->num_segmentby,
-					 NULL,
-					 0);
+		if (use_table_scan)
+		{
+			table_rescan(table_scan, NULL);
+		}
+		else
+		{
+			index_rescan(index_scan,
+						 recompress_ctx->index_scankeys,
+						 recompress_ctx->num_segmentby,
+						 NULL,
+						 0);
+		}
 
 		bool done_with_segment = false;
 		bool tuples_for_recompression = false;
@@ -725,7 +769,9 @@ recompress_chunk_segmentwise_rewrite(Chunk *uncompressed_chunk, bool fullrecompr
 			result = Tuple_match;
 		}
 
-		while (index_getnext_slot(index_scan, ForwardScanDirection, compressed_slot))
+		while (use_table_scan ?
+				   table_scan_getnextslot(table_scan, ForwardScanDirection, compressed_slot) :
+				   index_getnext_slot(index_scan, ForwardScanDirection, compressed_slot))
 		{
 			/* Check if the uncompressed tuple is before, inside, or after the compressed batch */
 			if (!fullrecompress)
@@ -916,9 +962,19 @@ finish:
 	bulk_writer_close(&writer);
 	ExecDropSingleTupleTableSlot(uncompressed_slot);
 	ExecDropSingleTupleTableSlot(compressed_slot);
-	index_endscan(index_scan);
+	if (use_table_scan)
+	{
+		table_endscan(table_scan);
+	}
+	else
+	{
+		index_endscan(index_scan);
+	}
 	UnregisterSnapshot(snapshot);
-	index_close(index_rel, NoLock);
+	if (index_rel != NULL)
+	{
+		index_close(index_rel, NoLock);
+	}
 	row_decompressor_close(&decompressor);
 
 	tuplesort_end(input_tuplesortstate);
@@ -2230,8 +2286,15 @@ create_orderby_scankeys(CompressionSettings *settings, Relation index_rel,
 		AttrNumber second_attno = upper_attno;
 		StrategyNumber second_strategy = BTGreaterEqualStrategyNumber;
 
-		Assert(first_attno != InvalidAttrNumber);
-		Assert(second_attno != InvalidAttrNumber);
+		/*
+		 * The Hypercore format of the compressed relation has no metadata.
+		 * Recompression then recompresses whole segments, which does not use
+		 * these scan keys.
+		 */
+		if (first_attno == InvalidAttrNumber || second_attno == InvalidAttrNumber)
+		{
+			continue;
+		}
 
 		bool is_desc = ts_array_get_element_bool(settings->fd.orderby_desc, position);
 

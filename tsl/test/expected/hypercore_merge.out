@@ -165,8 +165,8 @@ $$, :'hypertable'));
                                                explain_analyze_anonymize                                               
 -----------------------------------------------------------------------------------------------------------------------
  Custom Scan (ModifyHypertable) (actual rows=N loops=N)
-   Batches scanned: 2
-   Batches filtered after decompression: 2
+   Batches scanned: 96
+   Batches filtered after decompression: 96
    ->  Merge on readings ht (actual rows=N loops=N)
          Merge on readings ht_1
          Merge on _hyper_I_N_chunk ht_2

@@ -147,21 +147,25 @@ drop index _timescaledb_internal.invalid_index;
 \set ON_ERROR_STOP 1
 -- Index added on location
 SELECT * FROM test.show_indexes(:'chunk') ORDER BY "Index"::text;
-                            Index                             |  Columns   | Expr | Unique | Primary | Exclusion | Tablespace 
---------------------------------------------------------------+------------+------+--------+---------+-----------+------------
- _timescaledb_internal."1_readings_time_key"                  | {time}     |      | t      | f       | f         | 
- _timescaledb_internal._hyper_1_1_chunk_readings_location_idx | {location} |      | f      | f       | f         | 
+                            Index                             |       Columns        | Expr | Unique | Primary | Exclusion | Tablespace 
+--------------------------------------------------------------+----------------------+------+--------+---------+-----------+------------
+ _timescaledb_internal."1_readings_time_key"                  | {time}               |      | t      | f       | f         | 
+ _timescaledb_internal._hyper_1_1_chunk_readings_location_idx | {location,location1} |      | f      | f       | f         | 
 
 -- Query by location should be an index scan
 EXPLAIN (verbose, costs off)
 SELECT count(*) FROM :chunk
 WHERE location = 1;
 --- QUERY PLAN ---
- Aggregate
+ Finalize Aggregate
    Output: count(*)
-   ->  Index Only Scan using _hyper_1_1_chunk_readings_location_idx on _timescaledb_internal._hyper_1_1_chunk
-         Output: location
-         Index Cond: (_hyper_1_1_chunk.location = 1)
+   ->  Custom Scan (VectorAgg)
+         Output: (PARTIAL count(*))
+         Grouping Policy: all compressed batches
+         ->  Custom Scan (ArrowIndexScan) on _timescaledb_internal._hyper_1_1_chunk
+               Index: _hyper_1_1_chunk_readings_location_idx
+               Pruning Cond: (_hyper_1_1_chunk.location = 1)
+               Vectorized Filter: (_hyper_1_1_chunk.location = 1)
 
 -- Count by location should be the same as non-index scan before
 -- compression above
@@ -245,7 +249,9 @@ SELECT time, location, device, temp, humidity, jdata FROM :chunk WHERE location 
  Limit
    ->  Sort
          Sort Key: "time", device
-         ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+         ->  Custom Scan (ArrowIndexScan) on _hyper_1_1_chunk
+               Index: _hyper_1_1_chunk_readings_location_idx
+               Pruning Cond: (location < 4)
                Vectorized Filter: (location < 4)
 
 SELECT time, location, device, temp, humidity, jdata FROM :chunk WHERE location < 4 ORDER BY time, device LIMIT 5;
@@ -266,8 +272,10 @@ SELECT time, location, device, temp, humidity, jdata FROM :chunk WHERE location 
  Limit
    ->  Sort
          Sort Key: "time", device
-         ->  Index Scan using _hyper_1_1_chunk_readings_location_idx on _hyper_1_1_chunk
-               Index Cond: (location < 4)
+         ->  Custom Scan (ArrowIndexScan) on _hyper_1_1_chunk
+               Index: _hyper_1_1_chunk_readings_location_idx
+               Pruning Cond: (location < 4)
+               Vectorized Filter: (location < 4)
 
 SELECT time, location, device, temp, humidity, jdata FROM :chunk WHERE location < 4 ORDER BY time, device LIMIT 5;
              time             | location | device | temp |     humidity     |      jdata       
@@ -304,22 +312,22 @@ SELECT time, location, device, temp, humidity, jdata FROM :chunk ORDER BY locati
 SELECT time, location, device, temp, humidity, jdata FROM :chunk ORDER BY location ASC LIMIT 5;
              time             | location | device | temp |     humidity     |      jdata       
 ------------------------------+----------+--------+------+------------------+------------------
- Wed Jun 01 00:55:00 2022 PDT |        1 |      1 | 18.1 | 93.2399098726618 | {"a": 1, "b": 2}
- Wed Jun 01 12:45:00 2022 PDT |        1 |      1 | 13.2 | 86.7500491115748 | {"a": 1, "b": 2}
  Wed Jun 01 13:40:00 2022 PDT |        1 |      4 | 12.8 | 37.4106484592863 | {"a": 1, "b": 2}
+ Wed Jun 01 04:55:00 2022 PDT |        1 |      7 | 23.9 | 26.4954569647526 | {"a": 1, "b": 2}
  Wed Jun 01 09:45:00 2022 PDT |        1 |      5 | 18.1 |  68.209387888428 | {"a": 1, "b": 2}
  Wed Jun 01 12:50:00 2022 PDT |        1 |      5 | 25.2 | 62.5889874488792 | {"a": 1, "b": 2}
+ Wed Jun 01 01:30:00 2022 PDT |        1 |     14 | 38.7 |   98.61269058634 | {"a": 1, "b": 2}
 
 -- Show with transparent decompression
 SET timescaledb.enable_transparent_decompression TO 'hypercore';
 SELECT time, location, device, temp, humidity, jdata FROM :chunk ORDER BY location ASC LIMIT 5;
              time             | location | device | temp |     humidity     |      jdata       
 ------------------------------+----------+--------+------+------------------+------------------
- Wed Jun 01 00:55:00 2022 PDT |        1 |      1 | 18.1 | 93.2399098726618 | {"a": 1, "b": 2}
- Wed Jun 01 12:45:00 2022 PDT |        1 |      1 | 13.2 | 86.7500491115748 | {"a": 1, "b": 2}
  Wed Jun 01 13:40:00 2022 PDT |        1 |      4 | 12.8 | 37.4106484592863 | {"a": 1, "b": 2}
+ Wed Jun 01 04:55:00 2022 PDT |        1 |      7 | 23.9 | 26.4954569647526 | {"a": 1, "b": 2}
  Wed Jun 01 09:45:00 2022 PDT |        1 |      5 | 18.1 |  68.209387888428 | {"a": 1, "b": 2}
  Wed Jun 01 12:50:00 2022 PDT |        1 |      5 | 25.2 | 62.5889874488792 | {"a": 1, "b": 2}
+ Wed Jun 01 01:30:00 2022 PDT |        1 |     14 | 38.7 |   98.61269058634 | {"a": 1, "b": 2}
 
 SET timescaledb.enable_transparent_decompression TO false;
 -- We should be able to change it back to heap.
@@ -648,6 +656,7 @@ select _timescaledb_debug.is_compressed_tid(ctid), * from recompress order by ti
 -- Add a segmentby key to test segmentwise recompression
 -- Insert another value to compress that goes into same segment
 alter table :unique_chunk set access method heap;
+NOTICE:  timescaledb.enable_delete_after_compression is deprecated and will be removed in a future version. Please use timescaledb.compress_truncate_behaviour instead.
 alter table recompress set (timescaledb.compress_orderby='time', timescaledb.compress_segmentby='value');
 NOTICE:  updated compression settings will only apply to future compressions
 alter table :unique_chunk set access method hypercore;
