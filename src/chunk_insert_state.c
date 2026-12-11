@@ -545,9 +545,13 @@ ts_chunk_insert_state_create(Oid chunk_relid, const ChunkTupleRouting *ctr)
 		 * statement-level triggers are fired. However, row-level triggers
 		 * of any affected child tables will be fired.
 		 * During chunk creation we only copy ROW trigger to chunks so
-		 * statement triggers should not exist on chunks.
+		 * statement triggers should not exist on chunks, unless created
+		 * directly on the chunk. When inserting directly into the chunk,
+		 * the chunk is the target of the statement, so the executor fires
+		 * its statement-level triggers.
 		 */
-		if (tg->trig_insert_after_statement || tg->trig_insert_before_statement)
+		if (!ctr->single_chunk_insert &&
+			(tg->trig_insert_after_statement || tg->trig_insert_before_statement))
 		{
 			elog(ERROR, "statement trigger on chunk table not supported");
 		}

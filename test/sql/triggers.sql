@@ -473,3 +473,32 @@ INSERT INTO fk_check_misuse VALUES (1);
 \set ON_ERROR_STOP 1
 
 DROP TABLE fk_check_misuse;
+
+-- Statement triggers created directly on a chunk fire when inserting
+-- directly into the chunk. Inserting through the hypertable fails
+-- since statement triggers on chunks are not supported in that case.
+CREATE TABLE chunk_stmt_trigger(time timestamptz NOT NULL, value int);
+SELECT table_name FROM create_hypertable('chunk_stmt_trigger', 'time');
+INSERT INTO chunk_stmt_trigger VALUES ('2024-01-01', 1);
+SELECT ch AS chunk FROM show_chunks('chunk_stmt_trigger') ch \gset
+
+CREATE FUNCTION chunk_stmt_trigger_notice() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE NOTICE '% statement trigger on chunk', TG_WHEN;
+    RETURN NULL;
+END
+$$;
+
+CREATE TRIGGER chunk_stmt_before BEFORE INSERT ON :chunk
+    FOR EACH STATEMENT EXECUTE FUNCTION chunk_stmt_trigger_notice();
+CREATE TRIGGER chunk_stmt_after AFTER INSERT ON :chunk
+    FOR EACH STATEMENT EXECUTE FUNCTION chunk_stmt_trigger_notice();
+
+INSERT INTO :chunk VALUES ('2024-01-01 01:00', 2);
+\set ON_ERROR_STOP 0
+INSERT INTO chunk_stmt_trigger VALUES ('2024-01-01 02:00', 3);
+\set ON_ERROR_STOP 1
+SELECT * FROM chunk_stmt_trigger ORDER BY time;
+
+DROP TABLE chunk_stmt_trigger;
+DROP FUNCTION chunk_stmt_trigger_notice();
