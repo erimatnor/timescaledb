@@ -269,6 +269,15 @@ ts_chunk_tuple_routing_decompress_for_insert(ChunkTupleRouting *ctr, ChunkInsert
 {
 	EState *estate = ctr->estate;
 
+	/*
+	 * Hypercore chunks enforce unique constraints in their indexes, also for
+	 * compressed rows, so there is nothing to decompress.
+	 */
+	if (cis->use_tam)
+	{
+		return;
+	}
+
 	if (!cis->chunk_compressed || (cis->cached_decompression_state &&
 								   !cis->cached_decompression_state->has_primary_or_unique_index))
 	{

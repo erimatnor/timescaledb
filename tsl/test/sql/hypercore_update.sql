@@ -96,9 +96,12 @@ order by metric_id;
 
 -- Update a table and return values. This is just to check that the
 -- updated values are returned properly and not corrupted.
-update :hypertable set location_id = 99
-where (created_at, metric_id) in (select created_at, metric_id from to_update)
-returning _timescaledb_debug.is_compressed_tid(ctid), *;
+with updated as (
+    update :hypertable set location_id = 99
+    where (created_at, metric_id) in (select created_at, metric_id from to_update)
+    returning _timescaledb_debug.is_compressed_tid(ctid), *
+)
+select * from updated order by metric_id;
 
 -- Test update of a segment-by column directly on the chunk. This
 -- should fail for compressed rows even for segment-by columns.

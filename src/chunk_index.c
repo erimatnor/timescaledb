@@ -291,42 +291,30 @@ sparse_btree_am_oid(void)
 }
 
 /*
- * Check if the chunk index of a hypertable btree index should be a sparse
- * btree index.
+ * Get the order of the columns of the sparse btree index for a btree index:
+ * order[i] is the btree key column of sparse btree column i. Returns false
+ * if a sparse btree cannot replace the btree index.
  *
- * The attribute numbers of the index info are the chunk's. With
- * as_hypercore, the chunk is about to be converted to Hypercore and is
- * treated as such.
+ * The leading columns of a sparse btree must be segmentby columns and the
+ * last one must not. For a regular index, the columns must already be in
+ * that order, since the order of the columns gives the order of the index.
+ * For a unique index, only the set of columns matters, so the segmentby
+ * columns are moved first.
  */
-TSDLLEXPORT bool
-ts_chunk_index_use_sparse_btree(Relation chunkrel, Oid hypertable_relid, Relation template_indexrel,
-								const IndexInfo *indexinfo, bool isconstraint, bool as_hypercore)
+static bool
+chunk_index_sparse_btree_order(Relation chunkrel, Oid hypertable_relid, Relation template_indexrel,
+							   const IndexInfo *indexinfo, int *order)
 {
 	const Form_pg_index index = template_indexrel->rd_index;
 	const int nkeys = indexinfo->ii_NumIndexKeyAttrs;
-	Oid sbtree_amoid;
+	const Oid sbtree_amoid = sparse_btree_am_oid();
+	int nsegmentby = 0;
+	int value_col = -1;
 
-	if (!ts_guc_enable_hypercore_sparse_btree)
-	{
-		return false;
-	}
-
-	if (!as_hypercore && !ts_is_hypercore_am(chunkrel->rd_rel->relam))
-	{
-		return false;
-	}
-
-	if (template_indexrel->rd_rel->relam != BTREE_AM_OID || isconstraint || index->indisunique ||
-		index->indisprimary || index->indisexclusion || indexinfo->ii_Expressions != NIL ||
+	if (template_indexrel->rd_rel->relam != BTREE_AM_OID || index->indisexclusion ||
+		!index->indimmediate || index->indnullsnotdistinct || indexinfo->ii_Expressions != NIL ||
 		indexinfo->ii_Predicate != NIL || indexinfo->ii_NumIndexAttrs != nkeys ||
-		nkeys + 1 > INDEX_MAX_KEYS)
-	{
-		return false;
-	}
-
-	sbtree_amoid = sparse_btree_am_oid();
-
-	if (!OidIsValid(sbtree_amoid))
+		nkeys + 1 > INDEX_MAX_KEYS || !OidIsValid(sbtree_amoid))
 	{
 		return false;
 	}
@@ -357,19 +345,77 @@ ts_chunk_index_use_sparse_btree(Relation chunkrel, Oid hypertable_relid, Relatio
 		const bool is_segmentby =
 			ts_array_is_member(settings->fd.segmentby, NameStr(attr->attname));
 
-		/* Leading columns must be segmentby columns and the last one not */
-		if (is_segmentby != (i < nkeys - 1))
-		{
-			return false;
-		}
-
 		if (!OidIsValid(GetDefaultOpClass(attr->atttypid, sbtree_amoid)))
 		{
 			return false;
 		}
+
+		if (is_segmentby)
+		{
+			/* A regular index must have the segmentby columns first */
+			if (value_col >= 0 && !index->indisunique)
+			{
+				return false;
+			}
+
+			order[nsegmentby++] = i;
+		}
+		else if (value_col >= 0)
+		{
+			/* Only one column can be other than segmentby */
+			return false;
+		}
+		else
+		{
+			value_col = i;
+		}
 	}
 
+	if (value_col < 0)
+	{
+		/* An index on segmentby columns only is best as a btree */
+		return false;
+	}
+
+	order[nsegmentby] = value_col;
 	return true;
+}
+
+/*
+ * Check if the chunk index of a hypertable btree index should be a sparse
+ * btree index.
+ *
+ * The attribute numbers of the index info are the chunk's. With
+ * as_hypercore, the chunk is about to be converted to Hypercore and is
+ * treated as such.
+ */
+TSDLLEXPORT bool
+ts_chunk_index_use_sparse_btree(Relation chunkrel, Oid hypertable_relid, Relation template_indexrel,
+								const IndexInfo *indexinfo, bool isconstraint, bool as_hypercore)
+{
+	int order[INDEX_MAX_KEYS];
+
+	if (!ts_guc_enable_hypercore_sparse_btree)
+	{
+		return false;
+	}
+
+	if (!as_hypercore && !ts_is_hypercore_am(chunkrel->rd_rel->relam))
+	{
+		return false;
+	}
+
+	/* A constraint index on a chunk backs a unique or primary key constraint */
+	if (isconstraint && !template_indexrel->rd_index->indisunique)
+	{
+		return false;
+	}
+
+	return chunk_index_sparse_btree_order(chunkrel,
+										  hypertable_relid,
+										  template_indexrel,
+										  indexinfo,
+										  order);
 }
 
 /*
@@ -410,13 +456,18 @@ index_colname_choose(List *colnames, const char *base)
 /*
  * Create the sparse btree index of a chunk from a hypertable btree index.
  *
- * The sparse btree has the key columns of the btree index with the last one
- * repeated, using the default sparse btree operator classes and the same
- * ordering options.
+ * The sparse btree has the key columns of the btree index, with the
+ * segmentby columns first, and the last one repeated. It uses the default
+ * sparse btree operator classes and the same ordering options.
+ *
+ * For a constraint index, the constraint lists the columns in the order of
+ * the hypertable's constraint, without the repeated column, so that the
+ * definition of the constraint is the same as on the hypertable.
  */
 static Oid
-chunk_index_create_sparse_btree(Relation template_indexrel, Relation chunkrel, IndexInfo *indexinfo,
-								Oid tablespace, const char *indexname)
+chunk_index_create_sparse_btree(Oid hypertable_relid, Relation template_indexrel, Relation chunkrel,
+								IndexInfo *indexinfo, bool isconstraint, Oid tablespace,
+								const char *indexname, uint16 constr_flags)
 {
 	const int nkeys = indexinfo->ii_NumIndexKeyAttrs;
 	const int natts = nkeys + 1;
@@ -428,17 +479,35 @@ chunk_index_create_sparse_btree(Relation template_indexrel, Relation chunkrel, I
 	/* Not used before PG17 */
 	Datum *opclass_options pg_attribute_unused() = palloc0(sizeof(Datum) * natts);
 	List *colnames = NIL;
+	int order[INDEX_MAX_KEYS];
 
+	if (!chunk_index_sparse_btree_order(chunkrel,
+										hypertable_relid,
+										template_indexrel,
+										indexinfo,
+										order))
+	{
+		elog(ERROR,
+			 "index \"%s\" cannot be a sparse btree index",
+			 RelationGetRelationName(template_indexrel));
+	}
+
+	order[nkeys] = order[nkeys - 1];
 	memcpy(sbinfo, indexinfo, sizeof(IndexInfo));
 	sbinfo->ii_NumIndexAttrs = natts;
 	sbinfo->ii_NumIndexKeyAttrs = natts;
-	sbinfo->ii_IndexAttrNumbers[nkeys] = indexinfo->ii_IndexAttrNumbers[nkeys - 1];
-	sbinfo->ii_Am = sbtree_amoid;
-	sbinfo->ii_Unique = false;
 
 	for (int i = 0; i < natts; i++)
 	{
-		const int src = Min(i, nkeys - 1);
+		sbinfo->ii_IndexAttrNumbers[i] = indexinfo->ii_IndexAttrNumbers[order[i]];
+	}
+
+	sbinfo->ii_Am = sbtree_amoid;
+	sbinfo->ii_Unique = template_indexrel->rd_index->indisunique;
+
+	for (int i = 0; i < natts; i++)
+	{
+		const int src = order[i];
 		const AttrNumber attno = sbinfo->ii_IndexAttrNumbers[i];
 		const Form_pg_attribute attr =
 			TupleDescAttr(RelationGetDescr(chunkrel), AttrNumberGetAttrOffset(attno));
@@ -457,27 +526,51 @@ chunk_index_create_sparse_btree(Relation template_indexrel, Relation chunkrel, I
 		}
 	}
 
-	return index_create_compat(chunkrel,
-							   indexname,
-							   InvalidOid,
-							   InvalidOid,
-							   InvalidOid,
-							   InvalidOid,
-							   sbinfo,
-							   colnames,
-							   sbtree_amoid,
-							   tablespace,
-							   collations,
-							   classoids,
-							   opclass_options,
-							   indoptions,
-							   NULL,	  /* stattargets */
-							   (Datum) 0, /* reloptions */
-							   0,		  /* flags */
-							   0,		  /* constr_flags */
-							   false,	  /* allow system table mods */
-							   false,	  /* is internal */
-							   NULL);	  /* constraintId */
+	const Oid indexoid = index_create_compat(chunkrel,
+											 indexname,
+											 InvalidOid,
+											 InvalidOid,
+											 InvalidOid,
+											 InvalidOid,
+											 sbinfo,
+											 colnames,
+											 sbtree_amoid,
+											 tablespace,
+											 collations,
+											 classoids,
+											 opclass_options,
+											 indoptions,
+											 NULL,		/* stattargets */
+											 (Datum) 0, /* reloptions */
+											 0,			/* flags */
+											 0,			/* constr_flags */
+											 false,		/* allow system table mods */
+											 false,		/* is internal */
+											 NULL);		/* constraintId */
+
+	if (isconstraint)
+	{
+		const bool isprimary = template_indexrel->rd_index->indisprimary;
+
+		constr_flags |= INDEX_CONSTR_CREATE_REMOVE_OLD_DEPS;
+
+		if (isprimary)
+		{
+			constr_flags |= INDEX_CONSTR_CREATE_MARK_AS_PRIMARY | INDEX_CONSTR_CREATE_UPDATE_INDEX;
+		}
+
+		index_constraint_create(chunkrel,
+								indexoid,
+								InvalidOid,
+								indexinfo,
+								indexname,
+								isprimary ? CONSTRAINT_PRIMARY : CONSTRAINT_UNIQUE,
+								constr_flags,
+								false,
+								false);
+	}
+
+	return indexoid;
 }
 
 static Oid
@@ -555,20 +648,26 @@ chunk_index_create_from_indexinfo(int32 hypertable_id, Relation template_indexre
 		tablespace = ts_chunk_index_get_tablespace(hypertable_id, template_indexrel, chunkrel);
 	}
 
-	if (hypertable_id != INVALID_HYPERTABLE_ID &&
-		ts_chunk_index_use_sparse_btree(chunkrel,
-										ts_hypertable_id_to_relid(hypertable_id, true),
-										template_indexrel,
-										indexinfo,
-										isconstraint,
-										false))
+	const Oid hypertable_relid = hypertable_id != INVALID_HYPERTABLE_ID ?
+									 ts_hypertable_id_to_relid(hypertable_id, true) :
+									 InvalidOid;
+
+	if (OidIsValid(hypertable_relid) && ts_chunk_index_use_sparse_btree(chunkrel,
+																		hypertable_relid,
+																		template_indexrel,
+																		indexinfo,
+																		isconstraint,
+																		false))
 	{
 		ReleaseSysCache(tuple);
-		return chunk_index_create_sparse_btree(template_indexrel,
+		return chunk_index_create_sparse_btree(hypertable_relid,
+											   template_indexrel,
 											   chunkrel,
 											   indexinfo,
+											   isconstraint,
 											   tablespace,
-											   indexname);
+											   indexname,
+											   constr_flags);
 	}
 
 	/* assign flags for index creation and constraint creation */

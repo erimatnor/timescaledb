@@ -4,6 +4,8 @@
  * LICENSE-TIMESCALE for a copy of the license.
  */
 #include <postgres.h>
+#include <access/genam.h>
+#include <access/htup_details.h>
 #include <access/table.h>
 #include <access/xact.h>
 #include <catalog/dependency.h>
@@ -19,16 +21,22 @@
 #include <storage/lmgr.h>
 #include <storage/lockdefs.h>
 #include <utils/builtins.h>
+#include <utils/fmgroids.h>
 #include <utils/lsyscache.h>
 #include <utils/syscache.h>
 
 #include "compat/compat.h"
 #include "chunk.h"
+#include "chunk_constraint.h"
 #include "chunk_index.h"
 #include "extension_constants.h"
+#include "foreign_key.h"
+#include "hypertable_cache.h"
 #include "src/utils.h"
 #include "ts_catalog/compression_settings.h"
 #include "utils.h"
+
+static List *get_referencing_fk_constraints(Oid relid);
 
 /*
  * Set autovacuum reloption for chunks using hypercore TAM.
@@ -170,6 +178,7 @@ hypercore_drop_replaced_chunk_indexes(Oid relid, bool to_hypercore)
 	List *indexlist = RelationGetIndexList(htrel);
 	ObjectAddresses *objects = new_object_addresses();
 	const Oid sbtree_amoid = get_index_am_oid("sparse_btree", true);
+	bool drop_constraints = false;
 
 	ListCell *lc;
 
@@ -209,16 +218,29 @@ hypercore_drop_replaced_chunk_indexes(Oid relid, bool to_hypercore)
 
 		if (drop)
 		{
+			const Oid constraintoid = get_index_constraint(chunk_indexoid);
 			ObjectAddress addr = {
-				.classId = RelationRelationId,
-				.objectId = chunk_indexoid,
+				.classId = OidIsValid(constraintoid) ? ConstraintRelationId : RelationRelationId,
+				.objectId = OidIsValid(constraintoid) ? constraintoid : chunk_indexoid,
 			};
 
+			/* A constraint index goes away with its constraint */
 			add_exact_object_address(&addr, objects);
+			drop_constraints |= OidIsValid(constraintoid);
 		}
 
 		index_close(chunk_indexrel, AccessShareLock);
 		index_close(ht_indexrel, AccessShareLock);
+	}
+
+	/*
+	 * Foreign keys that reference the chunk depend on its unique constraints,
+	 * so drop them too. They are created again with the constraints.
+	 */
+	if (drop_constraints)
+	{
+		ts_chunk_drop_referencing_fk_by_relid(relid);
+		CommandCounterIncrement();
 	}
 
 	performMultipleDeletions(objects, DROP_RESTRICT, PERFORM_DELETION_INTERNAL);
@@ -227,6 +249,40 @@ hypercore_drop_replaced_chunk_indexes(Oid relid, bool to_hypercore)
 
 	table_close(htrel, AccessShareLock);
 	table_close(chunkrel, NoLock);
+}
+
+/*
+ * Get the foreign key constraints that reference a relation.
+ */
+static List *
+get_referencing_fk_constraints(Oid relid)
+{
+	Relation conrel = table_open(ConstraintRelationId, AccessShareLock);
+	ScanKeyData key;
+	List *result = NIL;
+
+	ScanKeyInit(&key,
+				Anum_pg_constraint_confrelid,
+				BTEqualStrategyNumber,
+				F_OIDEQ,
+				ObjectIdGetDatum(relid));
+
+	SysScanDesc scan = systable_beginscan(conrel, InvalidOid, false, NULL, 1, &key);
+	HeapTuple tuple;
+
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		const Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tuple);
+
+		if (con->contype == CONSTRAINT_FOREIGN)
+		{
+			result = lappend_oid(result, con->oid);
+		}
+	}
+
+	systable_endscan(scan);
+	table_close(conrel, AccessShareLock);
+	return result;
 }
 
 /*
@@ -249,4 +305,22 @@ hypercore_create_missing_chunk_indexes(Oid relid)
 							  chunk->fd.id,
 							  relid,
 							  InvalidOid);
+
+	/*
+	 * Create the unique and primary key constraints that were dropped with
+	 * their indexes, and the foreign keys that reference them.
+	 */
+	Cache *hcache;
+	const Hypertable *ht =
+		ts_hypertable_cache_get_cache_and_entry(chunk->hypertable_relid, CACHE_FLAG_NONE, &hcache);
+
+	ts_chunk_constraints_create(ht, chunk);
+	CommandCounterIncrement();
+
+	if (get_referencing_fk_constraints(relid) == NIL)
+	{
+		ts_chunk_copy_referencing_fk(ht, chunk);
+	}
+
+	ts_cache_release(&hcache);
 }

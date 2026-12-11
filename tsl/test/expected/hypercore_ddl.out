@@ -81,7 +81,7 @@ Number of child tables: 4 (Use \d+ to list them.)
  humidity | double precision         |           |          | 
  jdata    | jsonb                    |           |          | 
 Indexes:
-    "4_readings_time_key" UNIQUE CONSTRAINT, btree ("time")
+    "4_readings_time_key" UNIQUE CONSTRAINT, sparse_btree ("time", "time")
 Check constraints:
     "constraint_4" CHECK ("time" >= 'Fri Jun 03 17:00:00 2022 PDT'::timestamp with time zone AND "time" < 'Sat Jun 04 17:00:00 2022 PDT'::timestamp with time zone)
 Inherits: readings
@@ -167,7 +167,7 @@ Number of child tables: 6 (Use \d+ to list them.)
  humidity | double precision         |           |          | 
  jdata    | jsonb                    |           |          | 
 Indexes:
-    "4_readings_time_key" UNIQUE CONSTRAINT, btree ("time")
+    "4_readings_time_key" UNIQUE CONSTRAINT, sparse_btree ("time", "time")
 Check constraints:
     "constraint_4" CHECK ("time" >= 'Fri Jun 03 17:00:00 2022 PDT'::timestamp with time zone AND "time" < 'Sat Jun 04 17:00:00 2022 PDT'::timestamp with time zone)
 Inherits: readings

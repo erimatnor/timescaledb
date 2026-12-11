@@ -165,8 +165,6 @@ $$, :'hypertable'));
                                                explain_analyze_anonymize                                               
 -----------------------------------------------------------------------------------------------------------------------
  Custom Scan (ModifyHypertable) (actual rows=N loops=N)
-   Batches scanned: 96
-   Batches filtered after decompression: 96
    ->  Merge on readings ht (actual rows=N loops=N)
          Merge on readings ht_1
          Merge on _hyper_I_N_chunk ht_2
@@ -193,7 +191,7 @@ $$, :'hypertable'));
                            Index Cond: (created_at = sd.created_at)
                      ->  Index Scan using "6_readings_created_at_key" on _hyper_I_N_chunk ht_7 (actual rows=N loops=N)
                            Index Cond: (created_at = sd.created_at)
- Array: cache misses=N, decompress count=N calls=N
+ Array: cache hits=N misses=N, decompress count=N calls=N
 
 -- Now, the inserted rows should show up, but not the ones that
 -- already exist.

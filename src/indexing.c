@@ -662,15 +662,38 @@ ts_indexing_build_index_info_as_owner(Relation indexrel)
 	return info;
 }
 
-/* Returns true if the indexes are equivalent */
+/*
+ * Map an attribute of the sparse btree's relation to the btree's relation.
+ * The attribute map maps the attributes of the relation of the second index
+ * given to ts_indexing_compare() to those of the first one.
+ */
+static AttrNumber
+sparse_btree_map_attno(AttrNumber sb_attno, const AttrMap *attmap, bool sbtree_is_second)
+{
+	if (sbtree_is_second)
+	{
+		return sb_attno > attmap->maplen ? InvalidAttrNumber : attmap->attnums[sb_attno - 1];
+	}
+
+	for (int i = 0; i < attmap->maplen; i++)
+	{
+		if (attmap->attnums[i] == sb_attno)
+		{
+			return i + 1;
+		}
+	}
+
+	return InvalidAttrNumber;
+}
+
 /*
  * Check if a sparse btree index is the sparse version of a btree index.
  *
  * The sparse btree has the key columns of the btree with the last one
  * repeated, and the same ordering options. Only plain btree indexes on
- * columns have a sparse version. The attribute map maps the attributes of
- * the relation of the first index given to ts_indexing_compare() to those of
- * the second one, so it is reversed when the sparse btree was the second.
+ * columns have a sparse version. For a unique index, the sparse btree has
+ * the segmentby columns first, so the columns only need to be the same,
+ * not in the same order.
  */
 static bool
 sparse_btree_matches_btree(Relation sbtree_rel, const IndexInfo *sbtree_info, Relation btree_rel,
@@ -678,50 +701,61 @@ sparse_btree_matches_btree(Relation sbtree_rel, const IndexInfo *sbtree_info, Re
 						   bool sbtree_is_second)
 {
 	const int nkeys = btree_info->ii_NumIndexKeyAttrs;
+	const bool unique = btree_rel->rd_index->indisunique;
 
-	if (btree_rel->rd_rel->relam != BTREE_AM_OID || btree_rel->rd_index->indisunique ||
+	if (btree_rel->rd_rel->relam != BTREE_AM_OID || sbtree_rel->rd_index->indisunique != unique ||
+		btree_rel->rd_index->indnullsnotdistinct != sbtree_rel->rd_index->indnullsnotdistinct ||
 		btree_info->ii_Expressions != NIL || btree_info->ii_Predicate != NIL ||
 		sbtree_info->ii_Expressions != NIL || sbtree_info->ii_Predicate != NIL ||
 		btree_info->ii_NumIndexAttrs != nkeys || sbtree_info->ii_NumIndexKeyAttrs != nkeys + 1 ||
-		sbtree_info->ii_NumIndexAttrs != nkeys + 1)
+		sbtree_info->ii_NumIndexAttrs != nkeys + 1 ||
+		sbtree_info->ii_IndexAttrNumbers[nkeys] != sbtree_info->ii_IndexAttrNumbers[nkeys - 1])
 	{
 		return false;
 	}
 
-	for (int i = 0; i <= nkeys; i++)
-	{
-		const int bi = Min(i, nkeys - 1);
-		AttrNumber sb_attno = sbtree_info->ii_IndexAttrNumbers[i];
-		AttrNumber bt_attno = btree_info->ii_IndexAttrNumbers[bi];
+	bool matched[INDEX_MAX_KEYS] = { 0 };
 
-		if (sb_attno <= 0 || bt_attno <= 0)
+	for (int i = 0; i < nkeys; i++)
+	{
+		const AttrNumber attno =
+			sparse_btree_map_attno(sbtree_info->ii_IndexAttrNumbers[i], attmap, sbtree_is_second);
+		int bi = -1;
+
+		if (attno <= 0)
 		{
 			return false;
 		}
 
-		/* The map gives the attribute of the first relation for each
-		 * attribute of the second one */
-		if (sbtree_is_second)
+		if (unique)
 		{
-			if (sb_attno > attmap->maplen || attmap->attnums[sb_attno - 1] != bt_attno)
+			for (int j = 0; j < nkeys; j++)
 			{
-				return false;
+				if (btree_info->ii_IndexAttrNumbers[j] == attno)
+				{
+					bi = j;
+					break;
+				}
 			}
 		}
-		else if (bt_attno > attmap->maplen || attmap->attnums[bt_attno - 1] != sb_attno)
+		else if (btree_info->ii_IndexAttrNumbers[i] == attno)
 		{
-			return false;
+			bi = i;
 		}
 
-		if (sbtree_rel->rd_indoption[i] != btree_rel->rd_indoption[bi] ||
+		if (bi < 0 || matched[bi] || sbtree_rel->rd_indoption[i] != btree_rel->rd_indoption[bi] ||
 			sbtree_rel->rd_indcollation[i] != btree_rel->rd_indcollation[bi])
 		{
 			return false;
 		}
+
+		matched[bi] = true;
 	}
 
 	return true;
 }
+
+/* Returns true if the indexes are equivalent */
 
 bool
 ts_indexing_compare(Oid index1, Oid index2)

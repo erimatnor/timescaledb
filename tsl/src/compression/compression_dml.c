@@ -2022,14 +2022,19 @@ decompress_chunk_plan_walker(Plan *plan, EState *estate, struct decompress_chunk
 				 * For UPDATEs that change a unique key column, also decompress
 				 * the batches that could hold a row with the new key value so
 				 * the unique indexes can detect a conflict (or reject the
-				 * statement when that cannot be derived).
+				 * statement when that cannot be derived). The indexes of
+				 * Hypercore chunks cover compressed rows, so they detect the
+				 * conflicts themselves.
 				 */
-				ctx->batches_decompressed |=
-					decompress_unique_update_conflict_batches(ctx->ht_state,
-															  current_chunk,
-															  estate,
-															  (ctx->has_joins ||
-															   ctx->has_onetime_filter));
+				if (!ts_is_hypercore_am(current_chunk->amoid))
+				{
+					ctx->batches_decompressed |=
+						decompress_unique_update_conflict_batches(ctx->ht_state,
+																  current_chunk,
+																  estate,
+																  (ctx->has_joins ||
+																   ctx->has_onetime_filter));
+				}
 			}
 		}
 

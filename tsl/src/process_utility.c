@@ -209,6 +209,16 @@ tsl_ddl_command_start(ProcessUtilityArgs *args)
 
 						break;
 					}
+					case AT_AddConstraint:
+					{
+						if (IsA(cmd->def, Constraint) &&
+							sbtree_process_add_constraint(stmt, castNode(Constraint, cmd->def)))
+						{
+							stmt->cmds = foreach_delete_current(stmt->cmds, lc);
+							continue;
+						}
+						break;
+					}
 					default:
 						break;
 				}

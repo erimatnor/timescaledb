@@ -115,6 +115,11 @@ set timescaledb.debug_enable_columnarscan to false;
 -- Discourage seqscan to make sure we predictibly use indexscan
 set enable_seqscan to false;
 set enable_memoize to false;
+-- The joins should rescan the hypercore through regular btree
+-- indexes, so keep them instead of replacing them with sparse btree
+-- indexes. A sparse index on this small table makes the planner
+-- materialize the inner relation instead.
+set timescaledb.enable_hypercore_sparse_btree to false;
 -- Create a hypercore with a few rows and use the big table to join
 -- with it. This should put the hypercore as the inner relation and
 -- trigger rescans.
@@ -329,16 +334,16 @@ select created_at, updated_at, o.device_id, i.humidity, o.height
   from %s i left join the_hypercore o
     on i.created_at = o.updated_at and i.device_id = o.device_id
 $$, :'chunk1'));
-                                              explain_analyze_anonymize                                              
----------------------------------------------------------------------------------------------------------------------
+                                                    explain_analyze_anonymize                                                    
+---------------------------------------------------------------------------------------------------------------------------------
  Hash Left Join (actual rows=N loops=N)
    Hash Cond: ((i.created_at = o.updated_at) AND (i.device_id = o.device_id))
    ->  Index Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk i (actual rows=N loops=N)
    ->  Hash (actual rows=N loops=N)
          ->  Append (actual rows=N loops=N)
-               ->  Index Scan using "7_the_hypercore_updated_at_key" on _hyper_I_N_chunk o_1 (actual rows=N loops=N)
-               ->  Index Scan using "8_the_hypercore_updated_at_key" on _hyper_I_N_chunk o_2 (actual rows=N loops=N)
-               ->  Index Scan using "9_the_hypercore_updated_at_key" on _hyper_I_N_chunk o_3 (actual rows=N loops=N)
+               ->  Index Scan using _hyper_I_N_chunk_the_hypercore_device_id_idx on _hyper_I_N_chunk o_1 (actual rows=N loops=N)
+               ->  Index Scan using _hyper_I_N_chunk_the_hypercore_device_id_idx on _hyper_I_N_chunk o_2 (actual rows=N loops=N)
+               ->  Index Scan using _hyper_I_N_chunk_the_hypercore_device_id_idx on _hyper_I_N_chunk o_3 (actual rows=N loops=N)
  Array: cache hits=N misses=N, decompress count=N calls=N
 
 -- Check that it generates the right result

@@ -24,6 +24,7 @@
 #include "catalog/pg_depend.h"
 #include "catalog/pg_operator.h"
 #include "catalog/pg_trigger.h"
+#include "commands/defrem.h"
 #include "commands/trigger.h"
 #include "executor/spi.h"
 #include "miscadmin.h"
@@ -619,13 +620,26 @@ get_fk_index(Relation rel, int nkeys, AttrNumber *confkeys)
 	Oid indexoid = InvalidOid;
 	List *indexes = RelationGetIndexList(rel);
 	ListCell *lc;
+	const Oid sbtree_amoid = get_index_am_oid("sparse_btree", true);
 
 	foreach (lc, indexes)
 	{
 		Oid indexoid = lfirst_oid(lc);
 		Relation indexrel = index_open(indexoid, AccessShareLock);
+		int indnkeys = indexrel->rd_index->indnkeyatts;
 
-		if (!indexrel->rd_index->indisunique || indexrel->rd_index->indnkeyatts != nkeys)
+		/*
+		 * A unique sparse btree index on a Hypercore chunk repeats its last
+		 * key column, which holds the max and min of the column's values.
+		 */
+		if (OidIsValid(sbtree_amoid) && indexrel->rd_rel->relam == sbtree_amoid && indnkeys >= 2 &&
+			indexrel->rd_index->indkey.values[indnkeys - 1] ==
+				indexrel->rd_index->indkey.values[indnkeys - 2])
+		{
+			indnkeys--;
+		}
+
+		if (!indexrel->rd_index->indisunique || indnkeys != nkeys)
 		{
 			index_close(indexrel, AccessShareLock);
 			continue;

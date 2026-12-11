@@ -3351,7 +3351,12 @@ error_on_compressed_unique_conflict_update(ChunkTupleRouting *ctr)
 	ChunkInsertState *cis = ctr->cis;
 	ModifyTable *mt = ctr->mht_state ? ctr->mht_state->mt : NULL;
 
-	if (mt == NULL || cis->onConflictAction != ONCONFLICT_UPDATE || !cis->chunk_compressed)
+	/*
+	 * Hypercore chunks enforce unique constraints in their indexes, which
+	 * also covers updates of unique columns.
+	 */
+	if (mt == NULL || cis->onConflictAction != ONCONFLICT_UPDATE || !cis->chunk_compressed ||
+		cis->use_tam)
 		return;
 
 	/* Result relation and ON CONFLICT columns share the root relation's attribute space. */

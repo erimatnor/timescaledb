@@ -84,7 +84,8 @@ SELECT time, device, temp FROM :chunk1 ORDER BY time DESC LIMIT 3;
 RESET enable_seqscan;
 RESET enable_bitmapscan;
 
--- Unique indexes are regular btree indexes
+-- Unique indexes become unique sparse btree indexes, with the
+-- segmentby column first
 CREATE UNIQUE INDEX readings_unique_idx ON readings (time, device);
 SELECT * FROM chunk_indexes(:'chunk1') WHERE index LIKE '%unique%';
 \set ON_ERROR_STOP 0

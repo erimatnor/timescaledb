@@ -1,0 +1,162 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_begin s1_insert_new s2_insert_new s1_commit s2_select
+step s1_begin: begin;
+step s1_insert_new: insert into readings values ('2024-01-02 05:00+00', 1, 10);
+step s2_insert_new: select insert_reading('2024-01-02 05:00+00', 1, 30); <waiting ...>
+step s1_commit: commit;
+step s2_insert_new: <... completed>
+insert_reading  
+----------------
+unique violation
+
+step s2_select: 
+	select time, device, temp from readings
+	where time in ('2024-01-02 05:00+00', '2024-01-02 00:30+00') and device = 1
+	order by time;
+
+time                        |device|temp
+----------------------------+------+----
+Mon Jan 01 16:30:00 2024 PST|     1|   1
+Mon Jan 01 21:00:00 2024 PST|     1|  10
+
+
+starting permutation: s1_begin s1_insert_new s2_insert_new s1_rollback s2_select
+step s1_begin: begin;
+step s1_insert_new: insert into readings values ('2024-01-02 05:00+00', 1, 10);
+step s2_insert_new: select insert_reading('2024-01-02 05:00+00', 1, 30); <waiting ...>
+step s1_rollback: rollback;
+step s2_insert_new: <... completed>
+insert_reading
+--------------
+inserted      
+
+step s2_select: 
+	select time, device, temp from readings
+	where time in ('2024-01-02 05:00+00', '2024-01-02 00:30+00') and device = 1
+	order by time;
+
+time                        |device|temp
+----------------------------+------+----
+Mon Jan 01 16:30:00 2024 PST|     1|   1
+Mon Jan 01 21:00:00 2024 PST|     1|  30
+
+
+starting permutation: s1_begin s1_insert_new s2_upsert_new s1_commit s2_select
+step s1_begin: begin;
+step s1_insert_new: insert into readings values ('2024-01-02 05:00+00', 1, 10);
+step s2_upsert_new: 
+	insert into readings values ('2024-01-02 05:00+00', 1, 30)
+	on conflict (time, device) do nothing;
+ <waiting ...>
+step s1_commit: commit;
+step s2_upsert_new: <... completed>
+step s2_select: 
+	select time, device, temp from readings
+	where time in ('2024-01-02 05:00+00', '2024-01-02 00:30+00') and device = 1
+	order by time;
+
+time                        |device|temp
+----------------------------+------+----
+Mon Jan 01 16:30:00 2024 PST|     1|   1
+Mon Jan 01 21:00:00 2024 PST|     1|  10
+
+
+starting permutation: s1_begin s1_delete_compressed s2_insert_compressed s1_commit s2_select
+step s1_begin: begin;
+step s1_delete_compressed: delete from readings where time = '2024-01-02 00:30+00' and device = 1;
+step s2_insert_compressed: select insert_reading('2024-01-02 00:30+00', 1, 30); <waiting ...>
+step s1_commit: commit;
+step s2_insert_compressed: <... completed>
+insert_reading
+--------------
+inserted      
+
+step s2_select: 
+	select time, device, temp from readings
+	where time in ('2024-01-02 05:00+00', '2024-01-02 00:30+00') and device = 1
+	order by time;
+
+time                        |device|temp
+----------------------------+------+----
+Mon Jan 01 16:30:00 2024 PST|     1|  30
+
+
+starting permutation: s1_begin s1_delete_compressed s2_insert_compressed s1_rollback s2_select
+step s1_begin: begin;
+step s1_delete_compressed: delete from readings where time = '2024-01-02 00:30+00' and device = 1;
+step s2_insert_compressed: select insert_reading('2024-01-02 00:30+00', 1, 30); <waiting ...>
+step s1_rollback: rollback;
+step s2_insert_compressed: <... completed>
+insert_reading  
+----------------
+unique violation
+
+step s2_select: 
+	select time, device, temp from readings
+	where time in ('2024-01-02 05:00+00', '2024-01-02 00:30+00') and device = 1
+	order by time;
+
+time                        |device|temp
+----------------------------+------+----
+Mon Jan 01 16:30:00 2024 PST|     1|   1
+
+
+starting permutation: s1_begin s1_update_compressed s2_insert_compressed s1_commit s2_select
+step s1_begin: begin;
+step s1_update_compressed: update readings set temp = 20 where time = '2024-01-02 00:30+00' and device = 1;
+step s2_insert_compressed: select insert_reading('2024-01-02 00:30+00', 1, 30); <waiting ...>
+step s1_commit: commit;
+step s2_insert_compressed: <... completed>
+insert_reading  
+----------------
+unique violation
+
+step s2_select: 
+	select time, device, temp from readings
+	where time in ('2024-01-02 05:00+00', '2024-01-02 00:30+00') and device = 1
+	order by time;
+
+time                        |device|temp
+----------------------------+------+----
+Mon Jan 01 16:30:00 2024 PST|     1|  20
+
+
+starting permutation: s1_begin s1_update_compressed s2_upsert_compressed s1_commit s2_select
+step s1_begin: begin;
+step s1_update_compressed: update readings set temp = 20 where time = '2024-01-02 00:30+00' and device = 1;
+step s2_upsert_compressed: 
+	insert into readings values ('2024-01-02 00:30+00', 1, 30)
+	on conflict (time, device) do update set temp = readings.temp + excluded.temp;
+ <waiting ...>
+step s1_commit: commit;
+step s2_upsert_compressed: <... completed>
+step s2_select: 
+	select time, device, temp from readings
+	where time in ('2024-01-02 05:00+00', '2024-01-02 00:30+00') and device = 1
+	order by time;
+
+time                        |device|temp
+----------------------------+------+----
+Mon Jan 01 16:30:00 2024 PST|     1|  50
+
+
+starting permutation: s1_begin s1_insert_new s2_insert_compressed s1_commit s2_select
+step s1_begin: begin;
+step s1_insert_new: insert into readings values ('2024-01-02 05:00+00', 1, 10);
+step s2_insert_compressed: select insert_reading('2024-01-02 00:30+00', 1, 30);
+insert_reading  
+----------------
+unique violation
+
+step s1_commit: commit;
+step s2_select: 
+	select time, device, temp from readings
+	where time in ('2024-01-02 05:00+00', '2024-01-02 00:30+00') and device = 1
+	order by time;
+
+time                        |device|temp
+----------------------------+------+----
+Mon Jan 01 16:30:00 2024 PST|     1|   1
+Mon Jan 01 21:00:00 2024 PST|     1|  10
+

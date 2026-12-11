@@ -88,6 +88,7 @@
 #include "hypercore/arrow_array.h"
 #include "hypercore/arrow_tts.h"
 #include "hypercore/hypercore_handler.h"
+#include "hypercore/sbtree.h"
 #include "hypercore/sbtree_merge.h"
 
 /* An index entry: a compressed segment or a rowstore row */
@@ -210,6 +211,8 @@ struct SBTreeMerge
 	bool *row_key_inline; /* The key is evaluated with compare_values() */
 	ScanKey inner_keys;	  /* Prefix keys and lower bounds on the entries' max */
 	int ninner_keys;
+	ScanKeyData eq_key; /* An equality key on the value, for the span bound */
+	bool have_eq_key;
 	SBTreeEntryFilter *entry_filters; /* Upper bounds on the entries' minimum */
 	int nentry_filters;
 
@@ -1432,7 +1435,8 @@ merge_set_keys(SBTreeMerge *merge, ScanKey keys, int nkeys)
 	MemoryContext oldmcxt = MemoryContextSwitchTo(merge->scan_mcxt);
 
 	merge->row_keys = palloc(sizeof(ScanKeyData) * Max(nkeys, 1));
-	merge->inner_keys = palloc(sizeof(ScanKeyData) * Max(nkeys, 1));
+	/* Leave room for the span bound of an equality key */
+	merge->inner_keys = palloc(sizeof(ScanKeyData) * (nkeys + 1));
 	merge->entry_filters = palloc(sizeof(SBTreeEntryFilter) * Max(nkeys, 1));
 
 	for (int i = 0; i < nkeys; i++)
@@ -1519,6 +1523,12 @@ merge_set_keys(SBTreeMerge *merge, ScanKey keys, int nkeys)
 									 key->sk_argument,
 									 key->sk_collation);
 				}
+
+				if (!merge->have_eq_key)
+				{
+					merge->eq_key = *key;
+					merge->have_eq_key = true;
+				}
 				break;
 			}
 			default:
@@ -1541,6 +1551,7 @@ sbtree_merge_rescan(SBTreeMerge *merge, ScanKey scankeys, int nscankeys)
 	merge->need_recheck = false;
 	merge->nrow_keys = 0;
 	merge->ninner_keys = 0;
+	merge->have_eq_key = false;
 	merge->nentry_filters = 0;
 	merge->started = false;
 	merge->cur_group = 0;
@@ -1622,6 +1633,22 @@ merge_start(SBTreeMerge *merge, IndexScanDesc scan, ScanDirection dir)
 		scan->instrument->nsearches++;
 	}
 #endif
+
+	/*
+	 * An entry with a row equal to c has max <= c + W, where W is the span
+	 * bound of the index, so the scan can stop there.
+	 */
+	if (merge->have_eq_key && sbtree_span_scankey(merge->index,
+												  scan->heapRelation,
+												  merge->val_attno,
+												  merge->eq_key.sk_argument,
+												  merge->eq_key.sk_subtype,
+												  merge->eq_key.sk_collation,
+												  &merge->inner_keys[merge->ninner_keys]))
+	{
+		merge->ninner_keys++;
+		merge->have_eq_key = false;
+	}
 
 	inner_rescan(merge, merge->inner_keys, merge->ninner_keys);
 

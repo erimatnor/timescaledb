@@ -12,6 +12,12 @@ set enable_seqscan to false;
 
 set enable_memoize to false;
 
+-- The joins should rescan the hypercore through regular btree
+-- indexes, so keep them instead of replacing them with sparse btree
+-- indexes. A sparse index on this small table makes the planner
+-- materialize the inner relation instead.
+set timescaledb.enable_hypercore_sparse_btree to false;
+
 -- Create a hypercore with a few rows and use the big table to join
 -- with it. This should put the hypercore as the inner relation and
 -- trigger rescans.

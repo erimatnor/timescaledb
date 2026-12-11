@@ -71,7 +71,7 @@ method instead of being spread through the planner and executor.
 | Vectorized execution | Built into the required node | An optional custom node; plain `IndexScan` returns one row at a time |
 | PostgreSQL dependencies | Built-in btree; the risk is in the custom planner and executor code | Table and index access method APIs, btree internals, TID encoding |
 | Planning cost | No extra cost | Operator family lookups for a non-built-in index access method (about 4% planning time on PG18) |
-| `UNIQUE` and primary keys | Need separate handling | Need a dense index |
+| `UNIQUE` and primary keys | Custom checks in the insert, `ON CONFLICT` and DML paths | Checked by the index on insert, through the regular unique index paths |
 
 ## Requirements for the end state
 
@@ -288,12 +288,36 @@ Implemented:
   segment is decompressed once and the fetch of its rows hits the cache.
   Open runs pin their cache entries, so the cache holds every open
   segment even when it is smaller than the number of open segments.
+- The span bound `W`, the largest maximum minus minimum over the segment
+  entries, for integer, date, timestamp and float keys. Each backend
+  computes it on first use by reading all entries and caches it per index
+  and relfilenumber: segment entries are only added by index builds,
+  which create a new relfilenumber, and vacuum only removes entries, so a
+  cached bound never becomes too small. Equality conditions in the merge
+  and in segment mode, and the segments spanning `c` in `col <= c` and
+  `col < c` in segment mode, get an extra inner condition `max <= c + W`,
+  so the scan stops instead of reading to the end of the index.
+- Unique sparse btree indexes, including primary keys and unique
+  constraints. An insert first looks for the key among compressed rows:
+  an equality scan through the index itself, with a dirty snapshot,
+  that checks the segment's visibility and decompresses it to find the
+  row. It waits for a transaction that inserted or deleted the segment
+  and checks again. Then the btree insert with its own unique check
+  handles conflicts between rowstore rows, whose entries have equal max
+  and min. Checking before inserting means that a transaction that
+  decompresses a segment, deleting the compressed tuple before inserting
+  its rows, does not deadlock with a concurrent insert of a key in the
+  segment. Building a unique index sorts all keys and checks neighbours.
+  `ON CONFLICT`, `MERGE` and `UPDATE` use PostgreSQL's unique index
+  paths, so Hypercore chunks need none of the custom conflict handling of
+  regular compression. Deferrable constraints and `NULLS NOT DISTINCT`
+  are not supported.
 
 Not yet implemented:
 
-- The span bound. Ascending scans read all qualifying entries and sort
-  them by their minimum before merging; descending scans open segments
-  lazily, in index order.
+- Ascending scans do not use the span bound: they read all qualifying
+  entries and sort them by their minimum before merging. Descending scans
+  open segments lazily, in index order.
 - Bulk emission of non-overlapping runs.
 - `ArrowIndexScan` does not use composite sparse btrees.
 - Incremental maintenance: recompression runs `REINDEX`.

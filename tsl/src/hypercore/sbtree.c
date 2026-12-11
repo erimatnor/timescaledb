@@ -35,13 +35,23 @@
 #include <postgres.h>
 
 #include <access/amapi.h>
+#include <access/genam.h>
 #include <access/itup.h>
 #include <access/nbtree.h>
 #include <access/relscan.h>
+#include <access/tableam.h>
+#include <catalog/index.h>
 #include <catalog/pg_am.h>
+#include <catalog/pg_constraint.h>
+#include <catalog/pg_type_d.h>
 #include <commands/defrem.h>
+#include <commands/tablecmds.h>
 #include <commands/vacuum.h>
+#include <common/int.h>
+#include <executor/tuptable.h>
 #include <fmgr.h>
+#include <math.h>
+#include <miscadmin.h>
 #include <nodes/makefuncs.h>
 #include <nodes/parsenodes.h>
 #include <nodes/pathnodes.h>
@@ -49,13 +59,22 @@
 #include <optimizer/optimizer.h>
 #include <optimizer/pathnode.h>
 #include <storage/itemptr.h>
+#include <storage/lmgr.h>
+#include <utils/acl.h>
+#include <utils/builtins.h>
+#include <utils/hsearch.h>
 #include <utils/index_selfuncs.h>
 #include <utils/lsyscache.h>
+#include <utils/memutils.h>
 #include <utils/rel.h>
+#include <utils/rls.h>
 #include <utils/snapmgr.h>
+#include <utils/tuplesort.h>
 #include <utils/typcache.h>
 
 #include "compat/compat.h"
+#include "hypercore/arrow_tts.h"
+#include "hypercore/hypercore_handler.h"
 #include "hypercore/sbtree.h"
 #include "hypercore/sbtree_merge.h"
 
@@ -76,11 +95,12 @@ typedef struct SBTreeScanState
 {
 	IndexScanDesc btree_scan;
 	SBTreeQualKind qual_kind;
-	Datum arg;	  /* Qual constant for boundary checks */
-	Datum hi_arg; /* Upper-bound constant for range quals (min <= hi) */
-	bool have_hi; /* Whether an upper bound was provided */
-	Oid typid;	  /* Type of the indexed column */
-	Oid cmp_proc; /* B-tree comparison function for the type */
+	Datum arg;		 /* Qual constant for boundary checks */
+	Oid arg_subtype; /* Type of the constant if not the column's */
+	Datum hi_arg;	 /* Upper-bound constant for range quals (min <= hi) */
+	bool have_hi;	 /* Whether an upper bound was provided */
+	Oid typid;		 /* Type of the indexed column */
+	Oid cmp_proc;	 /* B-tree comparison function for the type */
 	FmgrInfo cmp_finfo;
 	Oid ge_proc; /* The >= operator function for translated scankeys */
 	Oid gt_proc; /* The > operator function for translated scankeys */
@@ -129,6 +149,7 @@ sbtree_translate_scankeys(SBTreeScanState *state, ScanKey scankey, int nscankeys
 	state->qual_kind = SB_NONE;
 	state->less_equal = false;
 	state->arg = 0;
+	state->arg_subtype = InvalidOid;
 
 	state->have_hi = false;
 
@@ -162,6 +183,7 @@ sbtree_translate_scankeys(SBTreeScanState *state, ScanKey scankey, int nscankeys
 				{
 					state->qual_kind = SB_LESS;
 					state->arg = key->sk_argument;
+					state->arg_subtype = key->sk_subtype;
 					state->less_equal = key->sk_strategy == BTLessEqualStrategyNumber;
 				}
 				break;
@@ -170,6 +192,7 @@ sbtree_translate_scankeys(SBTreeScanState *state, ScanKey scankey, int nscankeys
 				{
 					state->qual_kind = SB_EQUAL;
 					state->arg = key->sk_argument;
+					state->arg_subtype = key->sk_subtype;
 				}
 				break;
 			case BTGreaterEqualStrategyNumber:
@@ -178,12 +201,742 @@ sbtree_translate_scankeys(SBTreeScanState *state, ScanKey scankey, int nscankeys
 				{
 					state->qual_kind = SB_GREATER;
 					state->arg = key->sk_argument;
+					state->arg_subtype = key->sk_subtype;
 				}
 				break;
 			default:
 				break;
 		}
 	}
+}
+
+/* ------------------------------------------------------------------------
+ * Span bound
+ * ------------------------------------------------------------------------
+ */
+
+/*
+ * The span of an entry is its max minus its min. The span bound W of an
+ * index is the largest span of its entries, so an entry with a max above
+ * c + W cannot contain c. That gives scans for c, which start at the
+ * entries with "max >= c", a place to stop. Rowstore entries have span
+ * zero, so only segment entries count.
+ *
+ * Segment entries are only added when the index is built, which gives the
+ * index a new relfilenumber, and vacuum only removes entries, which keeps W
+ * an upper bound. So each backend computes W once for each relfilenumber of
+ * an index, from all its entries, and caches it.
+ */
+typedef enum SBTreeSpanKind
+{
+	SBTREE_SPAN_NONE,  /* No arithmetic on the type */
+	SBTREE_SPAN_INT,   /* Integer, date and timestamp types */
+	SBTREE_SPAN_FLOAT, /* Floating point types */
+} SBTreeSpanKind;
+
+typedef struct SBTreeSpanEntry
+{
+	Oid indexrelid; /* Hash key */
+	RelFileNumber relnumber;
+	bool bounded; /* Whether the span has a finite bound */
+	int64 ispan;
+	double fspan;
+} SBTreeSpanEntry;
+
+static HTAB *span_cache = NULL;
+
+static SBTreeSpanKind
+span_kind(Oid typid)
+{
+	switch (typid)
+	{
+		case INT2OID:
+		case INT4OID:
+		case INT8OID:
+		case DATEOID:
+		case TIMESTAMPOID:
+		case TIMESTAMPTZOID:
+			return SBTREE_SPAN_INT;
+		case FLOAT4OID:
+		case FLOAT8OID:
+			return SBTREE_SPAN_FLOAT;
+		default:
+			return SBTREE_SPAN_NONE;
+	}
+}
+
+static int64
+span_int_value(Oid typid, Datum value)
+{
+	switch (typid)
+	{
+		case INT2OID:
+			return DatumGetInt16(value);
+		case INT4OID:
+		case DATEOID:
+			return DatumGetInt32(value);
+		default:
+			return DatumGetInt64(value);
+	}
+}
+
+/*
+ * Make a datum of the type from an integer value. Returns false if the
+ * value is above the range of the type.
+ */
+static bool
+span_int_datum(Oid typid, int64 value, Datum *result)
+{
+	switch (typid)
+	{
+		case INT2OID:
+			if (value > PG_INT16_MAX)
+			{
+				return false;
+			}
+			*result = Int16GetDatum((int16) value);
+			return true;
+		case INT4OID:
+		case DATEOID:
+			if (value > PG_INT32_MAX)
+			{
+				return false;
+			}
+			*result = Int32GetDatum((int32) value);
+			return true;
+		default:
+			*result = Int64GetDatum(value);
+			return true;
+	}
+}
+
+static double
+span_float_value(Oid typid, Datum value)
+{
+	return typid == FLOAT4OID ? DatumGetFloat4(value) : DatumGetFloat8(value);
+}
+
+/*
+ * The type of the value column, which is the input type of its operator
+ * class.
+ */
+static Oid
+sbtree_value_type(Relation index)
+{
+	return index->rd_opcintype[IndexRelationGetNumberOfKeyAttributes(index) - 2];
+}
+
+static void
+span_compute(Relation index, Relation heaprel, SBTreeSpanEntry *entry)
+{
+	const int nkeyatts = IndexRelationGetNumberOfKeyAttributes(index);
+	const Oid typid = sbtree_value_type(index);
+	const SBTreeSpanKind kind = span_kind(typid);
+	const TupleDesc itupdesc = RelationGetDescr(index);
+
+	entry->bounded = (kind != SBTREE_SPAN_NONE);
+	entry->ispan = 0;
+	entry->fspan = 0;
+
+	if (!entry->bounded)
+	{
+		return;
+	}
+
+	/*
+	 * Read all entries, including dead ones, which can only make the bound
+	 * larger.
+	 */
+	IndexScanDesc scan = btbeginscan(index, 0, 0);
+
+	scan->heapRelation = heaprel;
+	scan->xs_snapshot = SnapshotAny;
+	scan->parallel_scan = NULL;
+	scan->xs_heap_continue = false;
+	scan->kill_prior_tuple = false;
+	scan->xs_want_itup = true;
+	scan->ignore_killed_tuples = false;
+	btrescan(scan, NULL, 0, NULL, 0);
+
+	while (entry->bounded && btgettuple(scan, ForwardScanDirection))
+	{
+		bool maxnull;
+		bool minnull;
+
+		if (!is_compressed_tid(&scan->xs_heaptid))
+		{
+			continue;
+		}
+
+		const Datum max = index_getattr(scan->xs_itup, nkeyatts - 1, itupdesc, &maxnull);
+		const Datum min = index_getattr(scan->xs_itup, nkeyatts, itupdesc, &minnull);
+
+		if (maxnull || minnull)
+		{
+			continue;
+		}
+
+		if (kind == SBTREE_SPAN_INT)
+		{
+			int64 span;
+
+			if (pg_sub_s64_overflow(span_int_value(typid, max), span_int_value(typid, min), &span))
+			{
+				entry->bounded = false;
+			}
+			else
+			{
+				entry->ispan = Max(entry->ispan, span);
+			}
+		}
+		else
+		{
+			/* Round up so that the bound covers the exact span */
+			const double span =
+				nextafter(span_float_value(typid, max) - span_float_value(typid, min), INFINITY);
+
+			if (isnan(span) || isinf(span))
+			{
+				entry->bounded = false;
+			}
+			else
+			{
+				entry->fspan = Max(entry->fspan, span);
+			}
+		}
+	}
+
+	btendscan(scan);
+}
+
+static const SBTreeSpanEntry *
+span_get(Relation index, Relation heaprel)
+{
+	bool found;
+
+	if (span_cache == NULL)
+	{
+		HASHCTL ctl = {
+			.keysize = sizeof(Oid),
+			.entrysize = sizeof(SBTreeSpanEntry),
+			.hcxt = CacheMemoryContext,
+		};
+
+		span_cache =
+			hash_create("Sparse btree span cache", 32, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+
+	const Oid indexrelid = RelationGetRelid(index);
+	SBTreeSpanEntry *entry = hash_search(span_cache, &indexrelid, HASH_ENTER, &found);
+
+	if (!found || entry->relnumber != index->rd_locator.relNumber)
+	{
+		/* Mark the entry invalid while computing, in case of an error */
+		entry->relnumber = InvalidRelFileNumber;
+		span_compute(index, heaprel, entry);
+		entry->relnumber = index->rd_locator.relNumber;
+	}
+
+	return entry;
+}
+
+/*
+ * Get the upper bound on the max of the entries that can contain a value:
+ * the value plus the span bound of the index. Returns false if there is no
+ * bound. The value must have the type of the value column.
+ */
+bool
+sbtree_span_upper_bound(Relation index, Relation heaprel, Datum value, Datum *bound)
+{
+	const Oid typid = sbtree_value_type(index);
+	const SBTreeSpanKind kind = span_kind(typid);
+
+	if (kind == SBTREE_SPAN_NONE || heaprel == NULL)
+	{
+		return false;
+	}
+
+	const SBTreeSpanEntry *span = span_get(index, heaprel);
+
+	if (!span->bounded)
+	{
+		return false;
+	}
+
+	if (kind == SBTREE_SPAN_INT)
+	{
+		int64 result;
+
+		if (pg_add_s64_overflow(span_int_value(typid, value), span->ispan, &result))
+		{
+			return false;
+		}
+
+		return span_int_datum(typid, result, bound);
+	}
+
+	const double result = nextafter(span_float_value(typid, value) + span->fspan, INFINITY);
+
+	if (typid == FLOAT4OID)
+	{
+		float4 result4 = (float4) result;
+
+		/* Round up when the conversion rounds down */
+		if (result4 < result)
+		{
+			result4 = nextafterf(result4, INFINITY);
+		}
+
+		*bound = Float4GetDatum(result4);
+	}
+	else
+	{
+		*bound = Float8GetDatum(result);
+	}
+
+	return true;
+}
+
+/*
+ * Add a scan key that stops a scan for a value at the span bound: "max <=
+ * value + W". Returns false if there is no bound.
+ */
+bool
+sbtree_span_scankey(Relation index, Relation heaprel, AttrNumber attno, Datum value, Oid valuetype,
+					Oid collation, ScanKey key)
+{
+	const int off = AttrNumberGetAttrOffset(attno);
+	Datum bound;
+
+	if ((OidIsValid(valuetype) && valuetype != index->rd_opcintype[off]) ||
+		!sbtree_span_upper_bound(index, heaprel, value, &bound))
+	{
+		return false;
+	}
+
+	const Oid le_opno = get_opfamily_member(index->rd_opfamily[off],
+											index->rd_opcintype[off],
+											index->rd_opcintype[off],
+											BTLessEqualStrategyNumber);
+
+	if (!OidIsValid(le_opno))
+	{
+		return false;
+	}
+
+	ScanKeyEntryInitialize(key,
+						   0,
+						   attno,
+						   BTLessEqualStrategyNumber,
+						   InvalidOid,
+						   collation,
+						   get_opcode(le_opno),
+						   bound);
+	return true;
+}
+
+/* ------------------------------------------------------------------------
+ * Uniqueness
+ * ------------------------------------------------------------------------
+ */
+
+/*
+ * A unique sparse btree enforces uniqueness on its leading columns and its
+ * value column. The value column appears twice in the index, as max and min,
+ * but only once in the key.
+ *
+ * Rowstore rows have entries with min = max = the row's value, so two
+ * rowstore rows with the same key have equal entries, and the btree code
+ * enforces uniqueness among them when inserting, with its usual locking and
+ * waiting. A compressed segment has one entry for many rows, so a row in a
+ * segment conflicts with a new row without equal entries. Inserting a row
+ * therefore first looks for rows with the same key in the compressed
+ * segments, through the index itself, and then inserts the entry with the
+ * btree check.
+ *
+ * Segments are only created when the index is built, which conflicts with
+ * inserts, so the set of segments can only shrink while inserting: DML that
+ * decompresses a segment deletes it and moves its rows into the rowstore,
+ * where the btree check sees them. Checking the segments before inserting
+ * the entry also means that the inserting transaction waits for a
+ * transaction that decompresses a segment, not the other way around, which
+ * avoids deadlocks with the btree check of the decompressed rows.
+ */
+
+/*
+ * Describe the key of a sparse btree for an error message. This is like
+ * BuildIndexValueDescription(), but shows the value column once. Returns
+ * NULL if the user may not see the values.
+ */
+static char *
+sbtree_key_description(Relation index, const Datum *values, const bool *isnull)
+{
+	const Oid indrelid = index->rd_index->indrelid;
+	const int nkeys = IndexRelationGetNumberOfKeyAttributes(index) - 1;
+	StringInfoData buf;
+
+	if (check_enable_rls(indrelid, InvalidOid, true) == RLS_ENABLED)
+	{
+		return NULL;
+	}
+
+	if (pg_class_aclcheck(indrelid, GetUserId(), ACL_SELECT) != ACLCHECK_OK)
+	{
+		for (int i = 0; i < nkeys; i++)
+		{
+			if (pg_attribute_aclcheck(indrelid,
+									  index->rd_index->indkey.values[i],
+									  GetUserId(),
+									  ACL_SELECT) != ACLCHECK_OK)
+			{
+				return NULL;
+			}
+		}
+	}
+
+	initStringInfo(&buf);
+	appendStringInfoChar(&buf, '(');
+
+	for (int i = 0; i < nkeys; i++)
+	{
+		appendStringInfo(&buf,
+						 "%s%s",
+						 i > 0 ? ", " : "",
+						 quote_identifier(
+							 get_attname(indrelid, index->rd_index->indkey.values[i], false)));
+	}
+
+	appendStringInfoString(&buf, ")=(");
+
+	for (int i = 0; i < nkeys; i++)
+	{
+		const char *val = "null";
+
+		if (!isnull[i])
+		{
+			Oid foutoid;
+			bool typisvarlena;
+
+			getTypeOutputInfo(TupleDescAttr(RelationGetDescr(index), i)->atttypid,
+							  &foutoid,
+							  &typisvarlena);
+			val = OidOutputFunctionCall(foutoid, values[i]);
+		}
+
+		appendStringInfo(&buf, "%s%s", i > 0 ? ", " : "", val);
+	}
+
+	appendStringInfoChar(&buf, ')');
+	return buf.data;
+}
+
+static void
+sbtree_report_unique_violation(Relation index, Relation heaprel, const Datum *values,
+							   const bool *isnull)
+{
+	const char *key_desc = sbtree_key_description(index, values, isnull);
+
+	ereport(ERROR,
+			(errcode(ERRCODE_UNIQUE_VIOLATION),
+			 errmsg("duplicate key value violates unique constraint \"%s\"",
+					RelationGetRelationName(index)),
+			 key_desc ? errdetail("Key %s already exists.", key_desc) : 0,
+			 errtableconstraint(heaprel, RelationGetRelationName(index))));
+}
+
+/*
+ * Build equality scan keys on the leading columns and the value column.
+ * Returns false if a key value is NULL, which cannot conflict.
+ */
+static bool
+sbtree_unique_scankeys(Relation index, const Datum *values, const bool *isnull, ScanKey keys,
+					   FmgrInfo *eqprocs)
+{
+	const int nkeys = IndexRelationGetNumberOfKeyAttributes(index) - 1;
+
+	for (int i = 0; i < nkeys; i++)
+	{
+		if (isnull[i])
+		{
+			return false;
+		}
+
+		const Oid eqop = get_opfamily_member(index->rd_opfamily[i],
+											 index->rd_opcintype[i],
+											 index->rd_opcintype[i],
+											 BTEqualStrategyNumber);
+
+		if (!OidIsValid(eqop))
+		{
+			elog(ERROR,
+				 "missing equality operator for column %d of index \"%s\"",
+				 i + 1,
+				 RelationGetRelationName(index));
+		}
+
+		ScanKeyEntryInitialize(&keys[i],
+							   0,
+							   i + 1,
+							   BTEqualStrategyNumber,
+							   InvalidOid,
+							   index->rd_indcollation[i],
+							   get_opcode(eqop),
+							   values[i]);
+
+		if (eqprocs != NULL)
+		{
+			fmgr_info(get_opcode(eqop), &eqprocs[i]);
+		}
+	}
+
+	return true;
+}
+
+/*
+ * Check that the row in the slot has the key.
+ */
+static bool
+sbtree_row_has_key(Relation index, TupleTableSlot *slot, const ScanKeyData *keys, FmgrInfo *eqprocs)
+{
+	const int nkeys = IndexRelationGetNumberOfKeyAttributes(index) - 1;
+
+	for (int i = 0; i < nkeys; i++)
+	{
+		bool isnull;
+		const Datum value = slot_getattr(slot, index->rd_index->indkey.values[i], &isnull);
+
+		if (isnull ||
+			!DatumGetBool(
+				FunctionCall2Coll(&eqprocs[i], keys[i].sk_collation, value, keys[i].sk_argument)))
+		{
+			return false;
+		}
+	}
+
+	return true;
+}
+
+/*
+ * Check the visibility of the segment of a compressed row to a dirty
+ * snapshot, which also gives the transaction to wait for, if any.
+ */
+static bool
+sbtree_segment_is_visible(Relation heaprel, const ItemPointerData *tid, Snapshot dirty)
+{
+	const HypercoreInfo *hcinfo = RelationGetHypercoreInfo(heaprel);
+	Relation crel = table_open(hcinfo->compressed_relid, AccessShareLock);
+	TupleTableSlot *cslot = table_slot_create(crel, NULL);
+	ItemPointerData ctid;
+
+	hypercore_tid_decode(&ctid, (ItemPointer) tid);
+
+	const bool visible = table_tuple_fetch_row_version(crel, &ctid, dirty, cslot);
+
+	ExecDropSingleTupleTableSlot(cslot);
+	table_close(crel, AccessShareLock);
+	return visible;
+}
+
+/*
+ * Check that no compressed row has the key of a row being inserted.
+ *
+ * Waits for transactions that insert or delete a conflicting segment, except
+ * with UNIQUE_CHECK_PARTIAL, and raises an error on a conflict with
+ * UNIQUE_CHECK_YES. Returns false if there is a possible conflict.
+ */
+static bool
+sbtree_check_unique_compressed(Relation index, Relation heaprel, const Datum *values,
+							   const bool *isnull, IndexUniqueCheck checkUnique)
+{
+	const int nkeys = IndexRelationGetNumberOfKeyAttributes(index) - 1;
+	ScanKeyData keys[INDEX_MAX_KEYS];
+	FmgrInfo eqprocs[INDEX_MAX_KEYS];
+
+	if (!REL_IS_HYPERCORE(heaprel) || !sbtree_unique_scankeys(index, values, isnull, keys, eqprocs))
+	{
+		return true;
+	}
+
+	for (;;)
+	{
+		SnapshotData scan_snapshot;
+		SnapshotData dirty;
+		bool conflict = false;
+		ItemPointerData conflict_tid;
+
+		/* Find rows with the key in all segments that are not dead */
+		InitDirtySnapshot(scan_snapshot);
+		InitDirtySnapshot(dirty);
+
+		IndexScanDesc scan = index_beginscan_compat(heaprel, index, &scan_snapshot, NULL, nkeys, 0);
+		TupleTableSlot *slot = table_slot_create(heaprel, NULL);
+
+		index_rescan(scan, keys, nkeys, NULL, 0);
+
+		while (index_getnext_slot(scan, ForwardScanDirection, slot))
+		{
+			/* Rowstore rows are checked by the btree code */
+			if (!is_compressed_tid(&slot->tts_tid))
+			{
+				continue;
+			}
+
+			if (!sbtree_row_has_key(index, slot, keys, eqprocs))
+			{
+				continue;
+			}
+
+			/*
+			 * The index fetch can return a segment from a cache without
+			 * checking its visibility, so check it here, which also gives
+			 * the transaction to wait for.
+			 */
+			if (sbtree_segment_is_visible(heaprel, &slot->tts_tid, &dirty))
+			{
+				conflict = true;
+				conflict_tid = slot->tts_tid;
+				break;
+			}
+		}
+
+		index_endscan(scan);
+		ExecDropSingleTupleTableSlot(slot);
+
+		if (!conflict)
+		{
+			return true;
+		}
+
+		if (checkUnique == UNIQUE_CHECK_PARTIAL)
+		{
+			return false;
+		}
+
+		const TransactionId xwait = TransactionIdIsValid(dirty.xmin) ? dirty.xmin : dirty.xmax;
+
+		if (TransactionIdIsValid(xwait))
+		{
+			if (dirty.speculativeToken != 0)
+			{
+				SpeculativeInsertionWait(dirty.xmin, dirty.speculativeToken);
+			}
+			else
+			{
+				XactLockTableWait(xwait, heaprel, &conflict_tid, XLTW_InsertIndex);
+			}
+
+			/* Check again */
+			continue;
+		}
+
+		sbtree_report_unique_violation(index, heaprel, values, isnull);
+	}
+}
+
+/*
+ * Check the uniqueness of the rows when building a unique sparse btree.
+ *
+ * The btree build cannot check it, since a segment has a single entry for
+ * many rows, and segments with the same max and min do not need to have
+ * rows in common. Instead, sort the keys of all rows and look for
+ * duplicates. The rows visible to the build are the committed ones and
+ * those of the own transaction, since building the index locks out other
+ * writers.
+ */
+static void
+sbtree_check_unique_build(Relation heap, Relation index)
+{
+	const int nkeyatts = IndexRelationGetNumberOfKeyAttributes(index);
+	const int nkeys = nkeyatts - 1;
+	Datum values[INDEX_MAX_KEYS];
+	bool isnull[INDEX_MAX_KEYS];
+	FmgrInfo *cmpprocs[INDEX_MAX_KEYS];
+	MemoryContext tmpcxt = AllocSetContextCreate(CurrentMemoryContext,
+												 "Sparse btree unique check",
+												 ALLOCSET_DEFAULT_SIZES);
+	MemoryContext oldcxt = MemoryContextSwitchTo(tmpcxt);
+	Tuplesortstate *sort = tuplesort_begin_index_btree(heap,
+													   index,
+													   false,
+													   false,
+													   maintenance_work_mem,
+													   NULL,
+													   TUPLESORT_NONE);
+	TableScanDesc scan = table_beginscan(heap, SnapshotSelf, 0, NULL);
+	TupleTableSlot *slot = table_slot_create(heap, NULL);
+
+	for (int i = 0; i < nkeys; i++)
+	{
+		cmpprocs[i] = index_getprocinfo(index, i + 1, BTORDER_PROC);
+	}
+
+	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
+	{
+		bool anynull = false;
+
+		for (int i = 0; i < nkeyatts; i++)
+		{
+			values[i] = slot_getattr(slot, index->rd_index->indkey.values[i], &isnull[i]);
+			anynull |= isnull[i];
+		}
+
+		/* NULLs are distinct, so rows with NULLs cannot conflict */
+		if (!anynull)
+		{
+			tuplesort_putindextuplevalues(sort, index, &slot->tts_tid, values, isnull);
+		}
+
+		CHECK_FOR_INTERRUPTS();
+	}
+
+	table_endscan(scan);
+	ExecDropSingleTupleTableSlot(slot);
+	tuplesort_performsort(sort);
+
+	const TupleDesc itupdesc = RelationGetDescr(index);
+	IndexTuple prev = NULL;
+	IndexTuple itup;
+
+	while ((itup = tuplesort_getindextuple(sort, true)) != NULL)
+	{
+		if (prev != NULL)
+		{
+			bool equal = true;
+
+			for (int i = 0; i < nkeys && equal; i++)
+			{
+				bool null1;
+				bool null2;
+				const Datum v1 = index_getattr(prev, i + 1, itupdesc, &null1);
+				const Datum v2 = index_getattr(itup, i + 1, itupdesc, &null2);
+
+				equal = DatumGetInt32(
+							FunctionCall2Coll(cmpprocs[i], index->rd_indcollation[i], v1, v2)) == 0;
+			}
+
+			if (equal)
+			{
+				index_deform_tuple(itup, itupdesc, values, isnull);
+				const char *key_desc = sbtree_key_description(index, values, isnull);
+
+				ereport(ERROR,
+						(errcode(ERRCODE_UNIQUE_VIOLATION),
+						 errmsg("could not create unique index \"%s\"",
+								RelationGetRelationName(index)),
+						 key_desc ? errdetail("Key %s is duplicated.", key_desc) :
+									errdetail("Duplicate keys exist."),
+						 errtableconstraint(heap, RelationGetRelationName(index))));
+			}
+
+			pfree(prev);
+		}
+
+		prev = CopyIndexTuple(itup);
+	}
+
+	tuplesort_end(sort);
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(tmpcxt);
 }
 
 /* ------------------------------------------------------------------------
@@ -209,11 +962,12 @@ sbtree_beginscan(Relation rel, int nkeys, int norderbys)
 	scan->numberOfOrderBys = norderbys;
 
 	/*
-	 * Allocate room for at least one key: the ordered merge rescans the
-	 * inner btree with an IS NULL key to find segments with NULL values,
+	 * Allocate room for one key more than the outer scan has: the span bound
+	 * adds a key that stops equality scans, and the ordered merge rescans
+	 * the inner btree with an IS NULL key to find segments with NULL values,
 	 * also when the outer scan has no keys.
 	 */
-	state->btree_scan = btbeginscan(rel, Max(nkeys, 1), norderbys);
+	state->btree_scan = btbeginscan(rel, nkeys + 1, norderbys);
 	state->btree_scan->numberOfKeys = nkeys;
 	state->btree_scan->xs_snapshot = InvalidSnapshot;
 	/* RelationGetIndexScan uses palloc (not palloc0), so clear the fields
@@ -294,9 +1048,10 @@ sbtree_rescan(IndexScanDesc scan, ScanKey scankey, int nscankeys, ScanKey orderb
 		 * Equality (col = c) is a forward scan on "max >= c" with a "min <=
 		 * c" filter in sbtree_gettuple.
 		 */
-		ScanKeyData key;
+		ScanKeyData keys[2];
+		int nkeys = 1;
 
-		ScanKeyEntryInitialize(&key,
+		ScanKeyEntryInitialize(&keys[0],
 							   scankey[0].sk_flags,
 							   1,
 							   BTGreaterEqualStrategyNumber,
@@ -304,8 +1059,21 @@ sbtree_rescan(IndexScanDesc scan, ScanKey scankey, int nscankeys, ScanKey orderb
 							   scankey[0].sk_collation,
 							   state->ge_proc,
 							   state->arg);
-		state->btree_scan->numberOfKeys = 1;
-		btrescan(state->btree_scan, &key, 1, orderbys, norderbys);
+
+		/* Stop at the entries that are too far above c to contain it */
+		if (sbtree_span_scankey(scan->indexRelation,
+								scan->heapRelation,
+								1,
+								state->arg,
+								state->arg_subtype,
+								scankey[0].sk_collation,
+								&keys[1]))
+		{
+			nkeys++;
+		}
+
+		state->btree_scan->numberOfKeys = nkeys;
+		btrescan(state->btree_scan, keys, nkeys, orderbys, norderbys);
 	}
 	else if (state->qual_kind == SB_GREATER && nscankeys > 0)
 	{
@@ -370,8 +1138,10 @@ sbtree_gettuple(IndexScanDesc scan, ScanDirection dir)
 				 * scan already returned the entries with max = c, so they
 				 * must not be returned again.
 				 */
-				ScanKeyData key;
-				ScanKeyEntryInitialize(&key,
+				ScanKeyData keys[2];
+				int nkeys = 1;
+
+				ScanKeyEntryInitialize(&keys[0],
 									   0,
 									   1,
 									   state->less_equal ? BTGreaterStrategyNumber :
@@ -380,8 +1150,21 @@ sbtree_gettuple(IndexScanDesc scan, ScanDirection dir)
 									   InvalidOid,
 									   state->less_equal ? state->gt_proc : state->ge_proc,
 									   state->arg);
-				state->btree_scan->numberOfKeys = 1;
-				btrescan(state->btree_scan, &key, 1, NULL, 0);
+
+				/* Entries with min <= c have max <= c + W */
+				if (sbtree_span_scankey(scan->indexRelation,
+										scan->heapRelation,
+										1,
+										state->arg,
+										state->arg_subtype,
+										InvalidOid,
+										&keys[1]))
+				{
+					nkeys++;
+				}
+
+				state->btree_scan->numberOfKeys = nkeys;
+				btrescan(state->btree_scan, keys, nkeys, NULL, 0);
 				state->qual_kind = SB_EQUAL; /* Continue with equality logic */
 				dir = ForwardScanDirection;
 				continue;
@@ -549,11 +1332,39 @@ static IndexBuildResult *
 sbtree_build(Relation heap, Relation index, struct IndexInfo *indexInfo)
 {
 	IndexBuildResult *result;
+	IndexInfo btinfo = *indexInfo;
+
+	if (IndexRelationGetNumberOfKeyAttributes(index) < 2)
+	{
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+				 errmsg("sparse btree index \"%s\" needs the max and min of its value column",
+						RelationGetRelationName(index))));
+	}
+
+	if (indexInfo->ii_Unique && indexInfo->ii_NullsNotDistinct)
+	{
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("sparse btree indexes do not support NULLS NOT DISTINCT")));
+	}
+
+	/*
+	 * The btree build would compare entries rather than rows for uniqueness
+	 * (see sbtree_check_unique_build()).
+	 */
+	btinfo.ii_Unique = false;
+
 	Oid relam = sbtree_present_as_btree(index);
 
 	PG_TRY();
 	{
-		result = btbuild(heap, index, indexInfo);
+		result = btbuild(heap, index, &btinfo);
+
+		if (indexInfo->ii_Unique)
+		{
+			sbtree_check_unique_build(heap, index);
+		}
 	}
 	PG_FINALLY();
 	{
@@ -568,11 +1379,25 @@ static bool
 sbtree_insert(Relation index, Datum *values, bool *isnull, ItemPointer ht_ctid, Relation heapRel,
 			  IndexUniqueCheck checkUnique, bool indexUnchanged, struct IndexInfo *indexInfo)
 {
-	bool result;
+	bool result = true;
+	MemoryContext mcxt = CurrentMemoryContext;
+
+	if (checkUnique == UNIQUE_CHECK_EXISTING)
+	{
+		/* Only deferrable constraints use this, which need a btree */
+		elog(ERROR, "deferred unique checks are not supported by sparse btree indexes");
+	}
+
+	if (checkUnique != UNIQUE_CHECK_NO)
+	{
+		result = sbtree_check_unique_compressed(index, heapRel, values, isnull, checkUnique);
+	}
+
 	Oid relam = sbtree_present_as_btree(index);
 
 	PG_TRY();
 	{
+		/* The btree code checks uniqueness among the rowstore rows */
 		result = btinsert(index,
 						  values,
 						  isnull,
@@ -580,14 +1405,32 @@ sbtree_insert(Relation index, Datum *values, bool *isnull, ItemPointer ht_ctid, 
 						  heapRel,
 						  checkUnique,
 						  indexUnchanged,
-						  indexInfo);
+						  indexInfo) &&
+				 result;
 	}
-	PG_FINALLY();
+	PG_CATCH();
 	{
 		sbtree_restore_am(index, relam);
+		MemoryContextSwitchTo(mcxt);
+
+		ErrorData *edata = CopyErrorData();
+
+		if (edata->sqlerrcode != ERRCODE_UNIQUE_VIOLATION)
+		{
+			FreeErrorData(edata);
+			PG_RE_THROW();
+		}
+
+		/* Show the value column once in the key of the error */
+		const char *key_desc = sbtree_key_description(index, values, isnull);
+
+		FlushErrorState();
+		edata->detail = key_desc ? psprintf("Key %s already exists.", key_desc) : NULL;
+		ReThrowError(edata);
 	}
 	PG_END_TRY();
 
+	sbtree_restore_am(index, relam);
 	return result;
 }
 
@@ -708,7 +1551,8 @@ ts_sbtree_handler(PG_FUNCTION_ARGS)
 	amroutine->amcanorderbyop = false;
 	/* An ordered scan cannot change direction (see sbtree_merge.c) */
 	amroutine->amcanbackward = false;
-	amroutine->amcanunique = false;
+	/* See "Uniqueness" above */
+	amroutine->amcanunique = true;
 	amroutine->amcanmulticol = true;
 	amroutine->amoptionalkey = true;
 	amroutine->amsearcharray = true;
@@ -850,6 +1694,101 @@ sbtree_process_index_stmt(IndexStmt *stmt)
 	}
 
 	stmt->indexParams = lappend(stmt->indexParams, copyObject(last));
+}
+
+/*
+ * Intercept ALTER TABLE ... ADD PRIMARY KEY or UNIQUE on a Hypercore table
+ * when the last two key columns are the same.
+ *
+ * That is how pg_dump shows a constraint whose index is a unique sparse
+ * btree, since it lists the key columns of the index, which repeats the
+ * value column. PostgreSQL rejects a repeated column in a constraint, and
+ * would create a btree index, so create the sparse btree index and add the
+ * constraint to it, with the repeated column removed from the constraint's
+ * columns. Returns true if the constraint was added.
+ */
+bool
+sbtree_process_add_constraint(AlterTableStmt *alterstmt, Constraint *con)
+{
+	const int nkeys = list_length(con->keys);
+
+	if ((con->contype != CONSTR_PRIMARY && con->contype != CONSTR_UNIQUE) ||
+		con->indexname != NULL || con->conname == NULL || nkeys < 2 || con->including != NIL ||
+		con->deferrable || con->nulls_not_distinct ||
+		strcmp(strVal(list_nth(con->keys, nkeys - 2)), strVal(llast(con->keys))) != 0)
+	{
+		return false;
+	}
+
+	const Oid relid = AlterTableLookupRelation(alterstmt, ShareLock);
+	Relation rel = table_open(relid, NoLock);
+
+	if (!REL_IS_HYPERCORE(rel))
+	{
+		table_close(rel, NoLock);
+		return false;
+	}
+
+	IndexStmt *stmt = makeNode(IndexStmt);
+	ListCell *lc;
+
+	stmt->idxname = con->conname;
+	stmt->relation = alterstmt->relation;
+	stmt->accessMethod = "sparse_btree";
+	stmt->tableSpace = con->indexspace;
+	stmt->options = con->options;
+	stmt->unique = true;
+
+	foreach (lc, con->keys)
+	{
+		IndexElem *elem = makeNode(IndexElem);
+
+		elem->name = strVal(lfirst(lc));
+		elem->ordering = SORTBY_DEFAULT;
+		elem->nulls_ordering = SORTBY_NULLS_DEFAULT;
+		stmt->indexParams = lappend(stmt->indexParams, elem);
+	}
+
+	const ObjectAddress addr = DefineIndexCompat(relid,
+												 stmt,
+												 InvalidOid,
+												 InvalidOid,
+												 InvalidOid,
+												 -1,
+												 true,	/* is_alter_table */
+												 true,	/* check_rights */
+												 false, /* check_not_in_use */
+												 false, /* skip_build */
+												 false);
+	CommandCounterIncrement();
+
+	Relation index = index_open(addr.objectId, AccessShareLock);
+	IndexInfo *info = BuildIndexInfo(index);
+	const bool isprimary = con->contype == CONSTR_PRIMARY;
+	bits16 constr_flags = INDEX_CONSTR_CREATE_REMOVE_OLD_DEPS;
+
+	/* The constraint has the value column once */
+	info->ii_NumIndexAttrs--;
+	info->ii_NumIndexKeyAttrs--;
+
+	if (isprimary)
+	{
+		constr_flags |= INDEX_CONSTR_CREATE_MARK_AS_PRIMARY | INDEX_CONSTR_CREATE_UPDATE_INDEX;
+	}
+
+	index_constraint_create(rel,
+							addr.objectId,
+							InvalidOid,
+							info,
+							con->conname,
+							isprimary ? CONSTRAINT_PRIMARY : CONSTRAINT_UNIQUE,
+							constr_flags,
+							false,
+							false);
+
+	index_close(index, NoLock);
+	table_close(rel, NoLock);
+	return true;
 }
 
 void
