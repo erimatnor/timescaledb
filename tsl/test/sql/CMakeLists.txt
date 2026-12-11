@@ -214,6 +214,7 @@ if(CMAKE_BUILD_TYPE MATCHES Debug)
     hypercore_vacuum_full.sql
     hypercore_format.sql
     hypercore_sbtree.sql
+    hypercore_sbtree_text.sql
     hypercore_sparse_indexes.sql
     hypercore_unique.sql
     hypercore_vectoragg.sql

@@ -119,6 +119,15 @@ DEFAULT FOR TYPE date USING sparse_btree AS
 	OPERATOR 5 > (date, date),
 	FUNCTION 1 (date, date) date_cmp(date, date);
 
+CREATE OPERATOR CLASS text_sbtree_ops
+DEFAULT FOR TYPE text USING sparse_btree AS
+	OPERATOR 1 < (text, text),
+	OPERATOR 2 <= (text, text),
+	OPERATOR 3 = (text, text),
+	OPERATOR 4 >= (text, text),
+	OPERATOR 5 > (text, text),
+	FUNCTION 1 (text, text) bttextcmp(text, text);
+
 -- See the NOTE above the sparse btree operator classes about the planning
 -- cost of these operators.
 --

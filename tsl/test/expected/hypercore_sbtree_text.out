@@ -1,0 +1,351 @@
+-- This file and its contents are licensed under the Timescale License.
+-- Please see the included NOTICE for copyright information and
+-- LICENSE-TIMESCALE for a copy of the license.
+-- Tests for sparse btree indexes on text columns of Hypercore chunks.
+\c :TEST_DBNAME :ROLE_SUPERUSER
+CREATE FUNCTION compare_scans(query text)
+RETURNS TABLE(rows bigint, differences bigint) LANGUAGE plpgsql AS $$
+BEGIN
+    SET LOCAL enable_indexscan = off;
+    SET LOCAL enable_bitmapscan = off;
+    EXECUTE format('CREATE TEMP TABLE seq_rows AS %s', query);
+    SET LOCAL enable_indexscan = on;
+    SET LOCAL enable_bitmapscan = on;
+    SET LOCAL enable_seqscan = off;
+    EXECUTE format('CREATE TEMP TABLE index_rows AS %s', query);
+    RETURN QUERY SELECT (SELECT count(*) FROM seq_rows),
+        (SELECT count(*) FROM ((TABLE seq_rows EXCEPT ALL TABLE index_rows)
+                               UNION ALL (TABLE index_rows EXCEPT ALL TABLE seq_rows)) d);
+    DROP TABLE seq_rows, index_rows;
+END
+$$;
+-- The access methods of the indexes of the first chunk of a hypertable
+CREATE VIEW chunk_indexes AS
+SELECT h.hypertable_name,
+       regexp_replace(c.relname, '^_hyper_[0-9]+_[0-9]+_chunk_', '') AS index,
+       am.amname, i.indisunique
+FROM timescaledb_information.hypertables h
+CROSS JOIN LATERAL (SELECT ch FROM show_chunks(format('%I', h.hypertable_name)) ch
+                    ORDER BY ch LIMIT 1) ch
+JOIN pg_index i ON i.indrelid = ch.ch
+JOIN pg_class c ON c.oid = i.indexrelid
+JOIN pg_am am ON am.oid = c.relam;
+-- Daily weather observations, with one row per station, day and element
+CREATE TABLE weather(
+    day date NOT NULL,
+    element text NOT NULL,
+    station text NOT NULL,
+    value int,
+    note text
+);
+SELECT create_hypertable('weather', by_range('day', interval '10 days'));
+ create_hypertable 
+-------------------
+ (1,t)
+
+ALTER TABLE weather SET (timescaledb.compress,
+                         timescaledb.compress_segmentby = 'day, element',
+                         timescaledb.compress_orderby = 'station');
+ALTER TABLE weather SET ACCESS METHOD hypercore;
+-- A unique index with one text column that is not a segmentby column is a
+-- unique sparse btree, as is a regular index with the segmentby columns
+-- first. The orderby column has min/max metadata, the note column not.
+CREATE UNIQUE INDEX weather_key ON weather (station, day, element);
+CREATE INDEX weather_element_note ON weather (element, note);
+-- With text_pattern_ops, which orders values differently, the index is a
+-- btree
+CREATE INDEX weather_station_pattern ON weather (element, station text_pattern_ops);
+INSERT INTO weather
+SELECT '2024-01-01'::date + d, e, format('ST%s', lpad(s::text, 5, '0')), d * 100 + s,
+       CASE WHEN s % 7 = 0 THEN NULL ELSE format('note %s', (s * 37) % 101) END
+FROM generate_series(0, 19) d,
+     unnest(array['PRCP', 'SNOW', 'TMAX', 'TMIN']) e,
+     generate_series(1, 300) s;
+SELECT count(compress_chunk(c)) FROM show_chunks('weather') c;
+ count 
+-------
+     3
+
+SELECT * FROM chunk_indexes WHERE hypertable_name = 'weather' ORDER BY index;
+ hypertable_name |          index          |    amname    | indisunique 
+-----------------+-------------------------+--------------+-------------
+ weather         | weather_day_idx         | btree        | f
+ weather         | weather_element_note    | sparse_btree | f
+ weather         | weather_key             | sparse_btree | t
+ weather         | weather_station_pattern | btree        | f
+
+DROP INDEX weather_station_pattern;
+CREATE TABLE queries(q text);
+INSERT INTO queries VALUES
+       ($$SELECT * FROM weather WHERE station = 'ST00042'$$),
+       ($$SELECT * FROM weather WHERE station = 'ST00042' AND day = '2024-01-05' AND element = 'TMAX'$$),
+       ($$SELECT * FROM weather WHERE station = 'nothing'$$),
+       ($$SELECT * FROM weather WHERE station < 'ST00010'$$),
+       ($$SELECT * FROM weather WHERE station <= 'ST00010'$$),
+       ($$SELECT * FROM weather WHERE station > 'ST00290'$$),
+       ($$SELECT * FROM weather WHERE station BETWEEN 'ST00100' AND 'ST00105'$$),
+       ($$SELECT * FROM weather WHERE station LIKE 'ST0001%'$$),
+       ($$SELECT * FROM weather WHERE element = 'SNOW' AND note = 'note 37'$$),
+       ($$SELECT * FROM weather WHERE element = 'SNOW' AND note > 'note 98'$$),
+       ($$SELECT * FROM weather WHERE element = 'SNOW' AND note IS NULL$$),
+       ($$SELECT * FROM weather WHERE element = 'TMIN' ORDER BY note LIMIT 10$$),
+       ($$SELECT * FROM weather WHERE element = 'TMIN' ORDER BY note DESC NULLS LAST LIMIT 10$$),
+       ($$SELECT * FROM weather WHERE day = '2024-01-03' AND element = 'PRCP' ORDER BY station LIMIT 10$$);
+SELECT q, s.* FROM queries, LATERAL compare_scans(q) s;
+                                               q                                               | rows | differences 
+-----------------------------------------------------------------------------------------------+------+-------------
+ SELECT * FROM weather WHERE station = 'ST00042'                                               |   80 |           0
+ SELECT * FROM weather WHERE station = 'ST00042' AND day = '2024-01-05' AND element = 'TMAX'   |    1 |           0
+ SELECT * FROM weather WHERE station = 'nothing'                                               |    0 |           0
+ SELECT * FROM weather WHERE station < 'ST00010'                                               |  720 |           0
+ SELECT * FROM weather WHERE station <= 'ST00010'                                              |  800 |           0
+ SELECT * FROM weather WHERE station > 'ST00290'                                               |  800 |           0
+ SELECT * FROM weather WHERE station BETWEEN 'ST00100' AND 'ST00105'                           |  480 |           0
+ SELECT * FROM weather WHERE station LIKE 'ST0001%'                                            |  800 |           0
+ SELECT * FROM weather WHERE element = 'SNOW' AND note = 'note 37'                             |   40 |           0
+ SELECT * FROM weather WHERE element = 'SNOW' AND note > 'note 98'                             |   40 |           0
+ SELECT * FROM weather WHERE element = 'SNOW' AND note IS NULL                                 |  840 |           0
+ SELECT * FROM weather WHERE element = 'TMIN' ORDER BY note LIMIT 10                           |   10 |           0
+ SELECT * FROM weather WHERE element = 'TMIN' ORDER BY note DESC NULLS LAST LIMIT 10           |   10 |           0
+ SELECT * FROM weather WHERE day = '2024-01-03' AND element = 'PRCP' ORDER BY station LIMIT 10 |   10 |           0
+
+-- The plans use the sparse btrees
+SET enable_seqscan = off;
+EXPLAIN (costs off)
+SELECT * FROM weather WHERE station = 'ST00042' AND day = '2024-01-05' AND element = 'TMAX';
+--- QUERY PLAN ---
+ Index Scan using _hyper_1_1_chunk_weather_key on _hyper_1_1_chunk
+   Index Cond: ((day = '01-05-2024'::date) AND (element = 'TMAX'::text) AND (station = 'ST00042'::text))
+
+EXPLAIN (costs off)
+SELECT * FROM weather WHERE element = 'SNOW' AND note = 'note 37';
+--- QUERY PLAN ---
+ Append
+   ->  Index Scan using _hyper_1_1_chunk_weather_element_note on _hyper_1_1_chunk
+         Index Cond: ((element = 'SNOW'::text) AND (note = 'note 37'::text))
+   ->  Index Scan using _hyper_1_2_chunk_weather_element_note on _hyper_1_2_chunk
+         Index Cond: ((element = 'SNOW'::text) AND (note = 'note 37'::text))
+   ->  Index Scan using _hyper_1_3_chunk_weather_element_note on _hyper_1_3_chunk
+         Index Cond: ((element = 'SNOW'::text) AND (note = 'note 37'::text))
+
+EXPLAIN (costs off)
+SELECT * FROM weather WHERE day = '2024-01-03' AND element = 'PRCP' ORDER BY station LIMIT 10;
+--- QUERY PLAN ---
+ Limit
+   ->  Index Scan using _hyper_1_1_chunk_weather_key on _hyper_1_1_chunk
+         Index Cond: ((day = '01-03-2024'::date) AND (element = 'PRCP'::text))
+
+RESET enable_seqscan;
+SELECT * FROM weather WHERE station = 'ST00042' AND day = '2024-01-05' AND element = 'TMAX';
+    day     | element | station | value | note 
+------------+---------+---------+-------+------
+ 01-05-2024 | TMAX    | ST00042 |   442 | 
+
+SELECT station, note FROM weather
+WHERE element = 'TMIN' AND day = '2024-01-02' ORDER BY note, station LIMIT 5;
+ station |  note   
+---------+---------
+ ST00101 | note 0
+ ST00202 | note 0
+ ST00071 | note 1
+ ST00172 | note 1
+ ST00003 | note 10
+
+-- Uniqueness against compressed rows and rowstore rows
+\set ON_ERROR_STOP 0
+INSERT INTO weather VALUES ('2024-01-05', 'TMAX', 'ST00042', 0);
+ERROR:  duplicate key value violates unique constraint "_hyper_1_1_chunk_weather_key"
+\set ON_ERROR_STOP 1
+INSERT INTO weather VALUES ('2024-01-05', 'TMAX', 'ST99999', 0);
+\set ON_ERROR_STOP 0
+INSERT INTO weather VALUES ('2024-01-05', 'TMAX', 'ST99999', 1);
+ERROR:  duplicate key value violates unique constraint "_hyper_1_1_chunk_weather_key"
+\set ON_ERROR_STOP 1
+INSERT INTO weather VALUES ('2024-01-05', 'TMAX', 'ST00042', 0), ('2024-01-05', 'TMAX', 'ST00043', 0)
+ON CONFLICT DO NOTHING;
+INSERT INTO weather VALUES ('2024-01-05', 'TMAX', 'ST00042', 0), ('2024-01-05', 'TMAX', 'ST99998', 0)
+ON CONFLICT (station, day, element) DO UPDATE SET value = -1;
+SELECT * FROM weather
+WHERE day = '2024-01-05' AND element = 'TMAX' AND station IN ('ST00042', 'ST99998', 'ST99999')
+ORDER BY station;
+    day     | element | station | value | note 
+------------+---------+---------+-------+------
+ 01-05-2024 | TMAX    | ST00042 |    -1 | 
+ 01-05-2024 | TMAX    | ST99998 |     0 | 
+ 01-05-2024 | TMAX    | ST99999 |     0 | 
+
+-- Building a unique index finds duplicates among compressed rows
+SELECT count(compress_chunk(c, recompress => true)) FROM show_chunks('weather') c;
+ count 
+-------
+     3
+
+\set ON_ERROR_STOP 0
+CREATE UNIQUE INDEX weather_element_station ON weather (day, element, note);
+ERROR:  could not create unique index "_hyper_1_1_chunk_weather_element_station"
+\set ON_ERROR_STOP 1
+SELECT q, s.* FROM queries, LATERAL compare_scans(q) s;
+                                               q                                               | rows | differences 
+-----------------------------------------------------------------------------------------------+------+-------------
+ SELECT * FROM weather WHERE station = 'ST00042'                                               |   80 |           0
+ SELECT * FROM weather WHERE station = 'ST00042' AND day = '2024-01-05' AND element = 'TMAX'   |    1 |           0
+ SELECT * FROM weather WHERE station = 'nothing'                                               |    0 |           0
+ SELECT * FROM weather WHERE station < 'ST00010'                                               |  720 |           0
+ SELECT * FROM weather WHERE station <= 'ST00010'                                              |  800 |           0
+ SELECT * FROM weather WHERE station > 'ST00290'                                               |  802 |           0
+ SELECT * FROM weather WHERE station BETWEEN 'ST00100' AND 'ST00105'                           |  480 |           0
+ SELECT * FROM weather WHERE station LIKE 'ST0001%'                                            |  800 |           0
+ SELECT * FROM weather WHERE element = 'SNOW' AND note = 'note 37'                             |   40 |           0
+ SELECT * FROM weather WHERE element = 'SNOW' AND note > 'note 98'                             |   40 |           0
+ SELECT * FROM weather WHERE element = 'SNOW' AND note IS NULL                                 |  840 |           0
+ SELECT * FROM weather WHERE element = 'TMIN' ORDER BY note LIMIT 10                           |   10 |           0
+ SELECT * FROM weather WHERE element = 'TMIN' ORDER BY note DESC NULLS LAST LIMIT 10           |   10 |           0
+ SELECT * FROM weather WHERE day = '2024-01-03' AND element = 'PRCP' ORDER BY station LIMIT 10 |   10 |           0
+
+-- An index with another collation than the column computes the segments'
+-- min and max with its collation instead of using the metadata
+CREATE INDEX weather_station_c ON weather (day, element, station COLLATE "C");
+SELECT * FROM chunk_indexes WHERE index LIKE '%weather_station_c' ORDER BY index;
+ hypertable_name |       index       |    amname    | indisunique 
+-----------------+-------------------+--------------+-------------
+ weather         | weather_station_c | sparse_btree | f
+
+SET enable_seqscan = off;
+SELECT count(*) FROM weather WHERE day = '2024-01-03' AND element = 'SNOW'
+                               AND station COLLATE "C" > 'ST00290';
+ count 
+-------
+    10
+
+RESET enable_seqscan;
+SELECT count(*) FROM weather WHERE day = '2024-01-03' AND element = 'SNOW'
+                               AND station COLLATE "C" > 'ST00290';
+ count 
+-------
+    10
+
+DROP INDEX weather_station_c;
+-- Direct compression of INSERT batches adds the segment entries. The small
+-- COPY goes to the rowstore.
+CREATE TABLE notes(
+    time timestamptz NOT NULL,
+    device text NOT NULL,
+    label text
+);
+SELECT create_hypertable('notes', by_range('time', interval '1 day'));
+ create_hypertable 
+-------------------
+ (2,t)
+
+ALTER TABLE notes SET (timescaledb.compress,
+                       timescaledb.compress_segmentby = 'device',
+                       timescaledb.compress_orderby = 'time');
+ALTER TABLE notes SET ACCESS METHOD hypercore;
+CREATE INDEX notes_device_label ON notes (device, label);
+INSERT INTO notes
+SELECT '2024-01-01'::timestamptz + i * interval '1 minute', format('dev%s', i % 3),
+       CASE WHEN i % 11 = 0 THEN NULL ELSE md5(i::text) END
+FROM generate_series(0, 999) i;
+COPY notes FROM STDIN;
+SELECT * FROM chunk_indexes WHERE hypertable_name = 'notes' ORDER BY index;
+ hypertable_name |       index        |    amname    | indisunique 
+-----------------+--------------------+--------------+-------------
+ notes           | notes_device_label | sparse_btree | f
+ notes           | notes_time_idx     | sparse_btree | f
+
+-- All rows are in compressed segments
+SELECT count(*) FILTER (WHERE _timescaledb_debug.is_compressed_tid(ctid)) AS compressed,
+       count(*)
+FROM notes;
+ compressed | count 
+------------+-------
+       1000 |  1003
+
+DELETE FROM queries;
+INSERT INTO queries VALUES
+       ($$SELECT * FROM notes WHERE device = 'dev1' AND label = 'zzz'$$),
+       ($$SELECT * FROM notes WHERE device = 'dev1' AND label = 'aaa'$$),
+       ($$SELECT * FROM notes WHERE device = 'dev2' AND label > 'f'$$),
+       ($$SELECT * FROM notes WHERE device = 'dev0' AND label < '1'$$),
+       ($$SELECT * FROM notes WHERE device = 'dev2' AND label IS NULL$$),
+       ($$SELECT * FROM notes WHERE device = 'dev0' ORDER BY label LIMIT 20$$);
+SELECT q, s.* FROM queries, LATERAL compare_scans(q) s;
+                                 q                                 | rows | differences 
+-------------------------------------------------------------------+------+-------------
+ SELECT * FROM notes WHERE device = 'dev1' AND label = 'zzz'       |    1 |           0
+ SELECT * FROM notes WHERE device = 'dev1' AND label = 'aaa'       |    1 |           0
+ SELECT * FROM notes WHERE device = 'dev2' AND label > 'f'         |   25 |           0
+ SELECT * FROM notes WHERE device = 'dev0' AND label < '1'         |   32 |           0
+ SELECT * FROM notes WHERE device = 'dev2' AND label IS NULL       |   31 |           0
+ SELECT * FROM notes WHERE device = 'dev0' ORDER BY label LIMIT 20 |   20 |           0
+
+-- A sparse btree on only a text column, which ArrowIndexScan scans for
+-- the segments with values in the range
+CREATE INDEX notes_label ON notes USING sparse_btree (label);
+SET enable_seqscan = off;
+EXPLAIN (costs off) SELECT count(*) FROM notes WHERE label = 'zzz';
+--- QUERY PLAN ---
+ Finalize Aggregate
+   ->  Append
+         ->  Custom Scan (VectorAgg)
+               ->  Custom Scan (ArrowIndexScan) on _hyper_2_4_chunk
+                     Index: _hyper_2_4_chunk_notes_label
+                     Pruning Cond: (label = 'zzz'::text)
+                     Vectorized Filter: (label = 'zzz'::text)
+         ->  Custom Scan (VectorAgg)
+               ->  Custom Scan (ArrowIndexScan) on _hyper_2_5_chunk
+                     Index: _hyper_2_5_chunk_notes_label
+                     Pruning Cond: (label = 'zzz'::text)
+                     Vectorized Filter: (label = 'zzz'::text)
+
+SELECT count(*) FROM notes WHERE label = 'zzz';
+ count 
+-------
+     1
+
+SELECT count(*) FROM notes WHERE label > 'f';
+ count 
+-------
+    59
+
+SELECT count(*) FROM notes WHERE label <= '1';
+ count 
+-------
+    71
+
+SELECT count(*) FROM notes WHERE label < '1';
+ count 
+-------
+    71
+
+SELECT count(*) FROM notes WHERE label BETWEEN 'a' AND 'b';
+ count 
+-------
+    56
+
+RESET enable_seqscan;
+SELECT count(*) FROM notes WHERE label = 'zzz';
+ count 
+-------
+     1
+
+SELECT count(*) FROM notes WHERE label > 'f';
+ count 
+-------
+    59
+
+SELECT count(*) FROM notes WHERE label <= '1';
+ count 
+-------
+    71
+
+SELECT count(*) FROM notes WHERE label < '1';
+ count 
+-------
+    71
+
+SELECT count(*) FROM notes WHERE label BETWEEN 'a' AND 'b';
+ count 
+-------
+    56
+

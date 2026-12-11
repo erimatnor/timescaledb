@@ -916,6 +916,7 @@ zonemap_build_segment_entry(ZonemapBuildState *state, TupleTableSlot *slot)
 		 */
 		arrow_slot_get_column_minmax(slot,
 									 info->columns[i].attno,
+									 InvalidOid,
 									 &minvals[i],
 									 &maxvals[i],
 									 &nulls[i]);
@@ -1563,6 +1564,7 @@ zonemap_insert(Relation rel, Datum *values, bool *isnull, ItemPointer ht_ctid, R
 		{
 			arrow_slot_get_column_minmax(segslot,
 										 info->columns[i].attno,
+										 InvalidOid,
 										 &minvals[i],
 										 &maxvals[i],
 										 &nulls[i]);

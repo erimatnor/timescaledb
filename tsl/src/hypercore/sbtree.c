@@ -106,6 +106,7 @@ typedef struct SBTreeScanState
 	Datum hi_arg;	 /* Upper-bound constant for range quals (min <= hi) */
 	bool have_hi;	 /* Whether an upper bound was provided */
 	Oid typid;		 /* Type of the indexed column */
+	Oid collation;	 /* Collation of the indexed column */
 	Oid cmp_proc;	 /* B-tree comparison function for the type */
 	FmgrInfo cmp_finfo;
 	Oid ge_proc; /* The >= operator function for translated scankeys */
@@ -1291,6 +1292,7 @@ sbtree_init_segment_mode(SBTreeScanState *state, Relation rel)
 		TypeCacheEntry *tce = lookup_type_cache(attr->atttypid, TYPECACHE_BTREE_OPFAMILY);
 
 		state->typid = attr->atttypid;
+		state->collation = rel->rd_indcollation[0];
 		state->cmp_proc =
 			get_opfamily_proc(tce->btree_opf, tce->type_id, tce->type_id, BTORDER_PROC);
 		fmgr_info(state->cmp_proc, &state->cmp_finfo);
@@ -1556,7 +1558,7 @@ sbtree_gettuple(IndexScanDesc scan, ScanDirection dir)
 									   state->less_equal ? BTGreaterStrategyNumber :
 														   BTGreaterEqualStrategyNumber,
 									   state->typid,
-									   InvalidOid,
+									   state->collation,
 									   state->less_equal ? state->gt_proc : state->ge_proc,
 									   state->arg);
 
@@ -1566,7 +1568,7 @@ sbtree_gettuple(IndexScanDesc scan, ScanDirection dir)
 										1,
 										state->arg,
 										state->arg_subtype,
-										InvalidOid,
+										state->collation,
 										&keys[1]))
 				{
 					nkeys++;
@@ -1624,7 +1626,8 @@ sbtree_gettuple(IndexScanDesc scan, ScanDirection dir)
 					continue; /* NULL min: conservative skip */
 				}
 
-				Datum cmp = FunctionCall2Coll(&state->cmp_finfo, InvalidOid, minval, state->arg);
+				Datum cmp =
+					FunctionCall2Coll(&state->cmp_finfo, state->collation, minval, state->arg);
 
 				/*
 				 * min > c: this entry is entirely above c. Later entries
@@ -1651,8 +1654,10 @@ sbtree_gettuple(IndexScanDesc scan, ScanDirection dir)
 
 					if (!isnull)
 					{
-						Datum cmp =
-							FunctionCall2Coll(&state->cmp_finfo, InvalidOid, minval, state->hi_arg);
+						Datum cmp = FunctionCall2Coll(&state->cmp_finfo,
+													  state->collation,
+													  minval,
+													  state->hi_arg);
 
 						if (DatumGetInt32(cmp) > 0)
 						{
@@ -1870,7 +1875,7 @@ sbtree_insert_segment(Relation index, Datum *values, bool *isnull, ItemPointer t
 		elog(ERROR, "compressed segment for sparse btree entry not found");
 	}
 
-	arrow_slot_get_column_minmax(slot, attno, &min, &max, &allnull);
+	arrow_slot_get_column_minmax(slot, attno, index->rd_indcollation[maxcol], &min, &max, &allnull);
 
 	if (!allnull && !column->is_segmentby && !notnull)
 	{

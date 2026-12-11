@@ -350,6 +350,19 @@ chunk_index_sparse_btree_order(Relation chunkrel, Oid hypertable_relid, Relation
 			return false;
 		}
 
+		/*
+		 * The sparse btree operator classes order values like the default
+		 * btree operator classes, so other ones, like text_pattern_ops,
+		 * need a btree.
+		 */
+		const Oid btree_opclass = GetDefaultOpClass(attr->atttypid, BTREE_AM_OID);
+
+		if (!OidIsValid(btree_opclass) ||
+			template_indexrel->rd_opfamily[i] != get_opclass_family(btree_opclass))
+		{
+			return false;
+		}
+
 		if (is_segmentby)
 		{
 			/* A regular index must have the segmentby columns first */

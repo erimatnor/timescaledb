@@ -11,6 +11,10 @@
 #include <executor/execdebug.h>
 #include <executor/tuptable.h>
 #include <storage/itemptr.h>
+#include <utils/datum.h>
+#include <utils/lsyscache.h>
+#include <utils/sortsupport.h>
+#include <utils/typcache.h>
 
 #include "compat/compat.h"
 
@@ -883,15 +887,70 @@ tts_arrow_copy_minimal_tuple(TupleTableSlot *slot
 }
 
 /*
+ * Compute min/max over an arrow array of variable-length values with the
+ * type's ordering under a collation. The results are copies, since the
+ * values that arrow_get_datum() returns for text share a buffer.
+ */
+static bool
+arrow_column_minmax_varlen(const ArrowArray *arr, Oid typid, Oid collation, Datum *minval,
+						   Datum *maxval)
+{
+	const TypeCacheEntry *tce = lookup_type_cache(typid, TYPECACHE_LT_OPR);
+	SortSupportData ssup = {
+		.ssup_cxt = CurrentMemoryContext,
+		.ssup_collation = collation,
+	};
+	bool found = false;
+
+	if (!OidIsValid(tce->lt_opr))
+	{
+		elog(ERROR, "no ordering operator for type %s", format_type_be(typid));
+	}
+
+	PrepareSortSupportFromOrderingOp(tce->lt_opr, &ssup);
+
+	for (int i = 0; i < arr->length; i++)
+	{
+		const NullableDatum datum = arrow_get_datum(arr, typid, -1, i);
+
+		if (datum.isnull)
+		{
+			continue;
+		}
+
+		if (!found)
+		{
+			*minval = datumCopy(datum.value, false, -1);
+			*maxval = datumCopy(datum.value, false, -1);
+			found = true;
+		}
+		else if (ApplySortComparator(datum.value, false, *minval, false, &ssup) < 0)
+		{
+			pfree(DatumGetPointer(*minval));
+			*minval = datumCopy(datum.value, false, -1);
+		}
+		else if (ApplySortComparator(datum.value, false, *maxval, false, &ssup) > 0)
+		{
+			pfree(DatumGetPointer(*maxval));
+			*maxval = datumCopy(datum.value, false, -1);
+		}
+	}
+
+	return found;
+}
+
+/*
  * Compute min/max over an arrow array of batch values. Returns allnull=true
- * if the array has no non-NULL values.
+ * if the array has no non-NULL values. The collation orders values of
+ * collatable types.
  *
  * The per-type loops are deliberately simple so the compiler can
  * auto-vectorize them. NaN follows PostgreSQL semantics: it is greater than
  * any non-NaN value.
  */
 void
-arrow_column_minmax(const ArrowArray *arr, Oid typid, Datum *minval, Datum *maxval, bool *allnull)
+arrow_column_minmax(const ArrowArray *arr, Oid typid, Oid collation, Datum *minval, Datum *maxval,
+					bool *allnull)
 {
 	const uint64 *validity = (const uint64 *) arr->buffers[0];
 	const int n = arr->length;
@@ -998,6 +1057,9 @@ arrow_column_minmax(const ArrowArray *arr, Oid typid, Datum *minval, Datum *maxv
 			}
 			break;
 		}
+		case -1:
+			found = arrow_column_minmax_varlen(arr, typid, collation, &minv, &maxv);
+			break;
 		default:
 			elog(ERROR, "unsupported value length %d for arrow min/max", typlen);
 	}
@@ -1011,19 +1073,21 @@ arrow_column_minmax(const ArrowArray *arr, Oid typid, Datum *minval, Datum *maxv
 
 /*
  * Get the (min, max) value range for a column of the compressed batch
- * backing the arrow slot.
+ * backing the arrow slot, ordered by a collation, or the column's collation
+ * if it is invalid.
  *
  * For segmentby columns, the (single) segment value is returned as both min
  * and max. For orderby columns, the segment's min/max sparse-index metadata
- * is used. For other columns, the batch's values are decompressed (via the
- * arrow cache) and min/max is computed from them.
+ * is used, which has the column's collation. For other columns, and other
+ * collations, the batch's values are decompressed (via the arrow cache) and
+ * min/max is computed from them.
  *
  * Returns the value range in minval/maxval, and sets isnull if the column
  * has no non-NULL values in the batch.
  */
 void
-arrow_slot_get_column_minmax(TupleTableSlot *slot, AttrNumber attno, Datum *minval, Datum *maxval,
-							 bool *isnull)
+arrow_slot_get_column_minmax(TupleTableSlot *slot, AttrNumber attno, Oid collation, Datum *minval,
+							 Datum *maxval, bool *isnull)
 {
 	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
 
@@ -1065,7 +1129,15 @@ arrow_slot_get_column_minmax(TupleTableSlot *slot, AttrNumber attno, Datum *minv
 		return;
 	}
 
-	if (hypercore_column_has_minmax(column))
+	const Oid attcollation =
+		TupleDescAttr(slot->tts_tupleDescriptor, AttrNumberGetAttrOffset(attno))->attcollation;
+
+	if (!OidIsValid(collation))
+	{
+		collation = attcollation;
+	}
+
+	if (hypercore_column_has_minmax(column) && collation == attcollation)
 	{
 		bool maxnull;
 
@@ -1082,7 +1154,7 @@ arrow_slot_get_column_minmax(TupleTableSlot *slot, AttrNumber attno, Datum *minv
 	 */
 	const ArrowArray *arr = arrow_slot_get_array(slot, attno);
 
-	arrow_column_minmax(arr, column->typid, minval, maxval, isnull);
+	arrow_column_minmax(arr, column->typid, collation, minval, maxval, isnull);
 }
 
 const ArrowArray *

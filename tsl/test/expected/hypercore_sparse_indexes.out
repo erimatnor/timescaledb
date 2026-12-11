@@ -72,7 +72,7 @@ SELECT * FROM chunk_indexes(:'chunk1');
 --------------------------+--------------+------------------------------------------------
  readings_device_idx      | btree        | (device)
  readings_device_time_idx | sparse_btree | (device, "time", "time")
- readings_location_idx    | btree        | (location)
+ readings_location_idx    | sparse_btree | (location, location)
  readings_partial_idx     | btree        | ("time") WHERE (temp > '20'::double precision)
  readings_temp_time_idx   | btree        | (temp, "time")
  readings_time_idx        | sparse_btree | ("time" DESC, "time" DESC)
@@ -181,7 +181,7 @@ SELECT * FROM chunk_indexes(:'chunk2');
 --------------------------+--------------+------------------------------------------------
  readings_device_idx      | btree        | (device)
  readings_device_time_idx | sparse_btree | (device, "time", "time")
- readings_location_idx    | btree        | (location)
+ readings_location_idx    | sparse_btree | (location, location)
  readings_partial_idx     | btree        | ("time") WHERE (temp > '20'::double precision)
  readings_temp_time_idx   | btree        | (temp, "time")
  readings_time_idx        | sparse_btree | ("time" DESC, "time" DESC)

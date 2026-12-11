@@ -110,10 +110,10 @@ struct HypercoreInfo;
 
 extern const TupleTableSlotOps TTSOpsArrowTuple;
 
-extern void arrow_column_minmax(const ArrowArray *arr, Oid typid, Datum *minval, Datum *maxval,
-								bool *allnull);
-extern void arrow_slot_get_column_minmax(TupleTableSlot *slot, AttrNumber attno, Datum *minval,
-										 Datum *maxval, bool *isnull);
+extern void arrow_column_minmax(const ArrowArray *arr, Oid typid, Oid collation, Datum *minval,
+								Datum *maxval, bool *allnull);
+extern void arrow_slot_get_column_minmax(TupleTableSlot *slot, AttrNumber attno, Oid collation,
+										 Datum *minval, Datum *maxval, bool *isnull);
 
 extern const int16 *arrow_slot_get_attribute_offset_map_slow(TupleTableSlot *slot);
 

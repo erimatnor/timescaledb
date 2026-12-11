@@ -547,6 +547,15 @@ DEFAULT FOR TYPE date USING sparse_btree AS
 	OPERATOR 5 > (date, date),
 	FUNCTION 1 (date, date) date_cmp(date, date);
 
+CREATE OPERATOR CLASS text_sbtree_ops
+DEFAULT FOR TYPE text USING sparse_btree AS
+	OPERATOR 1 < (text, text),
+	OPERATOR 2 <= (text, text),
+	OPERATOR 3 = (text, text),
+	OPERATOR 4 >= (text, text),
+	OPERATOR 5 > (text, text),
+	FUNCTION 1 (text, text) bttextcmp(text, text);
+
 -- Default operator classes for the zonemap sparse index. Zonemap entries
 -- store min/max per column and only need a comparison function, so one
 -- operator class per supported fixed-length type.

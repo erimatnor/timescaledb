@@ -3252,6 +3252,7 @@ typedef struct IndexBuildCallbackState
 						   * compressed scan's values array (0 = not used) */
 	int sbtree_meta_cols; /* Number of distinct indexed columns whose min/max
 						   * metadata was appended (used to locate count) */
+	Oid sbtree_collation; /* Collation of the sparse btree's value column */
 	MemoryContext decompression_mcxt;
 	MemoryContext batch_mcxt;
 	ArrowArray **arrow_columns;
@@ -3497,6 +3498,7 @@ hypercore_index_build_callback(Relation index, ItemPointer tid, Datum *values, b
 
 				arrow_column_minmax(icstate->arrow_columns[colnum],
 									attr->atttypid,
+									icstate->sbtree_collation,
 									&minval,
 									&maxval,
 									&allnull);
@@ -3919,12 +3921,18 @@ hypercore_index_build_range_scan(Relation relation, Relation indexRelation, Inde
 		const ColumnCompressionSettings *column =
 			attno == InvalidAttrNumber ? NULL : &hcinfo->columns[AttrNumberGetAttrOffset(attno)];
 
+		icstate.sbtree_collation = indexRelation->rd_indcollation[nkeys - 2];
+
 		/*
 		 * Append the value column's min/max metadata, so that the build fills
-		 * the max and min key values without decompressing. A column without
-		 * metadata is decompressed instead.
+		 * the max and min key values without decompressing. The metadata is
+		 * ordered by the column's collation. A column without metadata, or
+		 * with another collation in the index, is decompressed instead.
 		 */
-		if (column != NULL && !column->is_segmentby && hypercore_column_has_minmax(column))
+		if (column != NULL && !column->is_segmentby && hypercore_column_has_minmax(column) &&
+			icstate.sbtree_collation ==
+				TupleDescAttr(RelationGetDescr(relation), AttrNumberGetAttrOffset(attno))
+					->attcollation)
 		{
 			Ensure(compress_iinfo.ii_NumIndexAttrs + 2 <= INDEX_MAX_KEYS,
 				   "too many index attributes in sparse btree index");

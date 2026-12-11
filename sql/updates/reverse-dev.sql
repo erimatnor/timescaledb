@@ -148,6 +148,7 @@ DROP OPERATOR CLASS IF EXISTS float8_sbtree_ops USING sparse_btree;
 DROP OPERATOR CLASS IF EXISTS timestamptz_sbtree_ops USING sparse_btree;
 DROP OPERATOR CLASS IF EXISTS timestamp_sbtree_ops USING sparse_btree;
 DROP OPERATOR CLASS IF EXISTS date_sbtree_ops USING sparse_btree;
+DROP OPERATOR CLASS IF EXISTS text_sbtree_ops USING sparse_btree;
 DROP OPERATOR CLASS IF EXISTS int4_ops USING hypercore_proxy;
 DROP ACCESS METHOD IF EXISTS sparse_btree;
 DROP ACCESS METHOD IF EXISTS zonemap;

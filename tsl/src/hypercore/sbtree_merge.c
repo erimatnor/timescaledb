@@ -952,7 +952,9 @@ collect_values(const SBTreeMerge *merge, const ArrowArray *arrow, int count, SBT
 			desc = desc && cmp >= 0;
 		}
 
-		values[n].value = datum.value;
+		/* Values of text share a buffer, so they are copied */
+		values[n].value =
+			merge->typbyval ? datum.value : datumCopy(datum.value, false, merge->typlen);
 		values[n].row = i;
 		n++;
 	}

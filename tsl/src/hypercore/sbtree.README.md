@@ -278,6 +278,16 @@ Implemented:
   only that device's newest segments. The CREATE INDEX rewrite duplicates
   the last column unless the last two columns are already the same, as in
   the definition that `pg_dump` emits.
+- Key types: integers, floats, date, timestamp, timestamptz and text, each
+  with a default operator class that orders values like the type's default
+  btree operator class. Text keys use the index's collation: segment
+  entries take the min/max metadata only when it has the index's
+  collation, and otherwise compute the segment's min and max from its
+  values. Text keys have no span bound and no point probes, so equality
+  scans and unique checks on them read the entries from `max >= c` on.
+  A btree index on the hypertable becomes a sparse btree on Hypercore
+  chunks only if it uses the default btree operator classes, so an index
+  with `text_pattern_ops` stays a btree.
 - When the caller asks for index tuples, the merge returns a tuple with
   the row's leading values and its value in the max and min columns.
 - `ArrowIndexScan` puts the scan in segment mode, where it returns one TID

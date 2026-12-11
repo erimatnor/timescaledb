@@ -286,7 +286,7 @@ qual_satisfied_by_metadata(Expr *qual, TupleTableSlot *slot)
 	Datum minval, maxval;
 	bool isnull;
 
-	arrow_slot_get_column_minmax(slot, var->varattno, &minval, &maxval, &isnull);
+	arrow_slot_get_column_minmax(slot, var->varattno, InvalidOid, &minval, &maxval, &isnull);
 
 	if (isnull)
 	{
