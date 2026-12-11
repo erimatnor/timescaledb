@@ -32,3 +32,4 @@ extern TSDLLEXPORT Bitmapset *ts_indexing_relation_get_unique_columns(Relation r
 extern TSDLLEXPORT bool ts_indexing_compare(Oid index1, Oid index2);
 extern TSDLLEXPORT IndexInfo *ts_indexing_build_index_info_as_owner(Relation indexrel);
 extern TSDLLEXPORT Datum ts_index_matches(PG_FUNCTION_ARGS);
+extern TSDLLEXPORT void ts_indexing_exec_open_indices(ResultRelInfo *rri, bool speculative);

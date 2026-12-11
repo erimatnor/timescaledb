@@ -5,6 +5,7 @@
  */
 #include <postgres.h>
 #include <access/attmap.h>
+#include <access/nbtree.h>
 #include <access/xact.h>
 #include <catalog/index.h>
 #include <catalog/indexing.h>
@@ -16,6 +17,7 @@
 #include <commands/event_trigger.h>
 #include <commands/tablecmds.h>
 #include <commands/tablespace.h>
+#include <executor/executor.h>
 #include <fmgr.h>
 #include <miscadmin.h>
 #include <nodes/makefuncs.h>
@@ -27,6 +29,7 @@
 #include <utils/lsyscache.h>
 #include <utils/syscache.h>
 
+#include "compat/compat.h"
 #include "annotations.h"
 #include "dimension.h"
 #include "errors.h"
@@ -834,4 +837,70 @@ ts_indexing_compare(Oid index1, Oid index2)
 	table_close(rel2, NoLock);
 
 	return result;
+}
+
+/*
+ * Open the indexes of a result relation, like ExecOpenIndices().
+ *
+ * Before PostgreSQL 18, ExecOpenIndices() refuses to prepare a unique index
+ * of any access method but btree for speculative insertion (ON CONFLICT),
+ * although an access method like the sparse btree of Hypercore enforces
+ * uniqueness with btree operator classes. Open the indexes without
+ * speculative information and add it here instead, looking up the equality
+ * operators by their btree strategy number, like PostgreSQL 18 does for
+ * access methods that use btree strategies.
+ */
+void
+ts_indexing_exec_open_indices(ResultRelInfo *rri, bool speculative)
+{
+#if PG18_GE
+	ExecOpenIndices(rri, speculative);
+#else
+	ExecOpenIndices(rri, false);
+
+	if (!speculative)
+	{
+		return;
+	}
+
+	for (int i = 0; i < rri->ri_NumIndices; i++)
+	{
+		Relation index = rri->ri_IndexRelationDescs[i];
+		IndexInfo *ii = rri->ri_IndexRelationInfo[i];
+		int nkeyatts;
+
+		if (index == NULL || !ii->ii_Unique)
+		{
+			continue;
+		}
+
+		if (index->rd_rel->relam == BTREE_AM_OID)
+		{
+			BuildSpeculativeIndexInfo(index, ii);
+			continue;
+		}
+
+		nkeyatts = IndexRelationGetNumberOfKeyAttributes(index);
+		ii->ii_UniqueOps = palloc(sizeof(Oid) * nkeyatts);
+		ii->ii_UniqueProcs = palloc(sizeof(Oid) * nkeyatts);
+		ii->ii_UniqueStrats = palloc(sizeof(uint16) * nkeyatts);
+
+		for (int k = 0; k < nkeyatts; k++)
+		{
+			ii->ii_UniqueStrats[k] = BTEqualStrategyNumber;
+			ii->ii_UniqueOps[k] = get_opfamily_member(index->rd_opfamily[k],
+													  index->rd_opcintype[k],
+													  index->rd_opcintype[k],
+													  BTEqualStrategyNumber);
+			if (!OidIsValid(ii->ii_UniqueOps[k]))
+			{
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("unique index \"%s\" does not support ON CONFLICT",
+								RelationGetRelationName(index))));
+			}
+			ii->ii_UniqueProcs[k] = get_opcode(ii->ii_UniqueOps[k]);
+		}
+	}
+#endif
 }

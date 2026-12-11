@@ -528,7 +528,7 @@ ts_chunk_insert_state_create(Oid chunk_relid, const ChunkTupleRouting *ctr)
 
 	if (relinfo->ri_RelationDesc->rd_rel->relhasindex && relinfo->ri_IndexRelationDescs == NULL)
 	{
-		ExecOpenIndices(relinfo, state->onConflictAction != ONCONFLICT_NONE);
+		ts_indexing_exec_open_indices(relinfo, state->onConflictAction != ONCONFLICT_NONE);
 	}
 
 	if (relinfo->ri_TrigDesc != NULL)

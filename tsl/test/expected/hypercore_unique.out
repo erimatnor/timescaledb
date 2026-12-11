@@ -193,6 +193,19 @@ SELECT * FROM readings WHERE temp = -2 ORDER BY time, device;
  Tue Jan 02 06:00:00 2024 PST |      2 |          |   -2
  Tue Jan 02 15:00:00 2024 PST |      2 |          |   -2
 
+-- ON CONFLICT on an insert into the chunk itself
+SELECT ch AS onconflict_chunk FROM show_chunks('readings') ch LIMIT 1 \gset
+INSERT INTO :onconflict_chunk VALUES ('2024-01-02 01:00', 1, NULL, -14),
+                                     ('2024-01-02 15:45', 2, NULL, -14)
+ON CONFLICT (time, device) DO UPDATE SET temp = excluded.temp;
+INSERT INTO :onconflict_chunk VALUES ('2024-01-02 06:00', 2, NULL, -15)
+ON CONFLICT DO NOTHING;
+SELECT * FROM readings WHERE temp IN (-14, -15) ORDER BY time, device;
+             time             | device | location | temp 
+------------------------------+--------+----------+------
+ Tue Jan 02 01:00:00 2024 PST |      1 |        1 |  -14
+ Tue Jan 02 15:45:00 2024 PST |      2 |          |  -14
+
 -- ON CONFLICT DO UPDATE that changes the key of a compressed row
 INSERT INTO readings VALUES ('2024-01-02 02:00', 3, NULL, -3)
 ON CONFLICT (time, device) DO UPDATE SET time = '2024-01-02 15:30', temp = excluded.temp;
