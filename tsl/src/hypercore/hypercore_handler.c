@@ -543,6 +543,14 @@ typedef struct HypercoreParallelScanDescData
 {
 	ParallelBlockTableScanDescData pscandesc;
 	ParallelBlockTableScanDescData cpscandesc;
+
+	/*
+	 * A copy of the leader's HypercoreInfo for the relation, so that the
+	 * workers need not build it from the catalogs. Workers start with empty
+	 * caches, so building it costs catalog scans for every column.
+	 */
+	Size hcinfo_size;
+	char hcinfo[FLEXIBLE_ARRAY_MEMBER];
 } HypercoreParallelScanDescData;
 
 typedef struct HypercoreParallelScanDescData *HypercoreParallelScanDesc;
@@ -877,6 +885,24 @@ hypercore_beginscan(Relation relation, Snapshot snapshot, int nkeys, ScanKey key
 		return &scan->rs_base;
 	}
 
+	/*
+	 * A parallel worker takes the leader's HypercoreInfo, unless it already
+	 * has one. The relation is the same in the leader and the workers, which
+	 * see the same catalogs.
+	 */
+	if (cpscan != NULL && relation->rd_amcache == NULL && cpscan->hcinfo_size > 0)
+	{
+		const HypercoreInfo *leader_hcinfo = (const HypercoreInfo *) cpscan->hcinfo;
+
+		if (leader_hcinfo->num_columns == RelationGetDescr(relation)->natts)
+		{
+			void *hcinfo = MemoryContextAlloc(CacheMemoryContext, cpscan->hcinfo_size);
+
+			memcpy(hcinfo, cpscan->hcinfo, cpscan->hcinfo_size);
+			relation->rd_amcache = hcinfo;
+		}
+	}
+
 	scan->compressed_rel = hypercore_open_compressed(relation, AccessShareLock);
 
 	if (should_skip_compressed_data(&scan->rs_base))
@@ -1149,7 +1175,10 @@ hypercore_getnextslot_compressed(HypercoreScanDesc scan, ScanDirection direction
 static Size
 hypercore_parallelscan_estimate(Relation rel)
 {
-	return sizeof(HypercoreParallelScanDescData);
+	const HypercoreInfo *hcinfo = RelationGetHypercoreInfo(rel);
+
+	return add_size(offsetof(HypercoreParallelScanDescData, hcinfo),
+					HYPERCORE_AM_INFO_SIZE(hcinfo->num_columns));
 }
 
 /*
@@ -1170,7 +1199,13 @@ hypercore_parallelscan_initialize(Relation rel, ParallelTableScanDesc pscan)
 	table_block_parallelscan_initialize(crel, (ParallelTableScanDesc) &cpscan->cpscandesc);
 	table_close(crel, NoLock);
 
-	return sizeof(HypercoreParallelScanDescData);
+	/* Opening the compressed relation can free the info, so get it after */
+	const HypercoreInfo *hcinfo = RelationGetHypercoreInfo(rel);
+
+	cpscan->hcinfo_size = HYPERCORE_AM_INFO_SIZE(hcinfo->num_columns);
+	memcpy(cpscan->hcinfo, hcinfo, cpscan->hcinfo_size);
+
+	return offsetof(HypercoreParallelScanDescData, hcinfo) + cpscan->hcinfo_size;
 }
 
 /*
