@@ -56,16 +56,21 @@
  *
  */
 /*
- * Reader of a fixed-width by-value column in the arrays of the slot's pinned
- * cache entry. The reader can read the first "nrows" rows, which were
+ * Reader of a column of the slot's compressed tuple. A reader of a
+ * fixed-width by-value column reads the value and validity buffers of the
+ * column's array in the slot's pinned cache entry, and a reader of a
+ * segmentby column returns the column's value for every row. The reader can
+ * read the first "nrows" rows, which for an array are the rows that were
  * decoded when it was set up. Zero rows means that it is not set up.
  */
 typedef struct ArrowAttrReader
 {
 	const uint64 *validity;
 	const char *values;
+	Datum constvalue;
 	uint32 nrows;
-	int16 typlen;
+	int16 typlen; /* Zero for a segmentby column */
+	bool constisnull;
 } ArrowAttrReader;
 
 typedef struct ArrowTupleTableSlot
@@ -129,6 +134,7 @@ typedef struct ArrowTupleTableSlot
 	 * cache for every row.
 	 */
 	ArrowAttrReader *readers;
+	bool readers_set; /* Some reader is set up */
 } ArrowTupleTableSlot;
 
 struct HypercoreInfo;
@@ -371,6 +377,93 @@ arrow_slot_get_qual_result(const TupleTableSlot *slot)
 }
 
 /*
+ * Read the value of a row through a reader. Return false if the reader
+ * cannot read the row.
+ */
+static pg_attribute_always_inline bool
+arrow_attr_reader_read(const ArrowAttrReader *reader, uint32 index, Datum *value, bool *isnull)
+{
+	if (index >= reader->nrows)
+	{
+		return false;
+	}
+
+	switch (reader->typlen)
+	{
+		case 0:
+			*value = reader->constvalue;
+			*isnull = reader->constisnull;
+			return true;
+		case 1:
+			*value = CharGetDatum(((const char *) reader->values)[index]);
+			break;
+		case 2:
+			*value = Int16GetDatum(((const int16 *) reader->values)[index]);
+			break;
+		case 4:
+			*value = Int32GetDatum(((const int32 *) reader->values)[index]);
+			break;
+		default:
+			Assert(reader->typlen == 8);
+			*value = Int64GetDatum(((const int64 *) reader->values)[index]);
+			break;
+	}
+
+	*isnull = !arrow_row_is_valid(reader->validity, index);
+	return true;
+}
+
+/*
+ * Set the referenced attributes of the slot's current compressed row
+ * through the slot's readers, in attribute order, until an attribute has no
+ * reader that can read the row. The attributes that are set become valid, so
+ * a following slot_getsomeattrs() for them is only a check of "tts_nvalid",
+ * and the rest are set the regular way by getsomeattrs.
+ *
+ * Unreferenced attributes count as valid, like in getsomeattrs.
+ */
+static pg_attribute_always_inline void
+arrow_slot_set_attrs_from_readers(TupleTableSlot *slot)
+{
+	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
+	const uint32 index = aslot->tuple_index - 1;
+	const int natts = slot->tts_tupleDescriptor->natts;
+	int nvalid = natts;
+
+	if (aslot->readers_set && aslot->referenced_attoffs != NULL)
+	{
+		for (int i = 0; i < aslot->num_referenced_attoffs; i++)
+		{
+			const int16 attoff = aslot->referenced_attoffs[i];
+
+			if (!arrow_attr_reader_read(&aslot->readers[attoff],
+										index,
+										&slot->tts_values[attoff],
+										&slot->tts_isnull[attoff]))
+			{
+				nvalid = attoff;
+				break;
+			}
+		}
+	}
+	else
+	{
+		nvalid = 0;
+	}
+
+	slot->tts_nvalid = nvalid;
+
+	/*
+	 * The validity of the attributes after "tts_nvalid" is tracked per
+	 * attribute, so reset it unless all attributes are valid.
+	 */
+	if (nvalid < natts)
+	{
+		memset(aslot->valid_attrs, 0, sizeof(bool) * natts);
+	}
+}
+
+/*
  * Increment or decrement an arrow slot to point to a subsequent row.
  *
  * If the slot points to a non-compressed tuple, the change will
@@ -412,8 +505,7 @@ ExecIncrOrDecrArrowTuple(TupleTableSlot *slot, int32 amount)
 	hypercore_tid_set_tuple_index(&slot->tts_tid, tuple_index);
 	aslot->tuple_index = (uint16) tuple_index;
 	slot->tts_flags &= ~TTS_FLAG_EMPTY;
-	slot->tts_nvalid = 0;
-	memset(aslot->valid_attrs, 0, sizeof(bool) * slot->tts_tupleDescriptor->natts);
+	arrow_slot_set_attrs_from_readers(slot);
 
 	return slot;
 }

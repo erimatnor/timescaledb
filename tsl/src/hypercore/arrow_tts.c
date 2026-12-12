@@ -93,9 +93,15 @@ arrow_slot_release_cache_entry(ArrowTupleTableSlot *aslot)
 	{
 		arrow_column_cache_unpin_entry(aslot->arrow_cache_entry);
 		aslot->arrow_cache_entry = NULL;
+	}
+
+	/* The readers read the entry or the compressed tuple of the slot */
+	if (aslot->readers_set)
+	{
 		memset(aslot->readers,
 			   0,
 			   sizeof(ArrowAttrReader) * aslot->base.base.tts_tupleDescriptor->natts);
+		aslot->readers_set = false;
 	}
 }
 
@@ -140,6 +146,7 @@ tts_arrow_init(TupleTableSlot *slot)
 	aslot->valid_attrs = palloc0(sizeof(bool) * slot->tts_tupleDescriptor->natts);
 	aslot->segmentby_attrs = palloc0(sizeof(bool) * slot->tts_tupleDescriptor->natts);
 	aslot->readers = palloc0(sizeof(ArrowAttrReader) * slot->tts_tupleDescriptor->natts);
+	aslot->readers_set = false;
 	/* Note that aslot->referenced_attrs is initialized on demand, and not
 	 * here, because NULL is a valid state for referenced_attrs. */
 	MemoryContextSwitchTo(oldmcxt);
@@ -571,6 +578,18 @@ set_attr_value(TupleTableSlot *slot, const int16 attoff, uint32 nrows)
 		 * child slot. */
 		slot->tts_values[attoff] =
 			slot_getattr(aslot->child_slot, cattnum, &slot->tts_isnull[attoff]);
+
+		/* The value is the same for all rows of the compressed tuple */
+		if (aslot->tuple_index != InvalidTupleIndex)
+		{
+			ArrowAttrReader *reader = &aslot->readers[attoff];
+
+			reader->constvalue = slot->tts_values[attoff];
+			reader->constisnull = slot->tts_isnull[attoff];
+			reader->typlen = 0;
+			reader->nrows = aslot->total_row_count;
+			aslot->readers_set = true;
+		}
 	}
 	else
 	{
@@ -610,6 +629,7 @@ set_attr_value(TupleTableSlot *slot, const int16 attoff, uint32 nrows)
 				reader->typlen = typlen;
 				reader->nrows =
 					arrow_column_cache_entry_decoded_rows(aslot->arrow_cache_entry, attnum);
+				aslot->readers_set = true;
 			}
 		}
 	}
@@ -639,23 +659,6 @@ is_used_attr(const TupleTableSlot *slot, const int16 attoff)
 	return aslot->referenced_attrs == NULL || aslot->referenced_attrs[attoff];
 }
 
-static pg_attribute_always_inline Datum
-arrow_attr_reader_get(const ArrowAttrReader *reader, uint32 index)
-{
-	switch (reader->typlen)
-	{
-		case 1:
-			return CharGetDatum(((const char *) reader->values)[index]);
-		case 2:
-			return Int16GetDatum(((const int16 *) reader->values)[index]);
-		case 4:
-			return Int32GetDatum(((const int32 *) reader->values)[index]);
-		default:
-			Assert(reader->typlen == 8);
-			return Int64GetDatum(((const int64 *) reader->values)[index]);
-	}
-}
-
 /*
  * Set the value of an attribute of the slot's compressed row, through the
  * attribute's reader if it can read the row.
@@ -667,10 +670,8 @@ get_attr_value(TupleTableSlot *slot, const int16 attoff)
 	const ArrowAttrReader *reader = &aslot->readers[attoff];
 	const uint32 index = aslot->tuple_index - 1;
 
-	if (index < reader->nrows)
+	if (arrow_attr_reader_read(reader, index, &slot->tts_values[attoff], &slot->tts_isnull[attoff]))
 	{
-		slot->tts_isnull[attoff] = !arrow_row_is_valid(reader->validity, index);
-		slot->tts_values[attoff] = arrow_attr_reader_get(reader, index);
 		aslot->valid_attrs[attoff] = true;
 	}
 	else
