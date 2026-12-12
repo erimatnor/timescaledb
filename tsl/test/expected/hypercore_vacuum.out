@@ -274,11 +274,8 @@ compressed_rels crels on (i.indrelid = crels.compressed_relid);
                                 indexrelid                                
 --------------------------------------------------------------------------
  _timescaledb_internal._hyper_1_2_chunk_compressed_ts_hypercore_proxy_idx
- _timescaledb_internal._hyper_1_2_chunk_compressed_location_idx
  _timescaledb_internal._hyper_1_5_chunk_compressed_ts_hypercore_proxy_idx
- _timescaledb_internal._hyper_1_5_chunk_compressed_location_idx
  _timescaledb_internal._hyper_1_6_chunk_compressed_ts_hypercore_proxy_idx
- _timescaledb_internal._hyper_1_6_chunk_compressed_location_idx
 
 select tuple_count from pgstattuple(:'hystable_device_chunk_idx');
  tuple_count 

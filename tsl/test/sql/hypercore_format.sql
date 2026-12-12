@@ -57,8 +57,8 @@ SELECT ch AS plain_chunk FROM show_chunks('readings') ch ORDER BY ch LIMIT 1 OFF
 CREATE TABLE readings_orig AS SELECT * FROM readings;
 
 -- Convert a heap chunk to Hypercore: no metadata columns, the columns in the
--- order of the chunk (without the dropped column), and an index on the
--- segmentby column only.
+-- order of the chunk (without the dropped column), and no index, since
+-- lookups use the indexes of the chunk.
 SELECT compress_chunk(:'hyper_chunk', hypercore_use_access_method => true);
 SELECT * FROM compressed_columns(:'hyper_chunk');
 SELECT * FROM compressed_indexes(:'hyper_chunk');
@@ -84,7 +84,11 @@ SELECT count(*), sum(temp) FROM readings_orig
 WHERE time BETWEEN '2024-01-01 06:00' AND '2024-01-01 12:00' AND device = 2;
 
 -- Recompression with new rows recompresses the segments of the new rows,
--- found with the segmentby index
+-- found with a scan of the compressed relation. The batches of other
+-- segments stay as they are.
+SELECT compress_relid AS hyper_cchunk FROM _timescaledb_catalog.compression_settings
+WHERE relid = :'hyper_chunk'::regclass \gset
+CREATE TABLE batches_before AS SELECT ctid AS batch, device FROM :hyper_cchunk;
 INSERT INTO readings VALUES ('2024-01-01 06:01', 2, 'loc1', 1.0),
                             ('2024-01-01 06:02', 9, 'loc1', 2.0);
 INSERT INTO readings_orig VALUES ('2024-01-01 06:01', 2, 'loc1', 1.0),
@@ -92,6 +96,12 @@ INSERT INTO readings_orig VALUES ('2024-01-01 06:01', 2, 'loc1', 1.0),
 SELECT compress_chunk(:'hyper_chunk');
 SELECT _timescaledb_debug.is_compressed_tid(ctid), count(*)
 FROM :hyper_chunk GROUP BY 1 ORDER BY 1;
+SELECT * FROM compressed_indexes(:'hyper_chunk');
+-- Batches of devices 1 and 3 are unchanged, those of device 2 rewritten,
+-- and device 9 is a new segment
+SELECT device, count(*) AS batches,
+       count(*) FILTER (WHERE ctid IN (SELECT batch FROM batches_before)) AS unchanged
+FROM :hyper_cchunk GROUP BY device ORDER BY device;
 (SELECT * FROM readings EXCEPT SELECT * FROM readings_orig)
 UNION ALL
 (SELECT * FROM readings_orig EXCEPT SELECT * FROM readings);
@@ -117,6 +127,8 @@ ALTER TABLE :plain_chunk SET ACCESS METHOD hypercore;
 SELECT compress_relid = :'plain_compressed_relid'::regclass AS same_compressed_relation
 FROM _timescaledb_catalog.compression_settings WHERE relid = :'plain_chunk'::regclass;
 SELECT count(*) FROM compressed_columns(:'plain_chunk') WHERE attname LIKE '\_ts\_meta\_%';
+-- It keeps its index too, which its recompression uses
+SELECT * FROM compressed_indexes(:'plain_chunk');
 
 INSERT INTO readings VALUES ('2024-01-02 06:01', 1, 'loc2', 3.0);
 INSERT INTO readings_orig VALUES ('2024-01-02 06:01', 1, 'loc2', 3.0);
@@ -125,8 +137,7 @@ SELECT compress_chunk(:'plain_chunk');
 UNION ALL
 (SELECT * FROM readings_orig EXCEPT SELECT * FROM readings);
 
--- Without segmentby columns there is no index on the compressed relation,
--- and recompression reads all batches with a table scan
+-- Without segmentby columns, recompression reads all batches
 CREATE TABLE nosegment(time timestamptz NOT NULL, value float);
 SELECT create_hypertable('nosegment', 'time', create_default_indexes => false);
 ALTER TABLE nosegment SET (timescaledb.compress,
@@ -149,4 +160,4 @@ SELECT count(*), sum(value) FROM nosegment;
 ALTER TABLE :nosegment_chunk SET ACCESS METHOD heap;
 SELECT count(*), sum(value) FROM nosegment;
 
-DROP TABLE readings, readings_orig, nosegment;
+DROP TABLE readings, readings_orig, nosegment, batches_before;

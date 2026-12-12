@@ -259,12 +259,11 @@ create_compressed_chunk_indexes(Oid relid, CompressionSettings *settings, bool h
 	 * ASC/DESC and NULLS FIRST/LAST options.
 	 */
 	/*
-	 * The Hypercore format has no orderby metadata columns. The index then
-	 * only covers the segmentby columns, and there is no index without
-	 * segmentby columns. Range lookups on Hypercore chunks use the indexes
-	 * on the chunk instead.
+	 * The Hypercore format, which only chunks that use Hypercore get, needs
+	 * no index: lookups use the indexes on the chunk, and recompression
+	 * scans the compressed relation (see recompress_hypercore_segments()).
 	 */
-	if (hypercore_format && ts_array_length(settings->fd.segmentby) == 0)
+	if (hypercore_format)
 	{
 		return;
 	}
@@ -307,7 +306,7 @@ create_compressed_chunk_indexes(Oid relid, CompressionSettings *settings, bool h
 
 	StringInfoData orderby_buf;
 	initStringInfo(&orderby_buf);
-	for (int i = 1; !hypercore_format && i <= ts_array_length(settings->fd.orderby); i++)
+	for (int i = 1; i <= ts_array_length(settings->fd.orderby); i++)
 	{
 		char *first_name;
 		char *last_name;

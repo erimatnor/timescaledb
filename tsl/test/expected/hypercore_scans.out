@@ -957,7 +957,7 @@ select sum(humidity) from readings
 where time <= '2022-06-02' and ceil(random()*6)::int = 2;
        sum        
 ------------------
- 4518.67613961601
+ 4536.95018513797
 
 --
 -- Test filter that doesn't have a Const on left or right side.

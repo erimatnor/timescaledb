@@ -1110,8 +1110,7 @@ create_compress_chunk(Chunk *src_chunk, Oid table_id, bool skip_segmentby_defaul
  * Create the compressed chunk of a chunk.
  *
  * With hypercore_format, the compressed relation gets no metadata columns
- * (see build_columndefs_hypercore()) and its only index is on the segmentby
- * columns.
+ * (see build_columndefs_hypercore()) and no index.
  */
 Oid
 create_compress_chunk_ext(Chunk *src_chunk, Oid table_id, bool skip_segmentby_default,
