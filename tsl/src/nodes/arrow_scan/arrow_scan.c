@@ -83,10 +83,11 @@ arrow_scan_exec(CustomScanState *state)
 		 * We reach here if the scan is not parallel, or if we're serially
 		 * executing a scan that was planned to be parallel.
 		 */
-		scandesc = table_beginscan(state->ss.ss_currentRelation,
-								   state->ss.ps.state->es_snapshot,
-								   cstate->nscankeys,
-								   cstate->scankeys);
+		scandesc = table_beginscan_compat(state->ss.ss_currentRelation,
+										  state->ss.ps.state->es_snapshot,
+										  cstate->nscankeys,
+										  cstate->scankeys,
+										  0);
 		state->ss.ss_currentScanDesc = scandesc;
 	}
 

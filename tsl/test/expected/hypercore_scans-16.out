@@ -124,18 +124,16 @@ select time, temp + humidity from readings where device between 5 and 10 and hum
        "Node Type": "Result",                                       +
        "Parallel Aware": false,                                     +
        "Async Capable": false,                                      +
-       "Actual Rows": 1624.00,                                      +
+       "Actual Rows": 1624,                                         +
        "Actual Loops": 1,                                           +
-       "Disabled": false,                                           +
        "Plans": [                                                   +
          {                                                          +
            "Node Type": "Append",                                   +
            "Parent Relationship": "Outer",                          +
            "Parallel Aware": false,                                 +
            "Async Capable": false,                                  +
-           "Actual Rows": 1624.00,                                  +
+           "Actual Rows": 1624,                                     +
            "Actual Loops": 1,                                       +
-           "Disabled": false,                                       +
            "Subplans Removed": 0,                                   +
            "Plans": [                                               +
              {                                                      +
@@ -147,14 +145,12 @@ select time, temp + humidity from readings where device between 5 and 10 and hum
                "Index Name": "_hyper_1_1_chunk_readings_device_idx",+
                "Relation Name": "_hyper_1_1_chunk",                 +
                "Alias": "_hyper_1_1_chunk",                         +
-               "Actual Rows": 34.00,                                +
+               "Actual Rows": 34,                                   +
                "Actual Loops": 1,                                   +
-               "Disabled": false,                                   +
                "Index Cond": "((device >= 5) AND (device <= 10))",  +
                "Rows Removed by Index Recheck": 0,                  +
                "Filter": "(humidity > '5'::double precision)",      +
-               "Rows Removed by Filter": 1,                         +
-               "Index Searches": 1                                  +
+               "Rows Removed by Filter": 1                          +
              },                                                     +
              {                                                      +
                "Node Type": "Index Scan",                           +
@@ -165,14 +161,12 @@ select time, temp + humidity from readings where device between 5 and 10 and hum
                "Index Name": "_hyper_1_2_chunk_readings_device_idx",+
                "Relation Name": "_hyper_1_2_chunk",                 +
                "Alias": "_hyper_1_2_chunk",                         +
-               "Actual Rows": 404.00,                               +
+               "Actual Rows": 404,                                  +
                "Actual Loops": 1,                                   +
-               "Disabled": false,                                   +
                "Index Cond": "((device >= 5) AND (device <= 10))",  +
                "Rows Removed by Index Recheck": 0,                  +
                "Filter": "(humidity > '5'::double precision)",      +
-               "Rows Removed by Filter": 17,                        +
-               "Index Searches": 1                                  +
+               "Rows Removed by Filter": 17                         +
              },                                                     +
              {                                                      +
                "Node Type": "Index Scan",                           +
@@ -183,14 +177,12 @@ select time, temp + humidity from readings where device between 5 and 10 and hum
                "Index Name": "_hyper_1_3_chunk_readings_device_idx",+
                "Relation Name": "_hyper_1_3_chunk",                 +
                "Alias": "_hyper_1_3_chunk",                         +
-               "Actual Rows": 380.00,                               +
+               "Actual Rows": 380,                                  +
                "Actual Loops": 1,                                   +
-               "Disabled": false,                                   +
                "Index Cond": "((device >= 5) AND (device <= 10))",  +
                "Rows Removed by Index Recheck": 0,                  +
                "Filter": "(humidity > '5'::double precision)",      +
-               "Rows Removed by Filter": 23,                        +
-               "Index Searches": 1                                  +
+               "Rows Removed by Filter": 23                         +
              },                                                     +
              {                                                      +
                "Node Type": "Index Scan",                           +
@@ -201,14 +193,12 @@ select time, temp + humidity from readings where device between 5 and 10 and hum
                "Index Name": "_hyper_1_4_chunk_readings_device_idx",+
                "Relation Name": "_hyper_1_4_chunk",                 +
                "Alias": "_hyper_1_4_chunk",                         +
-               "Actual Rows": 359.00,                               +
+               "Actual Rows": 359,                                  +
                "Actual Loops": 1,                                   +
-               "Disabled": false,                                   +
                "Index Cond": "((device >= 5) AND (device <= 10))",  +
                "Rows Removed by Index Recheck": 0,                  +
                "Filter": "(humidity > '5'::double precision)",      +
-               "Rows Removed by Filter": 18,                        +
-               "Index Searches": 1                                  +
+               "Rows Removed by Filter": 18                         +
              },                                                     +
              {                                                      +
                "Node Type": "Index Scan",                           +
@@ -219,14 +209,12 @@ select time, temp + humidity from readings where device between 5 and 10 and hum
                "Index Name": "_hyper_1_5_chunk_readings_device_idx",+
                "Relation Name": "_hyper_1_5_chunk",                 +
                "Alias": "_hyper_1_5_chunk",                         +
-               "Actual Rows": 379.00,                               +
+               "Actual Rows": 379,                                  +
                "Actual Loops": 1,                                   +
-               "Disabled": false,                                   +
                "Index Cond": "((device >= 5) AND (device <= 10))",  +
                "Rows Removed by Index Recheck": 0,                  +
                "Filter": "(humidity > '5'::double precision)",      +
-               "Rows Removed by Filter": 16,                        +
-               "Index Searches": 1                                  +
+               "Rows Removed by Filter": 16                         +
              },                                                     +
              {                                                      +
                "Node Type": "Index Scan",                           +
@@ -237,14 +225,12 @@ select time, temp + humidity from readings where device between 5 and 10 and hum
                "Index Name": "_hyper_1_6_chunk_readings_device_idx",+
                "Relation Name": "_hyper_1_6_chunk",                 +
                "Alias": "_hyper_1_6_chunk",                         +
-               "Actual Rows": 68.00,                                +
+               "Actual Rows": 68,                                   +
                "Actual Loops": 1,                                   +
-               "Disabled": false,                                   +
                "Index Cond": "((device >= 5) AND (device <= 10))",  +
                "Rows Removed by Index Recheck": 0,                  +
                "Filter": "(humidity > '5'::double precision)",      +
-               "Rows Removed by Filter": 6,                         +
-               "Index Searches": 1                                  +
+               "Rows Removed by Filter": 6                          +
              }                                                      +
            ]                                                        +
          }                                                          +
@@ -953,11 +939,11 @@ where time <= '2022-06-02' and ceil(random()*6)::int = 2;
          Filter: ((ceil((random() * '6'::double precision)))::integer = 2)
          Vectorized Filter: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
 
-select sum(humidity) from readings
+select count(*) from readings
 where time <= '2022-06-02' and ceil(random()*6)::int = 2;
-       sum        
-------------------
- 4536.95018513797
+ count 
+-------
+    95
 
 --
 -- Test filter that doesn't have a Const on left or right side.

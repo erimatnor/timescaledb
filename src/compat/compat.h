@@ -209,6 +209,40 @@ table_tuple_update_compat(Relation rel, ItemPointer otid, TupleTableSlot *slot, 
 #define PROGRESS_CLUSTER_PHASE_SWAP_REL_FILES PROGRESS_REPACK_PHASE_SWAP_REL_FILES
 #define PROGRESS_CLUSTER_PHASE_REBUILD_INDEX PROGRESS_REPACK_PHASE_REBUILD_INDEX
 #define PROGRESS_CLUSTER_PHASE_FINAL_CLEANUP PROGRESS_REPACK_PHASE_FINAL_CLEANUP
+#define PROGRESS_CLUSTER_PHASE_SEQ_SCAN_HEAP PROGRESS_REPACK_PHASE_SEQ_SCAN_HEAP
+#define PROGRESS_CLUSTER_PHASE_SORT_TUPLES PROGRESS_REPACK_PHASE_SORT_TUPLES
+#define PROGRESS_CLUSTER_PHASE_WRITE_NEW_HEAP PROGRESS_REPACK_PHASE_WRITE_NEW_HEAP
+#define PROGRESS_CLUSTER_TOTAL_HEAP_BLKS PROGRESS_REPACK_TOTAL_HEAP_BLKS
+#define PROGRESS_CLUSTER_HEAP_BLKS_SCANNED PROGRESS_REPACK_HEAP_BLKS_SCANNED
+#define PROGRESS_CLUSTER_HEAP_TUPLES_SCANNED PROGRESS_REPACK_HEAP_TUPLES_SCANNED
+#define PROGRESS_CLUSTER_HEAP_TUPLES_WRITTEN PROGRESS_REPACK_HEAP_TUPLES_INSERTED
+#endif
+
+/*
+ * PG19 changed the type of the "options" argument of the table AM insert
+ * callbacks from int to uint32.
+ */
+#if PG19_GE
+typedef uint32 TsTableInsertOptions;
+#else
+typedef int TsTableInsertOptions;
+#endif
+
+/*
+ * PG19 requires TupleDescFinalize() on a tuple descriptor built with
+ * TupleDescInitEntry() before it is used to form or deform tuples.
+ */
+#if PG19_LT
+#define TupleDescFinalize(tupdesc) ((void) 0)
+#endif
+
+/*
+ * PG19 added a "flags" argument to index_fetch_begin().
+ */
+#if PG19_GE
+#define table_index_fetch_begin_compat(rel, flags) table_index_fetch_begin(rel, flags)
+#else
+#define table_index_fetch_begin_compat(rel, flags) table_index_fetch_begin(rel)
 #endif
 
 /*

@@ -1146,7 +1146,7 @@ sbtree_check_unique_build(Relation heap, Relation index)
 													   maintenance_work_mem,
 													   NULL,
 													   TUPLESORT_NONE);
-	TableScanDesc scan = table_beginscan(heap, SnapshotSelf, 0, NULL);
+	TableScanDesc scan = table_beginscan_compat(heap, SnapshotSelf, 0, NULL, 0);
 	TupleTableSlot *slot = table_slot_create(heap, NULL);
 
 	for (int i = 0; i < nkeys; i++)
@@ -2399,7 +2399,7 @@ sbtree_process_add_constraint(AlterTableStmt *alterstmt, Constraint *con)
 	Relation index = index_open(addr.objectId, AccessShareLock);
 	IndexInfo *info = BuildIndexInfo(index);
 	const bool isprimary = con->contype == CONSTR_PRIMARY;
-	bits16 constr_flags = INDEX_CONSTR_CREATE_REMOVE_OLD_DEPS;
+	uint16 constr_flags = INDEX_CONSTR_CREATE_REMOVE_OLD_DEPS;
 
 	/* The constraint has the value column once */
 	info->ii_NumIndexAttrs--;

@@ -501,6 +501,7 @@ zonemap_metapage_tupledesc(void)
 	TupleDescInitEntry(tupdesc, 5, "total_entries", INT8OID, -1, 0);
 	TupleDescInitEntry(tupdesc, 6, "segment_entries", INT8OID, -1, 0);
 	TupleDescInitEntry(tupdesc, 7, "row_entries", INT8OID, -1, 0);
+	TupleDescFinalize(tupdesc);
 
 	return tupdesc;
 }
@@ -629,7 +630,7 @@ zonemap_init_metapage(Relation index_rel, int ncolumns, uint32 batch_capacity)
 	Page gxpage = GenericXLogRegisterBuffer(gxlog, buffer, GENERIC_XLOG_FULL_IMAGE);
 
 	OffsetNumber off =
-		PageAddItem(gxpage, (Item) metatuple->t_data, itemsz, ZONEMAP_METAPAGE_OFF, false, false);
+		PageAddItem(gxpage, (void *) metatuple->t_data, itemsz, ZONEMAP_METAPAGE_OFF, false, false);
 	if (off == InvalidOffsetNumber)
 	{
 		GenericXLogAbort(gxlog);
@@ -663,6 +664,7 @@ zonemap_write_batch_page(Relation index_rel, BlockNumber blkno, const char *payl
 
 	TupleDesc batchdesc = CreateTemplateTupleDesc(1);
 	TupleDescInitEntry(batchdesc, 1, "batch", BYTEAOID, -1, 0);
+	TupleDescFinalize(batchdesc);
 
 	/* Build a bytea wrapping the payload */
 	bytea *batch = palloc(VARHDRSZ + payload_size);
@@ -680,7 +682,7 @@ zonemap_write_batch_page(Relation index_rel, BlockNumber blkno, const char *payl
 	/* Regenerate the page from scratch: the batch tuple is its only content */
 	PageInit(gxpage, BufferGetPageSize(buffer), 0);
 
-	OffsetNumber off = PageAddItem(gxpage, (Item) tuple->t_data, itemsz, 1, false, false);
+	OffsetNumber off = PageAddItem(gxpage, (void *) tuple->t_data, itemsz, 1, false, false);
 	if (off == InvalidOffsetNumber)
 	{
 		GenericXLogAbort(gxlog);
@@ -977,7 +979,7 @@ zonemap_build_chunk_entries(ZonemapBuildState *state)
 
 	slot = table_slot_create(chunk_rel, NULL);
 	snapshot = RegisterSnapshot(GetTransactionSnapshot());
-	scan = table_beginscan(chunk_rel, snapshot, 0, NULL);
+	scan = table_beginscan_compat(chunk_rel, snapshot, 0, NULL, 0);
 
 	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
 	{

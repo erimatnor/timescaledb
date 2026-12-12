@@ -244,6 +244,105 @@ error_hypercore_proxy_index_options(Datum reloptions, bool validate)
 }
 
 /*
+ * Stub index AM callbacks for the community fallback handlers below. They
+ * error out if the index AM is ever used. PostgreSQL 19 asserts that the
+ * required callbacks are present when the handler is called.
+ */
+static IndexBuildResult *
+stub_index_ambuild(Relation heapRelation, Relation indexRelation, struct IndexInfo *indexInfo)
+{
+	error_no_default_fn_community();
+	pg_unreachable();
+}
+
+static void
+stub_index_ambuildempty(Relation indexRelation)
+{
+	error_no_default_fn_community();
+}
+
+static bool
+stub_index_aminsert(Relation indexRelation, Datum *values, bool *isnull, ItemPointer heap_tid,
+					Relation heapRelation, IndexUniqueCheck checkUnique, bool indexUnchanged,
+					struct IndexInfo *indexInfo)
+{
+	error_no_default_fn_community();
+	pg_unreachable();
+}
+
+static IndexBulkDeleteResult *
+stub_index_ambulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
+						IndexBulkDeleteCallback callback, void *callback_state)
+{
+	error_no_default_fn_community();
+	pg_unreachable();
+}
+
+static IndexBulkDeleteResult *
+stub_index_amvacuumcleanup(IndexVacuumInfo *info, IndexBulkDeleteResult *stats)
+{
+	error_no_default_fn_community();
+	pg_unreachable();
+}
+
+static void
+stub_index_amcostestimate(struct PlannerInfo *root, struct IndexPath *path, double loop_count,
+						  Cost *indexStartupCost, Cost *indexTotalCost,
+						  Selectivity *indexSelectivity, double *indexCorrelation,
+						  double *indexPages)
+{
+	error_no_default_fn_community();
+}
+
+static bool
+stub_index_amvalidate(Oid opclassoid)
+{
+	return true;
+}
+
+static IndexScanDesc
+stub_index_ambeginscan(Relation indexRelation, int nkeys, int norderbys)
+{
+	error_no_default_fn_community();
+	pg_unreachable();
+}
+
+static void
+stub_index_amrescan(IndexScanDesc scan, ScanKey keys, int nkeys, ScanKey orderbys, int norderbys)
+{
+	error_no_default_fn_community();
+}
+
+static void
+stub_index_amendscan(IndexScanDesc scan)
+{
+}
+
+static IndexAmRoutine *
+make_stub_index_am_routine(void)
+{
+	IndexAmRoutine *amroutine = makeNode(IndexAmRoutine);
+
+	amroutine->amstrategies = 0;
+	amroutine->amsupport = 1;
+	amroutine->amoptsprocnum = 0;
+	amroutine->amkeytype = InvalidOid;
+	amroutine->ambuild = stub_index_ambuild;
+	amroutine->ambuildempty = stub_index_ambuildempty;
+	amroutine->aminsert = stub_index_aminsert;
+	amroutine->ambulkdelete = stub_index_ambulkdelete;
+	amroutine->amvacuumcleanup = stub_index_amvacuumcleanup;
+	amroutine->amcostestimate = stub_index_amcostestimate;
+	amroutine->amoptions = error_hypercore_proxy_index_options;
+	amroutine->amvalidate = stub_index_amvalidate;
+	amroutine->ambeginscan = stub_index_ambeginscan;
+	amroutine->amrescan = stub_index_amrescan;
+	amroutine->amendscan = stub_index_amendscan;
+
+	return amroutine;
+}
+
+/*
  * An index AM always needs to return a IndexAmRoutine because the handler
  * function is invoked when the default opclass for a type is defined in
  * pg_opclass, so we cannot simply error out. Instead, we return a stub
@@ -269,14 +368,7 @@ process_hypercore_proxy_handler(PG_FUNCTION_ARGS)
 		return ts_cm_functions->hypercore_proxy_handler(fcinfo);
 	}
 
-	IndexAmRoutine *amroutine = makeNode(IndexAmRoutine);
-
-	amroutine->amstrategies = 0;
-	amroutine->amsupport = 1;
-	amroutine->amoptsprocnum = 0;
-	amroutine->amoptions = error_hypercore_proxy_index_options;
-
-	PG_RETURN_POINTER(amroutine);
+	PG_RETURN_POINTER(make_stub_index_am_routine());
 }
 
 /*
@@ -324,11 +416,8 @@ process_sbtree_handler(PG_FUNCTION_ARGS)
 	 * when pg_am rows are inserted during extension creation, before the
 	 * catalog is fully consistent.
 	 */
-	IndexAmRoutine *amroutine = makeNode(IndexAmRoutine);
+	IndexAmRoutine *amroutine = make_stub_index_am_routine();
 
-	amroutine->amstrategies = 0;
-	amroutine->amsupport = 1;
-	amroutine->amoptsprocnum = 0;
 	amroutine->amcanorder = true;
 	amroutine->amcanmulticol = true;
 	amroutine->amoptionalkey = true;
@@ -337,8 +426,6 @@ process_sbtree_handler(PG_FUNCTION_ARGS)
 	amroutine->amstorage = true;
 	amroutine->ampredlocks = true;
 	amroutine->amgetbitmap = NULL;
-	amroutine->amkeytype = InvalidOid;
-	amroutine->amoptions = error_hypercore_proxy_index_options;
 	amroutine->amproperty = NULL;
 
 	PG_RETURN_POINTER(amroutine);
@@ -358,14 +445,7 @@ process_zonemap_handler(PG_FUNCTION_ARGS)
 		return ts_cm_functions->zonemap_handler(fcinfo);
 	}
 
-	IndexAmRoutine *amroutine = makeNode(IndexAmRoutine);
-
-	amroutine->amstrategies = 0;
-	amroutine->amsupport = 1;
-	amroutine->amoptsprocnum = 0;
-	amroutine->amoptions = error_hypercore_proxy_index_options;
-
-	PG_RETURN_POINTER(amroutine);
+	PG_RETURN_POINTER(make_stub_index_am_routine());
 }
 
 static DDLResult

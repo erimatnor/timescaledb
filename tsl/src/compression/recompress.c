@@ -628,7 +628,7 @@ recompress_hypercore_segments(Relation uncompressed_chunk_rel, Relation compress
 													  RelationGetRelid(compressed_chunk_rel),
 													  RelationGetRelid(uncompressed_chunk_rel));
 	TupleTableSlot *compressed_slot = table_slot_create(compressed_chunk_rel, NULL);
-	TableScanDesc scan = table_beginscan(compressed_chunk_rel, snapshot, 0, NULL);
+	TableScanDesc scan = table_beginscan_compat(compressed_chunk_rel, snapshot, 0, NULL, 0);
 
 	while (table_scan_getnextslot(scan, ForwardScanDirection, compressed_slot))
 	{

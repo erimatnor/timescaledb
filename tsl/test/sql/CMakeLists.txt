@@ -116,6 +116,12 @@ set(TEST_TEMPLATES
     compress_observ.sql.in
     compression_permissions.sql.in
     foreign_keys_test.sql.in
+    hypercore_create.sql.in
+    hypercore_ddl.sql.in
+    hypercore_dump_restore.sql.in
+    hypercore_index_btree.sql.in
+    hypercore_parallel.sql.in
+    hypercore_scans.sql.in
     modify_exclusion.sql.in
     ordered_append.sql.in
     plan_skip_scan.sql.in
@@ -191,20 +197,14 @@ if(CMAKE_BUILD_TYPE MATCHES Debug)
     hypercore_columnar.sql
     hypercore_constraints.sql
     hypercore_copy.sql
-    hypercore_create.sql
     hypercore_cursor.sql
-    hypercore_ddl.sql
     hypercore_delete.sql
     hypercore_direct_compress.sql
-    hypercore_dump_restore.sql
-    hypercore_index_btree.sql
     hypercore_index_hash.sql
     hypercore_insert.sql
     hypercore_join.sql
     hypercore_merge.sql
-    hypercore_parallel.sql
     hypercore_policy.sql
-    hypercore_scans.sql
     hypercore_smoke.sql
     hypercore_stats.sql
     hypercore_trigger.sql

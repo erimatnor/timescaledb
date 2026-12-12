@@ -364,6 +364,31 @@ hypercore_proxy_insert(Relation indexRelation, Datum *values, bool *isnull, Item
 	return true;
 }
 
+/*
+ * The proxy index has no data, so it cannot be scanned. PostgreSQL 19 requires
+ * the scan callbacks to be present, so provide stubs. The planner never picks
+ * the index for a scan since it has neither amgettuple nor amgetbitmap.
+ */
+static IndexScanDesc
+hypercore_proxy_beginscan(Relation indexRelation, int nkeys, int norderbys)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("cannot scan index \"%s\"", RelationGetRelationName(indexRelation)),
+			 errdetail("Indexes using the hypercore_proxy access method cannot be scanned.")));
+	pg_unreachable();
+}
+
+static void
+hypercore_proxy_rescan(IndexScanDesc scan, ScanKey keys, int nkeys, ScanKey orderbys, int norderbys)
+{
+}
+
+static void
+hypercore_proxy_endscan(IndexScanDesc scan)
+{
+}
+
 Datum
 hypercore_proxy_handler(PG_FUNCTION_ARGS)
 {
@@ -407,11 +432,11 @@ hypercore_proxy_handler(PG_FUNCTION_ARGS)
 	amroutine->ambuildphasename = NULL;
 	amroutine->amvalidate = hypercore_proxy_validate;
 	amroutine->amadjustmembers = NULL;
-	amroutine->ambeginscan = NULL;
-	amroutine->amrescan = NULL;
+	amroutine->ambeginscan = hypercore_proxy_beginscan;
+	amroutine->amrescan = hypercore_proxy_rescan;
 	amroutine->amgettuple = NULL;
 	amroutine->amgetbitmap = NULL;
-	amroutine->amendscan = NULL;
+	amroutine->amendscan = hypercore_proxy_endscan;
 	amroutine->ammarkpos = NULL;
 	amroutine->amrestrpos = NULL;
 	amroutine->amestimateparallelscan = NULL;

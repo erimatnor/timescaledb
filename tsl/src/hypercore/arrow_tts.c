@@ -819,6 +819,17 @@ tts_arrow_copy_heap_tuple(TupleTableSlot *slot)
 		BufferHeapTupleTableSlot *hslot = (BufferHeapTupleTableSlot *) aslot->compressed_slot;
 		Assert(TTS_IS_BUFFERTUPLE(aslot->compressed_slot));
 
+#if PG19_GE
+		/*
+		 * The formed tuple is marked as a composite datum, but the header
+		 * fields are overwritten with visibility information below, so it is
+		 * no longer one.
+		 */
+		if (HeapTupleHeaderIsDatum(tuple->t_data))
+		{
+			HeapTupleHeaderClearDatum(tuple->t_data);
+		}
+#endif
 		/* Copy visibility information from the compressed relation tuple */
 		memcpy(&tuple->t_data->t_choice,
 			   &hslot->base.tuple->t_data->t_choice,

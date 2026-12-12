@@ -203,7 +203,8 @@ arrow_from_iterator_varlen(MemoryContext mcxt, DecompressionIterator *iterator, 
 					 "<datum>",
 					 array_length,
 					 endpos,
-					 (unsigned long) VARSIZE_ANY(result.val), /* cast for 32-bit builds */
+					 /* cast for 32-bit builds */
+					 (unsigned long) VARSIZE_ANY(DatumGetPointer(result.val)),
 					 offsets_capacity,
 					 data_capacity);
 
@@ -225,7 +226,7 @@ arrow_from_iterator_varlen(MemoryContext mcxt, DecompressionIterator *iterator, 
 		{
 			/* We store all the varlen data here, including header, so we are
 			 * not strictly following the arrow format. */
-			const int varlen = VARSIZE_ANY(result.val);
+			const int varlen = VARSIZE_ANY(DatumGetPointer(result.val));
 			EXTEND_BUFFER_IF_NEEDED(data_buffer, endpos + varlen, data_capacity);
 			memcpy(&data_buffer[endpos], DatumGetPointer(result.val), varlen);
 			endpos += varlen;

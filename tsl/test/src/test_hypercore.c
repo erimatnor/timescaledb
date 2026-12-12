@@ -8,6 +8,7 @@
 #include <access/htup_details.h>
 #include <utils/snapmgr.h>
 
+#include "compat/compat.h"
 #include "export.h"
 #include "hypercore/arrow_tts.h"
 #include "hypercore/hypercore_handler.h"
@@ -34,7 +35,7 @@ test_rescan_hypercore(Oid relid)
 	TestAssertTrue(TTS_IS_ARROWTUPLE(slot));
 
 	/* Scan only non-compressed data */
-	scan = table_beginscan(rel, snapshot, 0, NULL);
+	scan = table_beginscan_compat(rel, snapshot, 0, NULL, 0);
 	hypercore_scan_set_skip_compressed(scan, true);
 
 	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))

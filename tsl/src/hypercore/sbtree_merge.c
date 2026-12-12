@@ -738,7 +738,7 @@ merge_init_rel(SBTreeMerge *merge, Relation heaprel)
 
 	MemoryContext oldmcxt = MemoryContextSwitchTo(merge->mcxt);
 	merge->crel = table_open(hcinfo->compressed_relid, AccessShareLock);
-	merge->cfetch = table_index_fetch_begin(merge->crel);
+	merge->cfetch = table_index_fetch_begin_compat(merge->crel, 0);
 	merge->aslot = MakeSingleTupleTableSlot(tupdesc, &TTSOpsArrowTuple);
 	merge->aslot->tts_tableOid = RelationGetRelid(heaprel);
 	merge->cslot = arrow_slot_get_compressed_slot(merge->aslot, RelationGetDescr(merge->crel));

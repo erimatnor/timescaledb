@@ -1143,7 +1143,7 @@ static ConversionState *conversionstate;
 
 static void
 hypercore_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples, CommandId cid,
-					   int options, BulkInsertStateData *bistate)
+					   TsTableInsertOptions options, BulkInsertStateData *bistate)
 {
 	bool may_compress = (options & TS_TABLE_INSERT_NO_COMPRESS) == 0;
 	int compress_options = options;
@@ -1364,8 +1364,15 @@ compressed_tuple_cache_add(IndexFetchComprData *cscan, const ItemPointerData *ti
  * Index Scan Callbacks for Hypercore
  * ------------------------------------------------------------------------
  */
+#if PG19_GE
+#define HYPERCORE_INDEX_FETCH_BEGIN(rel, flags) (rel)->rd_tableam->index_fetch_begin(rel, flags)
+static IndexFetchTableData *
+hypercore_index_fetch_begin(Relation rel, uint32 flags)
+#else
+#define HYPERCORE_INDEX_FETCH_BEGIN(rel, flags) (rel)->rd_tableam->index_fetch_begin(rel)
 static IndexFetchTableData *
 hypercore_index_fetch_begin(Relation rel)
+#endif
 {
 	IndexFetchComprData *cscan = palloc0(sizeof(IndexFetchComprData));
 	Relation crel = hypercore_open_compressed(rel, AccessShareLock);
@@ -1373,10 +1380,10 @@ hypercore_index_fetch_begin(Relation rel)
 	cscan->return_count = 0;
 	cscan->h_base.rel = rel;
 	cscan->compr_rel = crel;
-	cscan->compr_hscan = crel->rd_tableam->index_fetch_begin(crel);
+	cscan->compr_hscan = HYPERCORE_INDEX_FETCH_BEGIN(crel, flags);
 
 	const TableAmRoutine *oldtam = switch_to_heapam(rel);
-	cscan->uncompr_hscan = rel->rd_tableam->index_fetch_begin(rel);
+	cscan->uncompr_hscan = HYPERCORE_INDEX_FETCH_BEGIN(rel, flags);
 	rel->rd_tableam = oldtam;
 
 	ItemPointerSetInvalid(&cscan->tid);
@@ -2041,8 +2048,8 @@ typedef struct ConversionState
 static ConversionState *conversionstate = NULL;
 
 static void
-hypercore_tuple_insert(Relation relation, TupleTableSlot *slot, CommandId cid, int options,
-					   BulkInsertStateData *bistate)
+hypercore_tuple_insert(Relation relation, TupleTableSlot *slot, CommandId cid,
+					   TsTableInsertOptions options, BulkInsertStateData *bistate)
 {
 	if (conversionstate)
 	{
@@ -2067,7 +2074,8 @@ hypercore_tuple_insert(Relation relation, TupleTableSlot *slot, CommandId cid, i
 
 static void
 hypercore_tuple_insert_speculative(Relation relation, TupleTableSlot *slot, CommandId cid,
-								   int options, BulkInsertStateData *bistate, uint32 specToken)
+								   TsTableInsertOptions options, BulkInsertStateData *bistate,
+								   uint32 specToken)
 {
 	const TableAmRoutine *oldtam = switch_to_heapam(relation);
 	relation->rd_tableam
@@ -2264,8 +2272,9 @@ is_whole_segment_delete(Relation rel, Relation crel, CommandId cid, ItemPointer 
  * violated.
  */
 static TM_Result
-hypercore_tuple_delete(Relation relation, ItemPointer tid, CommandId cid, Snapshot snapshot,
-					   Snapshot crosscheck, bool wait, TM_FailureData *tmfd, bool changingPart)
+hypercore_tuple_delete_internal(Relation relation, ItemPointer tid, CommandId cid, uint32 options,
+								Snapshot snapshot, Snapshot crosscheck, bool wait,
+								TM_FailureData *tmfd)
 {
 	TM_Result result = TM_Ok;
 
@@ -2292,14 +2301,14 @@ hypercore_tuple_delete(Relation relation, ItemPointer tid, CommandId cid, Snapsh
 		 */
 		if (is_whole_segment_delete(relation, crel, cid, &decoded_tid, tuple_index))
 		{
-			result = crel->rd_tableam->tuple_delete(crel,
-													&decoded_tid,
-													cid,
-													snapshot,
-													crosscheck,
-													wait,
-													tmfd,
-													changingPart);
+			result = table_tuple_delete_compat(crel,
+											   &decoded_tid,
+											   cid,
+											   options,
+											   snapshot,
+											   crosscheck,
+											   wait,
+											   tmfd);
 
 			if (result == TM_SelfModified)
 			{
@@ -2318,14 +2327,49 @@ hypercore_tuple_delete(Relation relation, ItemPointer tid, CommandId cid, Snapsh
 	{
 		/* Non-compressed TID: pass to regular heap AM */
 		const TableAmRoutine *oldtam = switch_to_heapam(relation);
-		result =
-			relation->rd_tableam
-				->tuple_delete(relation, tid, cid, snapshot, crosscheck, wait, tmfd, changingPart);
+		result = table_tuple_delete_compat(relation,
+										   tid,
+										   cid,
+										   options,
+										   snapshot,
+										   crosscheck,
+										   wait,
+										   tmfd);
 		relation->rd_tableam = oldtam;
 	}
 
 	return result;
 }
+
+#if PG19_GE
+static TM_Result
+hypercore_tuple_delete(Relation relation, ItemPointer tid, CommandId cid, uint32 options,
+					   Snapshot snapshot, Snapshot crosscheck, bool wait, TM_FailureData *tmfd)
+{
+	return hypercore_tuple_delete_internal(relation,
+										   tid,
+										   cid,
+										   options,
+										   snapshot,
+										   crosscheck,
+										   wait,
+										   tmfd);
+}
+#else
+static TM_Result
+hypercore_tuple_delete(Relation relation, ItemPointer tid, CommandId cid, Snapshot snapshot,
+					   Snapshot crosscheck, bool wait, TM_FailureData *tmfd, bool changingPart)
+{
+	return hypercore_tuple_delete_internal(relation,
+										   tid,
+										   cid,
+										   changingPart ? TABLE_DELETE_CHANGING_PARTITION : 0,
+										   snapshot,
+										   crosscheck,
+										   wait,
+										   tmfd);
+}
+#endif
 
 /*
  * Decompress a segment that contains the row given by ctid.
@@ -2381,14 +2425,14 @@ hypercore_decompress_update_segment(Relation relation, const ItemPointer ctid, T
 
 	/* Must delete the segment before calling the decompression function below
 	 * or otherwise index updates will lead to conflicts */
-	result = table_tuple_delete(crel,
-								&cslot->tts_tid,
-								cid,
-								snapshot,
-								InvalidSnapshot,
-								true,
-								&tmfd,
-								false);
+	result = table_tuple_delete_compat(crel,
+									   &cslot->tts_tid,
+									   cid,
+									   0,
+									   snapshot,
+									   InvalidSnapshot,
+									   true,
+									   &tmfd);
 
 	Ensure(result == TM_Ok, "could not delete compressed segment, result: %u", result);
 
@@ -2412,24 +2456,36 @@ typedef bool TU_UpdateIndexes;
 #endif
 
 static TM_Result
+#if PG19_GE
+hypercore_tuple_update(Relation relation, ItemPointer otid, TupleTableSlot *slot, CommandId cid,
+					   uint32 options, Snapshot snapshot, Snapshot crosscheck, bool wait,
+					   TM_FailureData *tmfd, LockTupleMode *lockmode,
+					   TU_UpdateIndexes *update_indexes)
+#else
 hypercore_tuple_update(Relation relation, ItemPointer otid, TupleTableSlot *slot, CommandId cid,
 					   Snapshot snapshot, Snapshot crosscheck, bool wait, TM_FailureData *tmfd,
 					   LockTupleMode *lockmode, TU_UpdateIndexes *update_indexes)
+#endif
 {
+#if PG19_LT
+	const uint32 options = 0;
+#endif
+
 	if (!is_compressed_tid(otid))
 	{
 		/* Just pass this on to regular heap AM */
 		const TableAmRoutine *oldtam = switch_to_heapam(relation);
-		TM_Result result = relation->rd_tableam->tuple_update(relation,
-															  otid,
-															  slot,
-															  cid,
-															  snapshot,
-															  crosscheck,
-															  wait,
-															  tmfd,
-															  lockmode,
-															  update_indexes);
+		TM_Result result = table_tuple_update_compat(relation,
+													 otid,
+													 slot,
+													 cid,
+													 options,
+													 snapshot,
+													 crosscheck,
+													 wait,
+													 tmfd,
+													 lockmode,
+													 update_indexes);
 		relation->rd_tableam = oldtam;
 		return result;
 	}
@@ -2504,7 +2560,7 @@ hypercore_tuple_lock(Relation relation, ItemPointer tid, Snapshot snapshot, Tupl
 }
 
 static void
-hypercore_finish_bulk_insert(Relation rel, int options)
+hypercore_finish_bulk_insert(Relation rel, TsTableInsertOptions options)
 {
 	if (conversionstate)
 	{
@@ -2670,6 +2726,9 @@ compress_and_swap_heap(Relation rel, Tuplesortstate *tuplesort, TransactionId *x
 					 false /* swap_toast_by_content */,
 					 false,
 					 true,
+#if PG19_GE
+					 true /* reindex */,
+#endif
 					 *xid_cutoff,
 					 *multi_cutoff,
 					 relpersistence);
@@ -2706,11 +2765,19 @@ compress_and_swap_heap(Relation rel, Tuplesortstate *tuplesort, TransactionId *x
  * tuples if all rows it compresses are also frozen.
  */
 static void
+#if PG19_GE
+hypercore_relation_copy_for_cluster(Relation OldHypercore, Relation NewCompression,
+									Relation OldIndex, bool use_sort, TransactionId OldestXmin,
+									Snapshot snapshot, TransactionId *xid_cutoff,
+									MultiXactId *multi_cutoff, double *num_tuples,
+									double *tups_vacuumed, double *tups_recently_dead)
+#else
 hypercore_relation_copy_for_cluster(Relation OldHypercore, Relation NewCompression,
 									Relation OldIndex, bool use_sort, TransactionId OldestXmin,
 									TransactionId *xid_cutoff, MultiXactId *multi_cutoff,
 									double *num_tuples, double *tups_vacuumed,
 									double *tups_recently_dead)
+#endif
 {
 	HypercoreScanDesc cscan;
 	HeapScanDesc chscan;
@@ -2723,6 +2790,17 @@ hypercore_relation_copy_for_cluster(Relation OldHypercore, Relation NewCompressi
 	BlockNumber prev_cblock = InvalidBlockNumber;
 	BlockNumber startblock;
 	BlockNumber nblocks;
+
+#if PG19_GE
+	/* A snapshot is passed only for REPACK CONCURRENTLY */
+	if (snapshot != NULL)
+	{
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot repack \"%s\" concurrently", RelationGetRelationName(OldHypercore)),
+				 errdetail("Concurrent repack is not supported for tables using Hypercore.")));
+	}
+#endif
 
 	if (ts_is_hypertable(RelationGetRelid(OldHypercore)))
 	{
@@ -2750,7 +2828,7 @@ hypercore_relation_copy_for_cluster(Relation OldHypercore, Relation NewCompressi
 
 	/* This will scan via the Hypercore callbacks, getting tuples from both
 	 * compressed and non-compressed relations */
-	tscan = table_beginscan(OldHypercore, SnapshotAny, 0, (ScanKey) NULL);
+	tscan = table_beginscan_compat(OldHypercore, SnapshotAny, 0, (ScanKey) NULL, 0);
 	cscan = (HypercoreScanDesc) tscan;
 	chscan = (HeapScanDesc) cscan->cscan_desc;
 	uhscan = (HeapScanDesc) cscan->uscan_desc;
@@ -2936,7 +3014,11 @@ hypercore_relation_copy_for_cluster(Relation OldHypercore, Relation NewCompressi
  * a lot of garbage.
  */
 static void
+#if PG19_GE
+hypercore_vacuum_rel(Relation rel, const VacuumParams *params, BufferAccessStrategy bstrategy)
+#else
 hypercore_vacuum_rel(Relation rel, VacuumParams *params, BufferAccessStrategy bstrategy)
+#endif
 {
 	Oid relid = RelationGetRelid(rel);
 	RelStats relstats;
@@ -2967,7 +3049,11 @@ hypercore_vacuum_rel(Relation rel, VacuumParams *params, BufferAccessStrategy bs
 	Relation crel = vacuum_open_relation(RelationGetHypercoreInfo(rel)->compressed_relid,
 										 NULL,
 										 cparams.options,
+#if PG19_GE
+										 cparams.log_vacuum_min_duration >= 0,
+#else
 										 cparams.log_min_duration >= 0,
+#endif
 										 lmode);
 
 	if (crel)
@@ -3155,8 +3241,17 @@ hypercore_scan_analyze_next_block(TableScanDesc scan, ReadStream *stream)
  * for compressed tuples.
  */
 static bool
+#if PG19_GE
+hypercore_scan_analyze_next_tuple(TableScanDesc scan, double *liverows, double *deadrows,
+								  TupleTableSlot *slot)
+#define ANALYZE_NEXT_TUPLE(rel, sdesc, liverows, deadrows, slot)                                   \
+	(rel)->rd_tableam->scan_analyze_next_tuple(sdesc, liverows, deadrows, slot)
+#else
 hypercore_scan_analyze_next_tuple(TableScanDesc scan, TransactionId OldestXmin, double *liverows,
 								  double *deadrows, TupleTableSlot *slot)
+#define ANALYZE_NEXT_TUPLE(rel, sdesc, liverows, deadrows, slot)                                   \
+	(rel)->rd_tableam->scan_analyze_next_tuple(sdesc, OldestXmin, liverows, deadrows, slot)
+#endif
 {
 	HypercoreScanDescData *cscan = (HypercoreScanDescData *) scan;
 	HeapScanDesc chscan = (HeapScanDesc) cscan->cscan_desc;
@@ -3187,11 +3282,11 @@ hypercore_scan_analyze_next_tuple(TableScanDesc scan, TransactionId OldestXmin, 
 		TupleTableSlot *child_slot =
 			arrow_slot_get_compressed_slot(slot, RelationGetDescr(cscan->compressed_rel));
 
-		result = cscan->compressed_rel->rd_tableam->scan_analyze_next_tuple(cscan->cscan_desc,
-																			OldestXmin,
-																			liverows,
-																			deadrows,
-																			child_slot);
+		result = ANALYZE_NEXT_TUPLE(cscan->compressed_rel,
+									cscan->cscan_desc,
+									liverows,
+									deadrows,
+									child_slot);
 		/* Need to pick a row from the segment to sample. Might as well pick
 		 * the first one, but might consider picking a random one. */
 		tuple_index = 1;
@@ -3201,11 +3296,7 @@ hypercore_scan_analyze_next_tuple(TableScanDesc scan, TransactionId OldestXmin, 
 		TupleTableSlot *child_slot = arrow_slot_get_noncompressed_slot(slot);
 		Relation rel = scan->rs_rd;
 		const TableAmRoutine *oldtam = switch_to_heapam(rel);
-		result = rel->rd_tableam->scan_analyze_next_tuple(cscan->uscan_desc,
-														  OldestXmin,
-														  liverows,
-														  deadrows,
-														  child_slot);
+		result = ANALYZE_NEXT_TUPLE(rel, cscan->uscan_desc, liverows, deadrows, child_slot);
 		rel->rd_tableam = oldtam;
 		tuple_index = InvalidTupleIndex;
 	}
