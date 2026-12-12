@@ -1233,15 +1233,33 @@ build_subpath(PlannerInfo *root, List *subpaths, DistinctPathInfo *dpinfo, List 
 	foreach (lc, subpaths)
 	{
 		Path *child = lfirst(lc);
-		if (IsA(child, IndexPath) || ts_is_columnar_scan_path(child))
+
+		/*
+		 * The child can have a projection, for example of a constant in the
+		 * target list when the Append has a single child. Put the SkipScan
+		 * under the projection.
+		 */
+		ProjectionPath *proj = IsA(child, ProjectionPath) ? castNode(ProjectionPath, child) : NULL;
+		Path *scan = proj ? proj->subpath : child;
+
+		if (IsA(scan, IndexPath) || ts_is_columnar_scan_path(scan))
 		{
-			if (!top_pathkeys || pathkeys_contained_in(top_pathkeys, child->pathkeys))
+			if (!top_pathkeys || pathkeys_contained_in(top_pathkeys, scan->pathkeys))
 			{
-				SkipScanPath *skip_path = skip_scan_path_create(root, child, dpinfo);
+				SkipScanPath *skip_path = skip_scan_path_create(root, scan, dpinfo);
 
 				if (skip_path)
 				{
 					child = (Path *) skip_path;
+
+					if (proj)
+					{
+						child = (Path *) create_projection_path(root,
+																proj->path.parent,
+																child,
+																proj->path.pathtarget);
+					}
+
 					has_skip_path = true;
 				}
 			}

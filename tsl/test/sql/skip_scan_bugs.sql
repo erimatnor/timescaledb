@@ -350,3 +350,14 @@ SELECT DISTINCT ON (ts) * FROM t_proj ORDER BY ts, val || 'x';
 RESET enable_sort;
 RESET enable_seqscan;
 DROP TABLE t_proj;
+-- SkipScan under a projection of a constant in the target list, which
+-- the Append over a single chunk pushes to its child
+CREATE TABLE t_const (ts timestamptz NOT NULL, dev int NOT NULL, val float)
+WITH (tsdb.hypertable, tsdb.partition_column = 'ts', tsdb.chunk_interval = '1 day');
+CREATE INDEX ON t_const (dev, ts DESC);
+INSERT INTO t_const SELECT '2024-01-01'::timestamptz + (i || ' minutes')::interval, i % 5, i
+FROM generate_series(1, 2000) i;
+ANALYZE t_const;
+:PREFIX SELECT DISTINCT ON (dev) 'kw', dev, val FROM t_const WHERE ts < '2024-01-01 12:00' ORDER BY dev, ts DESC;
+SELECT DISTINCT ON (dev) 'kw', dev, val FROM t_const WHERE ts < '2024-01-01 12:00' ORDER BY dev, ts DESC;
+DROP TABLE t_const;
