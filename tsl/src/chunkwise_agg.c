@@ -16,6 +16,7 @@
 
 #include "chunkwise_agg.h"
 
+#include "group_estimate.h"
 #include "guc.h"
 #include "import/planner.h"
 #include "nodes/chunk_append/chunk_append.h"
@@ -279,7 +280,7 @@ static void
 add_partially_aggregated_subpaths(PlannerInfo *root, PathTarget *input_target,
 								  PathTarget *partial_grouping_target,
 								  GroupPathExtraData *extra_data, Path *subpath,
-								  List **sorted_paths, List **hashed_paths)
+								  List **sorted_paths, List **hashed_paths, double *bucketed_groups)
 {
 	/*
 	 * Translate the targetlist after grouping for the chunk.
@@ -323,7 +324,22 @@ add_partially_aggregated_subpaths(PlannerInfo *root, PathTarget *input_target,
 				group_exprs = lappend(group_exprs, lfirst(lc));
 			}
 		}
-		d_num_groups = estimate_num_groups(root, group_exprs, subpath->rows, NULL, NULL);
+		bool bucketed;
+		d_num_groups = ts_estimate_num_groups(root, group_exprs, subpath->rows, &bucketed);
+
+		/*
+		 * Sum up the time_bucket() estimates of the chunks. The final number
+		 * of groups is at most the sum, but only if every chunk had one: the
+		 * other estimates are for a parallel worker's share of the rows.
+		 */
+		if (bucketed && *bucketed_groups >= 0)
+		{
+			*bucketed_groups += d_num_groups;
+		}
+		else
+		{
+			*bucketed_groups = -1;
+		}
 	}
 	else
 	{
@@ -391,8 +407,10 @@ static void
 generate_agg_pushdown_path(PlannerInfo *root, Path *cheapest_total_path, RelOptInfo *input_rel,
 						   RelOptInfo *output_rel, RelOptInfo *partially_grouped_rel,
 						   PathTarget *grouping_target, PathTarget *partial_grouping_target,
-						   GroupPathExtraData *extra_data)
+						   GroupPathExtraData *extra_data, double *bucketed_groups)
 {
+	*bucketed_groups = 0;
+
 	/* Get subpaths */
 	List *subpaths = NIL;
 	Path *top_gather = NULL;
@@ -463,7 +481,8 @@ generate_agg_pushdown_path(PlannerInfo *root, Path *cheapest_total_path, RelOptI
 												  extra_data,
 												  partially_compressed_path,
 												  &partially_compressed_sorted /* Result path */,
-												  &partially_compressed_hashed /* Result path */);
+												  &partially_compressed_hashed /* Result path */,
+												  bucketed_groups);
 			}
 
 			if (extra_data->flags & GROUPING_CAN_USE_SORT)
@@ -492,7 +511,8 @@ generate_agg_pushdown_path(PlannerInfo *root, Path *cheapest_total_path, RelOptI
 											  extra_data,
 											  subpath,
 											  &sorted_subpaths /* Result paths */,
-											  &hashed_subpaths /* Result paths */);
+											  &hashed_subpaths /* Result paths */,
+											  bucketed_groups);
 		}
 	}
 
@@ -657,10 +677,12 @@ tsl_pushdown_partial_agg(PlannerInfo *root, Hypertable *ht, RelOptInfo *input_re
 	 * total cost, and a path with low startup cost. We must partialize both, so
 	 * loop through the entire pathlist.
 	 */
+	double num_groups = existing_agg_path->numGroups;
 	ListCell *lc;
 	foreach (lc, output_rel->pathlist)
 	{
 		Node *path = lfirst(lc);
+		double bucketed_groups;
 		if (!IsA(path, AggPath))
 		{
 			/*
@@ -678,7 +700,18 @@ tsl_pushdown_partial_agg(PlannerInfo *root, Hypertable *ht, RelOptInfo *input_re
 								   partially_grouped_rel,
 								   grouping_target,
 								   partial_grouping_target,
-								   extra_data);
+								   extra_data,
+								   &bucketed_groups);
+
+		/*
+		 * PostgreSQL estimates the groups of time_bucket() from the distinct
+		 * count of the time column, which can exceed the bucket count by
+		 * orders of magnitude.
+		 */
+		if (bucketed_groups > 0)
+		{
+			num_groups = Min(num_groups, clamp_row_est(bucketed_groups));
+		}
 	}
 
 	/* Replan aggregation if we were able to generate partially grouped rel paths */
@@ -806,6 +839,6 @@ tsl_pushdown_partial_agg(PlannerInfo *root, Hypertable *ht, RelOptInfo *input_re
 										  root->processed_groupClause,
 										  (List *) parse->havingQual,
 										  agg_final_costs,
-										  existing_agg_path->numGroups));
+										  num_groups));
 	}
 }

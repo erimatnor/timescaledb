@@ -4,6 +4,7 @@ set(SOURCES
     chunk_merge.c
     chunk_split.c
     chunkwise_agg.c
+    group_estimate.c
     init.c
     planner.c
     process_utility.c

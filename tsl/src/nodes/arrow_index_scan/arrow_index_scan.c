@@ -526,7 +526,11 @@ cost_arrow_index_scan(ArrowIndexScanPath *aipath, PlannerInfo *root, RelOptInfo 
 	path->startup_cost = 0;
 	path->total_cost = index_cost + (rows * cpu_tuple_cost * 0.1) + (rows / 500.0) * 2.0;
 
-	path->rows = rows;
+	/*
+	 * The cost is for the rows the index selects, but the output is
+	 * further reduced by the segment filter and the other quals.
+	 */
+	path->rows = path->param_info ? rows : clamp_row_est(Min(rows, rel->rows));
 }
 
 /*

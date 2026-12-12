@@ -2172,22 +2172,16 @@ sbtree_costestimate(struct PlannerInfo *root, struct IndexPath *path, double loo
 	*indexPages = index->pages > 0 ? index->pages : 1;
 
 	/*
-	 * Per-segment processing cost: each candidate segment costs roughly a
-	 * page fetch plus processing its rows. Since the TAM unwraps batches,
-	 * charge a per-segment cost that scales with typical batch size (~1000
-	 * rows) at a fraction of cpu_tuple_cost (the vectorized filter or the
-	 * TAM's index fetch handles the rows).
+	 * Per-segment cost: fetching a candidate segment plus returning its rows
+	 * one at a time through the TAM's index fetch, which unwraps the batch
+	 * and rechecks each row. That costs about 0.1 µs per row, roughly ten
+	 * times the per-row cost of a vectorized scan (ArrowScan and
+	 * ArrowIndexScan) of the same batches, and on top of what the index scan
+	 * charges per returned tuple. Without this, ordered index scans that
+	 * return millions of rows look cheaper than a vectorized scan plus a
+	 * sort or hash aggregation.
 	 */
-	/*
-	 * Per-segment cost: fetching a candidate segment and processing its
-	 * rows through the TAM's index fetch (row-at-a-time unwrap with per-row
-	 * recheck) is significantly more expensive than a vectorized batch
-	 * scan. Charge a per-row cost that reflects the plain index scan's
-	 * real execution cost, so the planner only picks the sparse btree when
-	 * the number of candidate segments is small (high selectivity) and
-	 * falls back to a vectorized scan (ArrowScan) for large scans.
-	 */
-	Cost per_segment_cost = 1.0 + batch_rows * cpu_tuple_cost * 0.5;
+	Cost per_segment_cost = 1.0 + batch_rows * cpu_tuple_cost * 4.5;
 
 	*indexTotalCost = *indexStartupCost + num_segments * per_segment_cost;
 }
