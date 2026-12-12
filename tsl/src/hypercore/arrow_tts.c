@@ -1344,9 +1344,9 @@ arrow_slot_set_arrow_cache(TupleTableSlot *slot, ArrowColumnCache *acache)
 }
 
 /*
- * Size the slot's own cache for reading segments in a single pass, or for
- * coming back to them, as on a rescan. A shared cache keeps its size, since
- * its other users can come back to the segments.
+ * Size the slot's own cache for reading segments in a single pass, or let it
+ * grow for coming back to them, as on a rescan. A shared cache keeps its
+ * size, since its other users can come back to the segments.
  */
 void
 arrow_slot_set_single_pass(TupleTableSlot *slot, bool single_pass)
@@ -1361,8 +1361,17 @@ arrow_slot_set_single_pass(TupleTableSlot *slot, bool single_pass)
 		return;
 	}
 
-	aslot->arrow_cache.maxsize =
-		single_pass ? Min(maxsize, ARROW_CACHE_SINGLE_PASS_ENTRIES) : maxsize;
+	if (single_pass)
+	{
+		aslot->arrow_cache.maxsize = Min(maxsize, ARROW_CACHE_SINGLE_PASS_ENTRIES);
+		aslot->arrow_cache.maxsize_limit = aslot->arrow_cache.maxsize;
+	}
+	else
+	{
+		aslot->arrow_cache.maxsize_limit = maxsize;
+		aslot->arrow_cache.maxsize =
+			Min(Max(aslot->arrow_cache.maxsize, ARROW_CACHE_INITIAL_ENTRIES), maxsize);
+	}
 }
 
 const TupleTableSlotOps TTSOpsArrowTuple = {

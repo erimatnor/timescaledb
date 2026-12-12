@@ -1893,11 +1893,12 @@ _guc_init(void)
 							"Maximum number of entries in the arrow cache",
 							/* long_desc= */
 							"The max number of decompressed arrow segments that can be "
-							"cached before entries are evicted. This mainly affects the "
-							"performance of index scans on the Hypercore TAM "
-							"when segments are accessed in non-sequential order.",
+							"cached before entries are evicted. The cache starts small and "
+							"grows up to this size when a scan comes back to segments that "
+							"it evicted, as index scans on the Hypercore TAM do when they "
+							"access segments in non-sequential order.",
 							/* valueAddr= */ &ts_guc_hypercore_arrow_cache_max_entries,
-							/* bootValue= */ 25000,
+							/* bootValue= */ 1000,
 							/* minValue= */ 1,
 							/* maxValue= */ INT_MAX,
 							/* context= */ PGC_USERSET,

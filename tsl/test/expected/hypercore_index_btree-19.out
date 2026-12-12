@@ -377,7 +377,7 @@ $$, :'hypertable'));
                Index Cond: ((device_id >= 10) AND (device_id <= 20))
          ->  Index Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
                Index Cond: ((device_id >= 10) AND (device_id <= 20))
- Array: cache hits=N misses=N, decompress count=N calls=N
+ Array: cache hits=N misses=N evictions=123, decompress count=N calls=N
 
 select explain_analyze_anonymize(format($$
     select device_id, avg(temp) from %s where device_id between 10 and 20
@@ -388,7 +388,7 @@ $$, :'chunk1'));
  GroupAggregate (actual rows=N loops=N)
    ->  Index Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
          Index Cond: ((device_id >= 10) AND (device_id <= 20))
- Array: cache hits=N misses=N, decompress count=N calls=N
+ Array: cache hits=N misses=N evictions=5, decompress count=N calls=N
 
 -- Test index scan on segmentby column
 select explain_analyze_anonymize(format($$
@@ -409,7 +409,7 @@ $$, :'hypertable'));
          Index Cond: ((location_id >= 5) AND (location_id <= 10))
    ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
          Index Cond: ((location_id >= 5) AND (location_id <= 10))
- Array: cache misses=N evictions=22, decompress count=N calls=N
+ Array: cache misses=N evictions=132, decompress count=N calls=N
 
 select explain_analyze_anonymize(format($$
     select created_at, location_id, temp from %s where location_id between 5 and 10
@@ -557,7 +557,7 @@ $$, :'hypertable'));
                Index Cond: ((location_id >= 5) AND (location_id <= 10))
          ->  Index Scan using _hyper_I_N_chunk_hypertable_location_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
                Index Cond: ((location_id >= 5) AND (location_id <= 10))
- Array: cache misses=N, decompress count=N calls=N
+ Array: cache misses=N evictions=110, decompress count=N calls=N
 
 select explain_analyze_anonymize(format($$
     select device_id, avg(humidity) from %s where device_id between 5 and 10

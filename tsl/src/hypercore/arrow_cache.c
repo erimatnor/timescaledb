@@ -80,7 +80,9 @@ arrow_column_cache_init(ArrowColumnCache *acache, MemoryContext mcxt)
 	 */
 	acache->mcxt = AllocSetContextCreate(mcxt, "Arrow data", ALLOCSET_START_SMALL_SIZES);
 	acache->decompression_mcxt = NULL;
-	acache->maxsize = ts_guc_hypercore_arrow_cache_max_entries;
+	acache->maxsize_limit = ts_guc_hypercore_arrow_cache_max_entries;
+	acache->maxsize = Min(acache->maxsize_limit, ARROW_CACHE_INITIAL_ENTRIES);
+	memset(acache->ghosts, 0, sizeof(acache->ghosts));
 	acache->htab = NULL;
 	acache->arrow_column_cache_lru_count = 0;
 	dlist_init(&acache->arrow_column_cache_lru);
@@ -155,6 +157,12 @@ arrow_cache_front_index(const ItemPointerData *tid)
 					 ItemPointerGetOffsetNumberNoCheck(tid);
 
 	return (h ^ (h >> 16)) % ARROW_CACHE_FRONT_SIZE;
+}
+
+static inline uint32
+arrow_cache_ghost_index(const ItemPointerData *tid)
+{
+	return arrow_cache_front_index(tid) % ARROW_CACHE_GHOST_SIZE;
 }
 
 void
@@ -428,6 +436,17 @@ arrow_cache_get_entry_resolve(ArrowColumnCache *acache, const TupleDesc tupdesc,
 
 		entry = NULL;
 
+		/*
+		 * A miss on a segment that the cache evicted recently means that
+		 * the reader comes back to segments, so the cache grows to keep the
+		 * segments that the reader moves between.
+		 */
+		if (acache->maxsize < acache->maxsize_limit &&
+			tid_equals(&acache->ghosts[arrow_cache_ghost_index(compressed_tid)], compressed_tid))
+		{
+			acache->maxsize = Min(acache->maxsize * 2, acache->maxsize_limit);
+		}
+
 		if (acache->arrow_column_cache_lru_count >= acache->maxsize)
 		{
 			/* If we don't have room in the cache for the new entry, pick the
@@ -459,6 +478,8 @@ arrow_cache_get_entry_resolve(ArrowColumnCache *acache, const TupleDesc tupdesc,
 			{
 				acache->front[evicted_index] = NULL;
 			}
+
+			acache->ghosts[arrow_cache_ghost_index(&entry->key.ctid)] = entry->key.ctid;
 			if (!hash_search(arrow_cache_htab(acache), &entry->key, HASH_REMOVE, NULL))
 			{
 				elog(ERROR, "LRU cache for compressed rows corrupt");

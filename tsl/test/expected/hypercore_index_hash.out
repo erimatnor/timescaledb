@@ -258,7 +258,7 @@ $$, :'hypertable'));
          ->  Partial GroupAggregate (actual rows=N loops=N)
                ->  Index Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
                      Index Cond: (device_id = 10)
- Array: cache hits=N misses=N, decompress count=N calls=N
+ Array: cache hits=N misses=N evictions=116, decompress count=N calls=N
 
 select explain_analyze_anonymize(format($$
    select device_id, avg(temp) from %s where device_id = 10

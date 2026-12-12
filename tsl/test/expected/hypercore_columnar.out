@@ -283,7 +283,7 @@ $$, :'chunk'));
          ->  Seq Scan on _hyper_I_N_chunk (actual rows=N loops=N)
                Filter: (device < 4)
                Rows Removed by Filter: 184
- Array: cache misses=N, decompress count=N calls=N
+ Array: cache misses=N evictions=22, decompress count=N calls=N
 
 drop table readings;
 drop table saved;

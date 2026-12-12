@@ -490,7 +490,7 @@ select count(*) from :chunk where device = 1;
    ->  Seq Scan on _hyper_1_1_chunk (actual rows=17.00 loops=1)
          Filter: (device = 1)
          Rows Removed by Filter: 392
- Array: cache misses=30, decompress count=62 calls=410
+ Array: cache misses=30 evictions=22, decompress count=62 calls=410
 
 explain (analyze, buffers off, costs off, timing off, summary off, decompress_cache_stats)
 select device from :chunk where device = 1;
@@ -506,7 +506,7 @@ select count(*) from :chunk where location = 1::text;
    ->  Seq Scan on _hyper_1_1_chunk (actual rows=89.00 loops=1)
          Filter: (location = '1'::text)
          Rows Removed by Filter: 320
- Array: cache misses=30, decompress count=62 calls=410
+ Array: cache misses=30 evictions=22, decompress count=62 calls=410
 
 -- ColumnarScan declares itself as projection capable. This query
 -- would add a Result node on top if ColumnarScan couldn't project.

@@ -64,6 +64,20 @@
 #define ARROW_CACHE_SINGLE_PASS_ENTRIES 8
 
 /*
+ * Initial size of a cache that can grow. The cache doubles in size, up to
+ * the limit set by timescaledb.hypercore_arrow_cache_max_entries, when it
+ * misses a segment that it recently evicted: the reader comes back to
+ * segments, as an index scan in the order of a column that is not sorted in
+ * the segments does, and the cache is too small for the segments that it
+ * moves between. A reader that does not come back to segments keeps a small
+ * cache, which recycles its memory.
+ */
+#define ARROW_CACHE_INITIAL_ENTRIES 8
+
+/* Number of recently evicted segments that the cache remembers */
+#define ARROW_CACHE_GHOST_SIZE 256
+
+/*
  * A cache of decompressed segments, keyed by compressed TID.
  *
  * Every arrow slot has a cache of its own. Slots that read the same relation
@@ -77,6 +91,12 @@
  * another user holds the entry with arrow_column_cache_pin_entry(), and a
  * pinned entry is never evicted. The cache can exceed its size limit when
  * all entries are pinned.
+ *
+ * The cache starts small and grows when it evicts segments that its reader
+ * comes back to (see ARROW_CACHE_INITIAL_ENTRIES). Every cached segment
+ * takes memory, and filling a large cache with segments that are never read
+ * again costs more in page faults on fresh memory than decompressing a
+ * segment again.
  */
 typedef struct ArrowColumnCache
 {
@@ -85,8 +105,10 @@ typedef struct ArrowColumnCache
 	size_t arrow_column_cache_lru_count; /* Arrow column cache LRU list count */
 	dlist_head arrow_column_cache_lru;	 /* Arrow column cache LRU list */
 	HTAB *htab;							 /* Arrow column cache */
-	size_t maxsize;
+	size_t maxsize;						 /* Current size limit */
+	size_t maxsize_limit;				 /* Limit that the size can grow to */
 	struct ArrowColumnCacheEntry *front[ARROW_CACHE_FRONT_SIZE]; /* Entries by TID hash */
+	ItemPointerData ghosts[ARROW_CACHE_GHOST_SIZE];				 /* Evicted segments by TID hash */
 	int refcount; /* Number of users of a shared cache, zero if not shared */
 } ArrowColumnCache;
 
