@@ -45,6 +45,7 @@
 #include <storage/off.h>
 #include <storage/procarray.h>
 #include <utils/builtins.h>
+#include <utils/catcache.h>
 #include <utils/elog.h>
 #include <utils/hsearch.h>
 #include <utils/lsyscache.h>
@@ -271,6 +272,71 @@ create_compression_relation_size_stats(int32 chunk_id, Oid compress_relid,
 										  num_rows_frozen);
 }
 
+/*
+ * The attribute numbers of a relation's columns by name, to look up many
+ * columns with one catalog scan instead of a syscache lookup each. This
+ * matters in parallel workers, which start with empty caches.
+ */
+typedef struct AttnumMap
+{
+	int count;
+	struct AttnumMapEntry
+	{
+		const char *name;
+		AttrNumber attnum;
+	} *entries;
+	CatCList *list;
+} AttnumMap;
+
+static int
+attnum_map_entry_cmp(const void *a, const void *b)
+{
+	return strcmp(((const struct AttnumMapEntry *) a)->name,
+				  ((const struct AttnumMapEntry *) b)->name);
+}
+
+static void
+attnum_map_init(AttnumMap *map, Oid relid)
+{
+	map->list = SearchSysCacheList1(ATTNUM, ObjectIdGetDatum(relid));
+	map->entries = palloc(sizeof(struct AttnumMapEntry) * Max(map->list->n_members, 1));
+	map->count = 0;
+
+	for (int i = 0; i < map->list->n_members; i++)
+	{
+		const Form_pg_attribute attr = (Form_pg_attribute) GETSTRUCT(&map->list->members[i]->tuple);
+
+		if (attr->attnum > 0 && !attr->attisdropped)
+		{
+			map->entries[map->count].name = NameStr(attr->attname);
+			map->entries[map->count].attnum = attr->attnum;
+			map->count++;
+		}
+	}
+
+	qsort(map->entries, map->count, sizeof(struct AttnumMapEntry), attnum_map_entry_cmp);
+}
+
+static AttrNumber
+attnum_map_get(const AttnumMap *map, const char *name)
+{
+	const struct AttnumMapEntry key = { .name = name };
+	const struct AttnumMapEntry *entry = bsearch(&key,
+												 map->entries,
+												 map->count,
+												 sizeof(struct AttnumMapEntry),
+												 attnum_map_entry_cmp);
+
+	return entry ? entry->attnum : InvalidAttrNumber;
+}
+
+static void
+attnum_map_release(AttnumMap *map)
+{
+	pfree(map->entries);
+	ReleaseSysCacheList(map->list);
+}
+
 static HypercoreInfo *
 lazy_build_hypercore_info_cache(Relation rel, bool create_chunk_constraints,
 								bool *compressed_relation_created)
@@ -347,8 +413,11 @@ lazy_build_hypercore_info_cache(Relation rel, bool create_chunk_constraints,
 		   get_rel_name(RelationGetRelid(rel)));
 
 	hcinfo->compressed_relid = settings->fd.compress_relid;
-	hcinfo->count_cattno =
-		get_attnum(hcinfo->compressed_relid, COMPRESSION_COLUMN_METADATA_COUNT_NAME);
+
+	AttnumMap cattnums;
+
+	attnum_map_init(&cattnums, hcinfo->compressed_relid);
+	hcinfo->count_cattno = attnum_map_get(&cattnums, COMPRESSION_COLUMN_METADATA_COUNT_NAME);
 
 	Assert(hcinfo->count_cattno != InvalidAttrNumber);
 
@@ -380,7 +449,7 @@ lazy_build_hypercore_info_cache(Relation rel, bool create_chunk_constraints,
 
 		if (OidIsValid(hcinfo->compressed_relid))
 		{
-			colsettings->cattnum = get_attnum(hcinfo->compressed_relid, attname);
+			colsettings->cattnum = attnum_map_get(&cattnums, attname);
 		}
 		else
 		{
@@ -391,8 +460,8 @@ lazy_build_hypercore_info_cache(Relation rel, bool create_chunk_constraints,
 		{
 			const char *min_attname = column_segment_min_name(orderby_pos);
 			const char *max_attname = column_segment_max_name(orderby_pos);
-			colsettings->cattnum_min = get_attnum(hcinfo->compressed_relid, min_attname);
-			colsettings->cattnum_max = get_attnum(hcinfo->compressed_relid, max_attname);
+			colsettings->cattnum_min = attnum_map_get(&cattnums, min_attname);
+			colsettings->cattnum_max = attnum_map_get(&cattnums, max_attname);
 		}
 		else
 		{
@@ -400,10 +469,12 @@ lazy_build_hypercore_info_cache(Relation rel, bool create_chunk_constraints,
 				compressed_column_metadata_name_v2("min", (const char **) &attname, 1);
 			const char *max_attname =
 				compressed_column_metadata_name_v2("max", (const char **) &attname, 1);
-			colsettings->cattnum_min = get_attnum(hcinfo->compressed_relid, min_attname);
-			colsettings->cattnum_max = get_attnum(hcinfo->compressed_relid, max_attname);
+			colsettings->cattnum_min = attnum_map_get(&cattnums, min_attname);
+			colsettings->cattnum_max = attnum_map_get(&cattnums, max_attname);
 		}
 	}
+
+	attnum_map_release(&cattnums);
 	PopActiveSnapshot();
 
 	return hcinfo;
