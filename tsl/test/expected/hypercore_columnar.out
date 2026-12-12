@@ -269,6 +269,115 @@ select lhs.count, rhs.count from
 -------+-------
      2 |     2
 
+-- Test that an ORDER BY with a LIMIT over several Hypercore TAM chunks
+-- sorts each chunk under a MergeAppend, and that a query without a LIMIT
+-- sorts the Append.
+create table readings_copy as select * from readings;
+select count(*) from (
+       select compress_chunk(show_chunks('readings'), hypercore_use_access_method => true)
+) c;
+NOTICE:  chunk "_hyper_1_1_chunk" is already converted to columnstore
+ count 
+-------
+     6
+
+select explain_anonymize(format($$
+       select humidity from %s order by humidity desc limit 5
+$$, 'readings'));
+                       explain_anonymize                       
+---------------------------------------------------------------
+ Limit
+   ->  Merge Append
+         Sort Key: readings.humidity DESC
+         ->  Sort
+               Sort Key: _hyper_I_N_chunk.humidity DESC
+               ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk
+         ->  Sort
+               Sort Key: _hyper_I_N_chunk.humidity DESC
+               ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk
+         ->  Sort
+               Sort Key: _hyper_I_N_chunk.humidity DESC
+               ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk
+         ->  Sort
+               Sort Key: _hyper_I_N_chunk.humidity DESC
+               ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk
+         ->  Sort
+               Sort Key: _hyper_I_N_chunk.humidity DESC
+               ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk
+         ->  Sort
+               Sort Key: _hyper_I_N_chunk.humidity DESC
+               ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk
+
+select explain_anonymize(format($$
+       select humidity from %s where device < 10 order by humidity desc limit 5
+$$, 'readings'));
+                       explain_anonymize                       
+---------------------------------------------------------------
+ Limit
+   ->  Merge Append
+         Sort Key: readings.humidity DESC
+         ->  Sort
+               Sort Key: _hyper_I_N_chunk.humidity DESC
+               ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk
+                     Scankey: (device < 10)
+         ->  Sort
+               Sort Key: _hyper_I_N_chunk.humidity DESC
+               ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk
+                     Scankey: (device < 10)
+         ->  Sort
+               Sort Key: _hyper_I_N_chunk.humidity DESC
+               ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk
+                     Scankey: (device < 10)
+         ->  Sort
+               Sort Key: _hyper_I_N_chunk.humidity DESC
+               ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk
+                     Scankey: (device < 10)
+         ->  Sort
+               Sort Key: _hyper_I_N_chunk.humidity DESC
+               ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk
+                     Scankey: (device < 10)
+         ->  Sort
+               Sort Key: _hyper_I_N_chunk.humidity DESC
+               ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk
+                     Scankey: (device < 10)
+
+select explain_anonymize(format($$
+       select humidity from %s where device < 10 order by humidity desc
+$$, 'readings'));
+                    explain_anonymize                    
+---------------------------------------------------------
+ Sort
+   Sort Key: readings.humidity DESC
+   ->  Append
+         ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk
+               Scankey: (device < 10)
+         ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk
+               Scankey: (device < 10)
+         ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk
+               Scankey: (device < 10)
+         ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk
+               Scankey: (device < 10)
+         ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk
+               Scankey: (device < 10)
+         ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk
+               Scankey: (device < 10)
+
+select lhs.humidity, rhs.humidity from
+  (select row_number() over () as n, humidity from
+    (select humidity from readings where device < 10 order by humidity desc limit 5) l) lhs
+  join
+  (select row_number() over () as n, humidity from
+    (select humidity from readings_copy where device < 10 order by humidity desc limit 5) r) rhs
+  using (n);
+     humidity     |     humidity     
+------------------+------------------
+ 99.9985655002474 | 99.9985655002474
+ 99.9799885893547 | 99.9799885893547
+ 99.9641513868618 | 99.9641513868618
+ 99.9302943925277 | 99.9302943925277
+ 99.9132841289053 | 99.9132841289053
+
+drop table readings_copy;
 -- test that columnar scan can be turned off
 set timescaledb.debug_enable_columnarscan = false;
 select explain_analyze_anonymize(format($$

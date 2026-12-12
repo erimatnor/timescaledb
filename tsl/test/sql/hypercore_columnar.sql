@@ -127,6 +127,36 @@ select lhs.count, rhs.count from
   (select count(*) from :chunk where humidity > 40 and temp > 20 and device = 3) as lhs,
   (select count(*) from saved where humidity > 40 and temp > 20 and device = 3) as rhs;
 
+-- Test that an ORDER BY with a LIMIT over several Hypercore TAM chunks
+-- sorts each chunk under a MergeAppend, and that a query without a LIMIT
+-- sorts the Append.
+create table readings_copy as select * from readings;
+select count(*) from (
+       select compress_chunk(show_chunks('readings'), hypercore_use_access_method => true)
+) c;
+
+select explain_anonymize(format($$
+       select humidity from %s order by humidity desc limit 5
+$$, 'readings'));
+
+select explain_anonymize(format($$
+       select humidity from %s where device < 10 order by humidity desc limit 5
+$$, 'readings'));
+
+select explain_anonymize(format($$
+       select humidity from %s where device < 10 order by humidity desc
+$$, 'readings'));
+
+select lhs.humidity, rhs.humidity from
+  (select row_number() over () as n, humidity from
+    (select humidity from readings where device < 10 order by humidity desc limit 5) l) lhs
+  join
+  (select row_number() over () as n, humidity from
+    (select humidity from readings_copy where device < 10 order by humidity desc limit 5) r) rhs
+  using (n);
+
+drop table readings_copy;
+
 -- test that columnar scan can be turned off
 set timescaledb.debug_enable_columnarscan = false;
 select explain_analyze_anonymize(format($$

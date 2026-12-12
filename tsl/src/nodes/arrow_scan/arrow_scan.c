@@ -38,6 +38,7 @@
 #include "hypercore/hypercore_handler.h"
 #include "hypercore/vector_quals.h"
 #include "import/commands/explain.h"
+#include "utils.h"
 
 typedef struct ArrowScanState
 {
@@ -471,6 +472,101 @@ arrow_scan_path_create(PlannerInfo *root, RelOptInfo *rel, Relids required_outer
 	return cspath;
 }
 
+/*
+ * Return the longest prefix of the query pathkeys that a scan of the rel can
+ * be sorted on.
+ */
+static List *
+chunk_sort_pathkeys(PlannerInfo *root, RelOptInfo *rel)
+{
+	List *pathkeys = NIL;
+	ListCell *lc;
+
+	foreach (lc, root->query_pathkeys)
+	{
+		PathKey *pk = lfirst_node(PathKey, lc);
+
+		if (pk->pk_eclass->ec_has_volatile)
+		{
+			break;
+		}
+
+		List *ems = ts_find_ems_for_rel(pk->pk_eclass, rel);
+
+		/*
+		 * A set-returning function is expanded by a ProjectSet node above the
+		 * scan, so the scan cannot be sorted on it.
+		 */
+		if (ems == NIL ||
+			expression_returns_set((Node *) castNode(EquivalenceMember, linitial(ems))->em_expr))
+		{
+			break;
+		}
+
+		pathkeys = lappend(pathkeys, pk);
+	}
+
+	return pathkeys;
+}
+
+/*
+ * Add a path that sorts the scan of a chunk on the query pathkeys.
+ *
+ * Under an Append of chunks, the planner can then use a MergeAppend of
+ * per-chunk sorts instead of sorting the Append. The rows then go directly
+ * from each scan to its sort, and each sort only keeps the top rows of its
+ * chunk. Columnar scans of compressed chunks offer the same sorted paths.
+ *
+ * The path is only added for a LIMIT directly above the sort, which bounds
+ * the per-chunk sorts. Without it, the per-chunk sorts save little, and they
+ * can push out better plans, like a vectorized aggregation for a GROUP BY
+ * whose pathkeys are the query pathkeys.
+ *
+ * Only non-partial paths are added, because parallel plans typically sort
+ * under the Gather node.
+ */
+static void
+add_sorted_path(PlannerInfo *root, RelOptInfo *rel, Relids required_outer)
+{
+	if (rel->reloptkind != RELOPT_OTHER_MEMBER_REL || root->query_pathkeys == NIL ||
+		root->limit_tuples <= 0 || !ts_guc_enable_optimizations)
+	{
+		return;
+	}
+
+	List *pathkeys = chunk_sort_pathkeys(root, rel);
+
+	if (pathkeys == NIL)
+	{
+		return;
+	}
+
+	ArrowScanPath *cspath = arrow_scan_path_create(root, rel, required_outer, 0);
+	Path *sorted_path = (Path *)
+		create_sort_path(root, rel, &cspath->custom_path.path, pathkeys, root->limit_tuples);
+
+	/* Set in create_sort_path() in PG18 and later */
+	sorted_path->param_info = cspath->custom_path.path.param_info;
+
+	/*
+	 * Like for compressed chunks, add a startup cost that is quadratic in
+	 * the chunk index, because creating a sort plan for many chunks is
+	 * quadratic in the number of chunks (see prepare_sort_from_pathkeys()).
+	 * With many chunks, sorting the Append is then preferred.
+	 */
+	const int parent_relindex = bms_next_member(rel->top_parent_relids, -1);
+
+	if (parent_relindex > 0)
+	{
+		const int chunk_index = rel->relid - parent_relindex;
+
+		sorted_path->startup_cost += cpu_operator_cost * chunk_index * chunk_index;
+		sorted_path->total_cost += cpu_operator_cost * chunk_index * chunk_index;
+	}
+
+	add_path(rel, sorted_path);
+}
+
 void
 arrow_scan_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Hypertable *ht)
 {
@@ -485,6 +581,7 @@ arrow_scan_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Hypertable *ht)
 	required_outer = rel->lateral_relids;
 	cspath = arrow_scan_path_create(root, rel, required_outer, 0);
 	add_path(rel, &cspath->custom_path.path);
+	add_sorted_path(root, rel, required_outer);
 
 	if (rel->consider_parallel && required_outer == NULL)
 	{
