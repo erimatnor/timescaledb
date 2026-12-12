@@ -632,6 +632,29 @@ arrow_column_cache_entry_decode(ArrowColumnCacheEntry *entry, AttrNumber attno, 
 	return ndecoded;
 }
 
+/*
+ * Return the number of rows of an attribute of an entry that are decoded,
+ * or zero if the attribute has no array.
+ */
+uint32
+arrow_column_cache_entry_decoded_rows(const ArrowColumnCacheEntry *entry, AttrNumber attno)
+{
+	const int16 attoff = AttrNumberGetAttrOffset(attno);
+	const ArrowArray *array = entry->arrow_arrays[attoff];
+
+	if (array == NULL)
+	{
+		return 0;
+	}
+
+	if (entry->decodings == NULL || entry->decodings[attoff].decoder == NULL)
+	{
+		return array->length;
+	}
+
+	return entry->decodings[attoff].decoder->n_decoded;
+}
+
 ArrowArray **
 arrow_column_cache_read_one(ArrowTupleTableSlot *aslot, AttrNumber attno)
 {

@@ -55,6 +55,19 @@
  * element. This is because there is a dlist_pop_head, but no dlist_pop_tail.
  *
  */
+/*
+ * Reader of a fixed-width by-value column in the arrays of the slot's pinned
+ * cache entry. The reader can read the first "nrows" rows, which were
+ * decoded when it was set up. Zero rows means that it is not set up.
+ */
+typedef struct ArrowAttrReader
+{
+	const uint64 *validity;
+	const char *values;
+	uint32 nrows;
+	int16 typlen;
+} ArrowAttrReader;
+
 typedef struct ArrowTupleTableSlot
 {
 	VirtualTupleTableSlot base;
@@ -76,6 +89,8 @@ typedef struct ArrowTupleTableSlot
 	ArrowColumnCacheEntry *arrow_cache_entry; /* Pinned entry of the current tuple */
 	Detoaster detoaster;					  /* Keeps the TOAST index scan open between segments */
 	bool *referenced_attrs;
+	int16 *referenced_attoffs; /* Offsets of referenced attributes, ascending */
+	int16 num_referenced_attoffs;
 	bool *segmentby_attrs;
 	bool *valid_attrs;		 /* Per-column validity up to "tts_nvalid" */
 	Bitmapset *index_attrs;	 /* Columns in index during index scan */
@@ -106,6 +121,14 @@ typedef struct ArrowTupleTableSlot
 	 * (the scan holds the relcache entry open and no DDL can happen).
 	 */
 	struct HypercoreInfo *hcinfo;
+
+	/*
+	 * Per-column readers of the pinned cache entry, set up on the first read
+	 * of a column in a segment and reset when the slot releases the
+	 * entry. They let a scan read rows of a segment without looking up the
+	 * cache for every row.
+	 */
+	ArrowAttrReader *readers;
 } ArrowTupleTableSlot;
 
 struct HypercoreInfo;

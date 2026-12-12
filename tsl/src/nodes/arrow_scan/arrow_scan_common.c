@@ -373,54 +373,6 @@ create_scankeys_from_quals(Relation rel, Index relid, const List *quals)
 	return qpi.scankeys;
 }
 
-pg_attribute_always_inline TupleTableSlot *
-exec_projection(SimpleProjInfo *spi)
-{
-	TupleTableSlot *result_slot = spi->pi->pi_state.resultslot;
-
-	/* Check for special case when projecting zero scan attributes. This could
-	 * be, e.g., count(*)-type queries. */
-	if (spi->numprojattrs == 0)
-	{
-		if (TTS_EMPTY(result_slot))
-		{
-			return ExecStoreVirtualTuple(result_slot);
-		}
-
-		return result_slot;
-	}
-
-	/* If there's a projection map, it is possible to do a simple projection,
-	 * i.e., return a subset of the scan attributes (or a different order). */
-	if (spi->projmap != NULL)
-	{
-		TupleTableSlot *slot = spi->pi->pi_exprContext->ecxt_scantuple;
-
-		slot_getsomeattrs(slot, AttrOffsetGetAttrNumber(spi->maxprojattoff));
-
-		for (int i = 0; i < spi->numprojattrs; i++)
-		{
-			result_slot->tts_values[i] = slot->tts_values[spi->projmap[i]];
-			result_slot->tts_isnull[i] = slot->tts_isnull[spi->projmap[i]];
-		}
-
-		ExecClearTuple(result_slot);
-		return ExecStoreVirtualTuple(result_slot);
-	}
-
-	/* Fall back to regular projection */
-	ResetExprContext(spi->pi->pi_exprContext);
-
-	return ExecProject(spi->pi);
-}
-
-bool
-should_project(const CustomScanState *state)
-{
-	const CustomScan *scan = castNode(CustomScan, state->ss.ps.plan);
-	return scan->flags & CUSTOMPATH_SUPPORT_PROJECTION;
-}
-
 static inline bool
 should_check_segmentby_qual(ScanDirection direction, const TupleTableSlot *slot)
 {
@@ -633,39 +585,17 @@ arrow_scan_exec_quals(ArrowScanQualState *aqstate, ScanState *ss, ArrowScanFetch
 	ScanDirection direction = estate->es_direction;
 	TupleTableSlot *slot = ss->ss_ScanTupleSlot;
 
-	bool has_vecquals = aqstate->vqstate.base.vectorized_quals_constified != NIL;
-	/*
-	 * The VectorAgg node could have requested no projection by unsetting the
-	 * "projection support flag", so only project if the flag is still set.
-	 */
-	ProjectionInfo *projinfo = should_project((CustomScanState *) ss) ? ss->ps.ps_ProjInfo : NULL;
+	ProjectionInfo *projinfo = arrow_scan_projinfo(ss);
 
 	/*
 	 * If no quals to check, do the fast path and just return the raw scan
 	 * tuple or a projected one.
 	 */
-	if (!qual && !has_vecquals && !aqstate->segmentby_exprstate)
+	if (!arrow_scan_has_quals(aqstate, ss))
 	{
 		bool gottuple = fetch(fetch_state, direction, slot);
 
-		if (!projinfo)
-		{
-			return gottuple ? slot : NULL;
-		}
-		else
-		{
-			if (!gottuple)
-			{
-				/* Nothing to return, but be careful to use the projection result
-				 * slot so it has correct tupleDesc. */
-				return ExecClearTuple(projinfo->pi_state.resultslot);
-			}
-			else
-			{
-				econtext->ecxt_scantuple = slot;
-				return exec_projection(&aqstate->sprojinfo);
-			}
-		}
+		return arrow_scan_return_tuple(aqstate, ss, slot, gottuple);
 	}
 
 	ResetExprContext(econtext);

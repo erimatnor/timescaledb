@@ -127,5 +127,7 @@ extern void arrow_column_cache_unref(ArrowColumnCache *acache);
 extern ArrowColumnCacheEntry *arrow_column_cache_get_entry(ArrowTupleTableSlot *aslot);
 extern void arrow_column_cache_pin_entry(ArrowColumnCacheEntry *entry);
 extern void arrow_column_cache_unpin_entry(ArrowColumnCacheEntry *entry);
+extern uint32 arrow_column_cache_entry_decoded_rows(const ArrowColumnCacheEntry *entry,
+													AttrNumber attno);
 extern uint32 arrow_column_cache_entry_decode(ArrowColumnCacheEntry *entry, AttrNumber attno,
 											  uint32 nrows);

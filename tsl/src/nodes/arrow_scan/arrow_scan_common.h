@@ -100,8 +100,115 @@ extern bool *arrow_scan_build_vector_attrs(const ColumnCompressionSettings *colu
 										   int numcolumns);
 
 /* Exec-time qual application and projection */
-extern TupleTableSlot *exec_projection(SimpleProjInfo *spi);
-extern bool should_project(const CustomScanState *state);
 extern int arrow_scan_parallel_workers(const RelOptInfo *rel);
 extern bool ExecSegmentbyQual(ExprState *qual, ExprContext *econtext);
 extern void create_simple_projection_state_if_possible(SimpleProjInfo *sprojinfo, ScanState *ss);
+
+/*
+ * Project the scan tuple of the projection's expression context.
+ */
+static pg_attribute_always_inline TupleTableSlot *
+exec_projection(SimpleProjInfo *spi)
+{
+	TupleTableSlot *result_slot = spi->pi->pi_state.resultslot;
+
+	/* Check for special case when projecting zero scan attributes. This could
+	 * be, e.g., count(*)-type queries. */
+	if (spi->numprojattrs == 0)
+	{
+		if (TTS_EMPTY(result_slot))
+		{
+			return ExecStoreVirtualTuple(result_slot);
+		}
+
+		return result_slot;
+	}
+
+	/* If there's a projection map, it is possible to do a simple projection,
+	 * i.e., return a subset of the scan attributes (or a different order). */
+	if (spi->projmap != NULL)
+	{
+		TupleTableSlot *slot = spi->pi->pi_exprContext->ecxt_scantuple;
+
+		/*
+		 * A virtual tuple that is stored in the result slot, and that does
+		 * not own any memory, can be overwritten in place instead of clearing
+		 * and storing the slot.
+		 */
+		const bool overwrite = !TTS_EMPTY(result_slot) && !TTS_SHOULDFREE(result_slot) &&
+							   result_slot->tts_ops == &TTSOpsVirtual;
+
+		slot_getsomeattrs(slot, AttrOffsetGetAttrNumber(spi->maxprojattoff));
+
+		if (!overwrite)
+		{
+			ExecClearTuple(result_slot);
+		}
+
+		for (int i = 0; i < spi->numprojattrs; i++)
+		{
+			result_slot->tts_values[i] = slot->tts_values[spi->projmap[i]];
+			result_slot->tts_isnull[i] = slot->tts_isnull[spi->projmap[i]];
+		}
+
+		return overwrite ? result_slot : ExecStoreVirtualTuple(result_slot);
+	}
+
+	/* Fall back to regular projection */
+	ResetExprContext(spi->pi->pi_exprContext);
+
+	return ExecProject(spi->pi);
+}
+
+static inline bool
+should_project(const CustomScanState *state)
+{
+	const CustomScan *scan = castNode(CustomScan, state->ss.ps.plan);
+	return scan->flags & CUSTOMPATH_SUPPORT_PROJECTION;
+}
+
+/*
+ * Return the projection of the scan, or NULL if the scan returns its scan
+ * tuples. The VectorAgg node could have requested no projection by unsetting
+ * the "projection support flag", so only project if the flag is still set.
+ */
+static inline ProjectionInfo *
+arrow_scan_projinfo(ScanState *ss)
+{
+	return should_project((CustomScanState *) ss) ? ss->ps.ps_ProjInfo : NULL;
+}
+
+/*
+ * Check if the scan has quals that arrow_scan_exec_quals() applies.
+ */
+static inline bool
+arrow_scan_has_quals(const ArrowScanQualState *aqstate, const ScanState *ss)
+{
+	return ss->ps.qual != NULL || aqstate->vqstate.base.vectorized_quals_constified != NIL ||
+		   aqstate->segmentby_exprstate != NULL;
+}
+
+/*
+ * Return the fetched scan tuple of a scan without quals, or its projection.
+ */
+static pg_attribute_always_inline TupleTableSlot *
+arrow_scan_return_tuple(ArrowScanQualState *aqstate, ScanState *ss, TupleTableSlot *slot,
+						bool gottuple)
+{
+	ProjectionInfo *projinfo = arrow_scan_projinfo(ss);
+
+	if (!projinfo)
+	{
+		return gottuple ? slot : NULL;
+	}
+
+	if (!gottuple)
+	{
+		/* Nothing to return, but be careful to use the projection result
+		 * slot so it has correct tupleDesc. */
+		return ExecClearTuple(projinfo->pi_state.resultslot);
+	}
+
+	ss->ps.ps_ExprContext->ecxt_scantuple = slot;
+	return exec_projection(&aqstate->sprojinfo);
+}

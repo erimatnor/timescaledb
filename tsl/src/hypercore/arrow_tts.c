@@ -93,6 +93,9 @@ arrow_slot_release_cache_entry(ArrowTupleTableSlot *aslot)
 	{
 		arrow_column_cache_unpin_entry(aslot->arrow_cache_entry);
 		aslot->arrow_cache_entry = NULL;
+		memset(aslot->readers,
+			   0,
+			   sizeof(ArrowAttrReader) * aslot->base.base.tts_tupleDescriptor->natts);
 	}
 }
 
@@ -114,6 +117,8 @@ tts_arrow_init(TupleTableSlot *slot)
 	aslot->tuple_index = InvalidTupleIndex;
 	aslot->total_row_count = 0;
 	aslot->referenced_attrs = NULL;
+	aslot->referenced_attoffs = NULL;
+	aslot->num_referenced_attoffs = 0;
 	aslot->arrow_qual_result = NULL;
 	aslot->hcinfo = NULL;
 
@@ -134,6 +139,7 @@ tts_arrow_init(TupleTableSlot *slot)
 	aslot->child_slot = aslot->noncompressed_slot;
 	aslot->valid_attrs = palloc0(sizeof(bool) * slot->tts_tupleDescriptor->natts);
 	aslot->segmentby_attrs = palloc0(sizeof(bool) * slot->tts_tupleDescriptor->natts);
+	aslot->readers = palloc0(sizeof(ArrowAttrReader) * slot->tts_tupleDescriptor->natts);
 	/* Note that aslot->referenced_attrs is initialized on demand, and not
 	 * here, because NULL is a valid state for referenced_attrs. */
 	MemoryContextSwitchTo(oldmcxt);
@@ -591,6 +597,20 @@ set_attr_value(TupleTableSlot *slot, const int16 attoff, uint32 nrows)
 				arrow_get_datum(arrow_arrays[attoff], typid, typlen, aslot->tuple_index - 1);
 			slot->tts_values[attoff] = datum.value;
 			slot->tts_isnull[attoff] = datum.isnull;
+
+			/* Set up a reader for the next rows of fixed-width by-value
+			 * columns. Booleans are stored as bitmaps. */
+			if (attr->attbyval && typid != BOOLOID && arrow_array->dictionary == NULL &&
+				(typlen == 1 || typlen == 2 || typlen == 4 || typlen == 8))
+			{
+				ArrowAttrReader *reader = &aslot->readers[attoff];
+
+				reader->validity = arrow_array->buffers[0];
+				reader->values = arrow_array->buffers[1];
+				reader->typlen = typlen;
+				reader->nrows =
+					arrow_column_cache_entry_decoded_rows(aslot->arrow_cache_entry, attnum);
+			}
 		}
 	}
 
@@ -617,6 +637,46 @@ is_used_attr(const TupleTableSlot *slot, const int16 attoff)
 {
 	const ArrowTupleTableSlot *aslot = (const ArrowTupleTableSlot *) slot;
 	return aslot->referenced_attrs == NULL || aslot->referenced_attrs[attoff];
+}
+
+static pg_attribute_always_inline Datum
+arrow_attr_reader_get(const ArrowAttrReader *reader, uint32 index)
+{
+	switch (reader->typlen)
+	{
+		case 1:
+			return CharGetDatum(((const char *) reader->values)[index]);
+		case 2:
+			return Int16GetDatum(((const int16 *) reader->values)[index]);
+		case 4:
+			return Int32GetDatum(((const int32 *) reader->values)[index]);
+		default:
+			Assert(reader->typlen == 8);
+			return Int64GetDatum(((const int64 *) reader->values)[index]);
+	}
+}
+
+/*
+ * Set the value of an attribute of the slot's compressed row, through the
+ * attribute's reader if it can read the row.
+ */
+static pg_attribute_always_inline void
+get_attr_value(TupleTableSlot *slot, const int16 attoff)
+{
+	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
+	const ArrowAttrReader *reader = &aslot->readers[attoff];
+	const uint32 index = aslot->tuple_index - 1;
+
+	if (index < reader->nrows)
+	{
+		slot->tts_isnull[attoff] = !arrow_row_is_valid(reader->validity, index);
+		slot->tts_values[attoff] = arrow_attr_reader_get(reader, index);
+		aslot->valid_attrs[attoff] = true;
+	}
+	else
+	{
+		set_attr_value(slot, attoff, aslot->tuple_index);
+	}
 }
 
 static void
@@ -651,11 +711,32 @@ tts_arrow_getsomeattrs(TupleTableSlot *slot, int natts)
 	}
 
 	/* Build the non-compressed tuple values array from the cached data. */
-	for (int attoff = slot->tts_nvalid; attoff < natts; attoff++)
+	if (aslot->referenced_attoffs != NULL)
 	{
-		if (!aslot->valid_attrs[attoff] && is_used_attr(slot, attoff))
+		/* Visit only the referenced attributes */
+		for (int i = 0; i < aslot->num_referenced_attoffs; i++)
 		{
-			set_attr_value(slot, attoff, aslot->tuple_index);
+			const int16 attoff = aslot->referenced_attoffs[i];
+
+			if (attoff >= natts)
+			{
+				break;
+			}
+
+			if (attoff >= slot->tts_nvalid && !aslot->valid_attrs[attoff])
+			{
+				get_attr_value(slot, attoff);
+			}
+		}
+	}
+	else
+	{
+		for (int attoff = slot->tts_nvalid; attoff < natts; attoff++)
+		{
+			if (!aslot->valid_attrs[attoff])
+			{
+				get_attr_value(slot, attoff);
+			}
 		}
 	}
 
@@ -1281,9 +1362,17 @@ arrow_slot_set_referenced_attrs(TupleTableSlot *slot, Bitmapset *attrs)
 		aslot->referenced_attrs =
 			MemoryContextAlloc(aslot->arrow_cache.mcxt,
 							   sizeof(bool) * slot->tts_tupleDescriptor->natts);
+		aslot->referenced_attoffs =
+			MemoryContextAlloc(aslot->arrow_cache.mcxt,
+							   sizeof(int16) * slot->tts_tupleDescriptor->natts);
 		for (int i = 0; i < slot->tts_tupleDescriptor->natts; i++)
 		{
 			aslot->referenced_attrs[i] = bms_is_member(AttrOffsetGetAttrNumber(i), attrs);
+
+			if (aslot->referenced_attrs[i])
+			{
+				aslot->referenced_attoffs[aslot->num_referenced_attoffs++] = i;
+			}
 		}
 	}
 }

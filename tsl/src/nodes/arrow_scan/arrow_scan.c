@@ -91,6 +91,15 @@ arrow_scan_exec(CustomScanState *state)
 		state->ss.ss_currentScanDesc = scandesc;
 	}
 
+	/* Without quals, read the scan tuples directly */
+	if (!arrow_scan_has_quals(&cstate->aqstate, &state->ss))
+	{
+		TupleTableSlot *slot = state->ss.ss_ScanTupleSlot;
+		bool gottuple = getnextslot(scandesc, state->ss.ps.state->es_direction, slot);
+
+		return arrow_scan_return_tuple(&cstate->aqstate, &state->ss, slot, gottuple);
+	}
+
 	return arrow_scan_exec_quals(&cstate->aqstate, &state->ss, arrow_scan_fetch, scandesc);
 }
 
