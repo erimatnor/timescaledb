@@ -283,8 +283,10 @@ Implemented:
   btree operator class. Text keys use the index's collation: segment
   entries take the min/max metadata only when it has the index's
   collation, and otherwise compute the segment's min and max from its
-  values. Text keys have no span bound and no point probes, so equality
-  scans and unique checks on them read the entries from `max >= c` on.
+  values. Text keys have no point probes, and a span bound only while
+  every segment entry has a single value (see below), so equality scans
+  and unique checks on an index with wider segments read the entries from
+  `max >= c` on, within the group of leading columns.
   A btree index on the hypertable becomes a sparse btree on Hypercore
   chunks only if it uses the default btree operator classes, so an index
   with `text_pattern_ops` stays a btree.
@@ -300,7 +302,11 @@ Implemented:
   Open runs pin their cache entries, so the cache holds every open
   segment even when it is smaller than the number of open segments.
 - The span bound `W`, the largest maximum minus minimum over the segment
-  entries, for integer, date, timestamp and float keys. It is stored in
+  entries, for integer, date, timestamp and float keys. Types without
+  arithmetic, like text, have a bound of zero as long as all segment
+  entries have `min = max`, as when there are no segments, so that
+  loading rows into the rowstore of a table with a unique text key does
+  not read all entries above each key. It is stored in
   the btree metapage, after the btree's own metadata, and raised before a
   wider segment entry is inserted, so readers never see an entry wider
   than the stored bound. Vacuum only removes entries, so the bound never

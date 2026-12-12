@@ -64,6 +64,7 @@
 #include <storage/lmgr.h>
 #include <utils/acl.h>
 #include <utils/builtins.h>
+#include <utils/datum.h>
 #include <utils/hsearch.h>
 #include <utils/index_selfuncs.h>
 #include <utils/lsyscache.h>
@@ -246,10 +247,15 @@ sbtree_translate_scankeys(SBTreeScanState *state, ScanKey scankey, int nscankeys
  * it from all entries instead, and caches the result for the relfilenumber
  * and the LSN of the metapage: an insert that raises W changes the LSN. If
  * it can, it also stores the result, so later scans need not compute it.
+ *
+ * Types without arithmetic, like text, have no span to add. Their bound is
+ * zero while every segment entry has min = max, as when there are no
+ * segments, and there is none after that. Rowstore rows can then be
+ * checked for uniqueness without reading the entries above their value.
  */
 typedef enum SBTreeSpanKind
 {
-	SBTREE_SPAN_NONE,  /* No arithmetic on the type */
+	SBTREE_SPAN_NONE,  /* No arithmetic on the type: the only bound is zero */
 	SBTREE_SPAN_INT,   /* Integer, date and timestamp types */
 	SBTREE_SPAN_FLOAT, /* Floating point types */
 } SBTreeSpanKind;
@@ -365,15 +371,11 @@ span_compute(Relation index, Relation heaprel, SBTreeSpanEntry *entry)
 	const Oid typid = sbtree_value_type(index);
 	const SBTreeSpanKind kind = span_kind(typid);
 	const TupleDesc itupdesc = RelationGetDescr(index);
+	const Form_pg_attribute maxattr = TupleDescAttr(itupdesc, nkeyatts - 2);
 
-	entry->bounded = (kind != SBTREE_SPAN_NONE);
+	entry->bounded = true;
 	entry->ispan = 0;
 	entry->fspan = 0;
-
-	if (!entry->bounded)
-	{
-		return;
-	}
 
 	/*
 	 * Read all entries, including dead ones, which can only make the bound
@@ -408,7 +410,11 @@ span_compute(Relation index, Relation heaprel, SBTreeSpanEntry *entry)
 			continue;
 		}
 
-		if (kind == SBTREE_SPAN_INT)
+		if (kind == SBTREE_SPAN_NONE)
+		{
+			entry->bounded = datumIsEqual(max, min, maxattr->attbyval, maxattr->attlen);
+		}
+		else if (kind == SBTREE_SPAN_INT)
 		{
 			int64 span;
 
@@ -633,7 +639,7 @@ sbtree_span_upper_bound(Relation index, Relation heaprel, Datum value, Datum *bo
 	const Oid typid = sbtree_value_type(index);
 	const SBTreeSpanKind kind = span_kind(typid);
 
-	if (kind == SBTREE_SPAN_NONE || heaprel == NULL)
+	if (heaprel == NULL)
 	{
 		return false;
 	}
@@ -646,6 +652,13 @@ sbtree_span_upper_bound(Relation index, Relation heaprel, Datum value, Datum *bo
 	if (!span->bounded)
 	{
 		return false;
+	}
+
+	if (kind == SBTREE_SPAN_NONE)
+	{
+		/* All segments have a single value, or there are none */
+		*bound = value;
+		return true;
 	}
 
 	if (kind == SBTREE_SPAN_INT)
@@ -1802,9 +1815,17 @@ span_of_entry(Oid typid, Datum max, Datum min, SBTreeSpanEntry *span)
 {
 	const SBTreeSpanKind kind = span_kind(typid);
 
-	*span = (SBTreeSpanEntry){ .bounded = (kind != SBTREE_SPAN_NONE) };
+	*span = (SBTreeSpanEntry){ .bounded = true };
 
-	if (kind == SBTREE_SPAN_INT)
+	if (kind == SBTREE_SPAN_NONE)
+	{
+		int16 typlen;
+		bool typbyval;
+
+		get_typlenbyval(typid, &typlen, &typbyval);
+		span->bounded = datumIsEqual(max, min, typbyval, typlen);
+	}
+	else if (kind == SBTREE_SPAN_INT)
 	{
 		if (pg_sub_s64_overflow(span_int_value(typid, max),
 								span_int_value(typid, min),
