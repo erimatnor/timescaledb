@@ -60,6 +60,7 @@
 #include <optimizer/cost.h>
 #include <optimizer/optimizer.h>
 #include <optimizer/pathnode.h>
+#include <parser/parsetree.h>
 #include <storage/itemptr.h>
 #include <storage/lmgr.h>
 #include <utils/acl.h>
@@ -2068,6 +2069,47 @@ sbtree_insert(Relation index, Datum *values, bool *isnull, ItemPointer ht_ctid, 
 	return result;
 }
 
+/*
+ * Estimate the number of entries of a sparse index on a relation, one per
+ * compressed batch and one per rowstore row, and the average number of rows
+ * per entry.
+ *
+ * The index's reltuples is not the entry count: ANALYZE sets it to the
+ * estimated row count of the table, while index builds and vacuum set it to
+ * the entry count. Which of them ran last would then change the estimate a
+ * thousandfold, so count the batches and rowstore rows of the table instead.
+ */
+void
+sbtree_estimate_entries(PlannerInfo *root, RelOptInfo *rel, double *num_entries, double *batch_rows)
+{
+	double table_rows = rel->tuples > 0 ? rel->tuples : 1.0;
+	RangeTblEntry *rte = planner_rt_fetch(rel->relid, root);
+	Relation heaprel = table_open(rte->relid, NoLock);
+	double compressed_tuples = 0;
+	double noncompressed_tuples = 0;
+	bool is_hypercore = REL_IS_HYPERCORE(heaprel);
+
+	if (is_hypercore)
+	{
+		hypercore_estimate_tuple_counts(heaprel, &compressed_tuples, &noncompressed_tuples);
+	}
+
+	table_close(heaprel, NoLock);
+
+	if (!is_hypercore)
+	{
+		/* Every row has its own entry */
+		*num_entries = Max(table_rows, 1.0);
+		*batch_rows = 1.0;
+		return;
+	}
+
+	*num_entries = Max(compressed_tuples + noncompressed_tuples, 1.0);
+
+	/* Average rows per entry: a rowstore row counts as one */
+	*batch_rows = Max(table_rows / *num_entries, 1.0);
+}
+
 static void
 sbtree_costestimate(struct PlannerInfo *root, struct IndexPath *path, double loop_count,
 					Cost *indexStartupCost, Cost *indexTotalCost, Selectivity *indexSelectivity,
@@ -2105,8 +2147,11 @@ sbtree_costestimate(struct PlannerInfo *root, struct IndexPath *path, double loo
 	 * of the entry count) plus a per-candidate-segment cost scaled by
 	 * selectivity.
 	 */
-	double num_entries = index->tuples > 0 ? index->tuples : 1000.0;
-	double table_rows = rel->tuples > 0 ? rel->tuples : 1.0;
+	double num_entries;
+	double batch_rows;
+
+	sbtree_estimate_entries(root, rel, &num_entries, &batch_rows);
+
 	double sel = *indexSelectivity;
 
 	/*
@@ -2133,13 +2178,6 @@ sbtree_costestimate(struct PlannerInfo *root, struct IndexPath *path, double loo
 	 * rows) at a fraction of cpu_tuple_cost (the vectorized filter or the
 	 * TAM's index fetch handles the rows).
 	 */
-	double batch_rows = table_rows / num_entries;
-
-	if (batch_rows < 1.0)
-	{
-		batch_rows = 1.0;
-	}
-
 	/*
 	 * Per-segment cost: fetching a candidate segment and processing its
 	 * rows through the TAM's index fetch (row-at-a-time unwrap with per-row

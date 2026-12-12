@@ -505,11 +505,23 @@ cost_arrow_index_scan(ArrowIndexScanPath *aipath, PlannerInfo *root, RelOptInfo 
 	 */
 	/*
 	 * Cost of scanning the index's entries: zonemap indexes are scanned
-	 * sequentially, while the sparse btree is descended (O(log n)).
+	 * sequentially, while the sparse btree is descended (O(log n) in its
+	 * entries, one per batch or rowstore row, as in its own cost estimate).
 	 */
-	Cost index_cost = ts_is_zonemap_am(ts_get_rel_am(aipath->indexoid)) ?
-						  ts_zonemap_estimate_scan_cost(aipath->indexoid) :
-						  (Cost) (2.0 + 0.1 * log(rel->tuples + 1));
+	Cost index_cost;
+
+	if (ts_is_zonemap_am(ts_get_rel_am(aipath->indexoid)))
+	{
+		index_cost = ts_zonemap_estimate_scan_cost(aipath->indexoid);
+	}
+	else
+	{
+		double num_entries;
+		double batch_rows;
+
+		sbtree_estimate_entries(root, rel, &num_entries, &batch_rows);
+		index_cost = 2.0 + 0.1 * log(num_entries + 1);
+	}
 
 	path->startup_cost = 0;
 	path->total_cost = index_cost + (rows * cpu_tuple_cost * 0.1) + (rows / 500.0) * 2.0;

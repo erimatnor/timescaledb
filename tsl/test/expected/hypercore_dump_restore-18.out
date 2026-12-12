@@ -52,8 +52,8 @@ explain (costs off)
 select * from hyperdump where device = 2 and time < '2022-06-03';
 --- QUERY PLAN ---
  Append
-   ->  Index Scan using _hyper_1_1_chunk_time_device_idx on _hyper_1_1_chunk
-         Index Cond: (device = 2)
+   ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+         Scankey: (device = 2)
    ->  Index Scan using _hyper_1_2_chunk_time_device_idx on _hyper_1_2_chunk
          Index Cond: ((device = 2) AND ("time" < 'Fri Jun 03 00:00:00 2022 PDT'::timestamp with time zone))
 
@@ -192,8 +192,8 @@ explain (costs off)
 select * from hyperdump where device = 2 and time < '2022-06-03';
 --- QUERY PLAN ---
  Append
-   ->  Index Scan using _hyper_1_1_chunk_time_device_idx on _hyper_1_1_chunk
-         Index Cond: (device = 2)
+   ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+         Scankey: (device = 2)
    ->  Index Scan using _hyper_1_2_chunk_time_device_idx on _hyper_1_2_chunk
          Index Cond: ((device = 2) AND ("time" < 'Fri Jun 03 00:00:00 2022 PDT'::timestamp with time zone))
 

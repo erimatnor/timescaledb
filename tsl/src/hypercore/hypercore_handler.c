@@ -4043,6 +4043,54 @@ relation_number_of_disk_blocks(Relation rel)
  * decompressing, relstats should also be updated. Therefore, the relstats
  * should be quite accurate.
  */
+/*
+ * Estimate the number of compressed tuples (batches) and of rowstore tuples
+ * of a Hypercore relation.
+ *
+ * Sparse indexes have one entry per batch and per rowstore row, so this is
+ * their entry count. The index's own reltuples cannot be used for that,
+ * since ANALYZE sets the reltuples of an index to the row count of the
+ * table.
+ *
+ * The compressed relation is a heap, so the usual heap estimate applies to
+ * it. The relstats of the Hypercore relation describe both parts together,
+ * so the rowstore count is estimated from its blocks on disk and the width
+ * of its rows. Dead rows that vacuum has not removed yet count as rows,
+ * which is fine since they still have index entries.
+ */
+void
+hypercore_estimate_tuple_counts(Relation rel, double *compressed_tuples,
+								double *noncompressed_tuples)
+{
+	/* The root of a hypertable holds no data, as in the size estimate */
+	if (ts_is_hypertable(RelationGetRelid(rel)))
+	{
+		*compressed_tuples = 0;
+		*noncompressed_tuples = 0;
+		return;
+	}
+
+	Relation crel = hypercore_open_compressed(rel, AccessShareLock);
+	BlockNumber cpages;
+	double callvisfrac;
+
+	estimate_rel_size(crel, NULL, &cpages, compressed_tuples, &callvisfrac);
+	table_close(crel, AccessShareLock);
+
+	BlockNumber nblocks = relation_number_of_disk_blocks(rel);
+
+	*noncompressed_tuples = 0;
+
+	if (nblocks > 0)
+	{
+		int32 width = get_relation_data_width(RelationGetRelid(rel), NULL);
+		double density =
+			(double) HEAP_USABLE_BYTES_PER_PAGE / (MAXALIGN(width) + HEAP_OVERHEAD_BYTES_PER_TUPLE);
+
+		*noncompressed_tuples = rint(nblocks * density);
+	}
+}
+
 static void
 hypercore_relation_estimate_size(Relation rel, int32 *attr_widths, BlockNumber *pages,
 								 double *tuples, double *allvisfrac)

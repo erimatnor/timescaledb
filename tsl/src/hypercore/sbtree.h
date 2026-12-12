@@ -23,6 +23,11 @@ extern void sbtree_process_index_stmt(IndexStmt *stmt);
 extern bool sbtree_process_add_constraint(AlterTableStmt *alterstmt, Constraint *con);
 extern void _sbtree_init(void);
 
+struct PlannerInfo;
+struct RelOptInfo;
+extern void sbtree_estimate_entries(struct PlannerInfo *root, struct RelOptInfo *rel,
+									double *num_entries, double *batch_rows);
+
 /*
  * Nonzero while rows of a compressed tuple that was just deleted are
  * inserted into the indexes of the non-compressed relation. The rows are
