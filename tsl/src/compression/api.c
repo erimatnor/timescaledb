@@ -783,21 +783,7 @@ recompress_chunk_impl(Chunk *chunk, bool recompress)
 			 ts_chunk_get_table_name(chunk));
 		return false;
 	}
-
-	/*
-	 * The Hypercore format of the compressed relation has no metadata for
-	 * merging new rows into existing batches, so the segments with new rows
-	 * are recompressed in full. This does not need an index on the
-	 * compressed relation when there are no segmentby columns.
-	 */
-	if (OidIsValid(chunk_settings->fd.compress_relid) &&
-		compressed_relation_is_hypercore_format(chunk_settings->fd.compress_relid))
-	{
-		recompress_chunk_segmentwise_impl(chunk, true);
-		return true;
-	}
-
-	if (!get_compressed_chunk_index_for_recompression(chunk))
+	else if (!get_compressed_chunk_index_for_recompression(chunk))
 	{
 		elog(NOTICE,
 			 "in-memory recompression is disabled due to no compressed chunk index, "
@@ -875,36 +861,6 @@ recompress_chunk_impl(Chunk *chunk, bool recompress)
 
 	return recompressed;
 }
-/*
- * Compress a chunk again if its compressed relation has the Hypercore
- * format.
- *
- * Regular compression needs the metadata columns that the Hypercore format
- * of the compressed relation does not have. When a Hypercore chunk is
- * switched to heap without rewriting it, its compressed relation remains,
- * so the chunk is decompressed and compressed again to get the regular
- * format.
- */
-void
-compression_rebuild_hypercore_format(Oid chunk_relid)
-{
-	CommandCounterIncrement();
-
-	Chunk *chunk = ts_chunk_get_by_relid(chunk_relid, true);
-	Oid compressed_relid = ts_relation_get_compressed_relid(chunk_relid);
-
-	if (!OidIsValid(compressed_relid) || ts_is_hypercore_am(chunk->amoid) ||
-		!compressed_relation_is_hypercore_format(compressed_relid))
-	{
-		return;
-	}
-
-	decompress_chunk_impl(chunk, false);
-	CommandCounterIncrement();
-	chunk = ts_chunk_get_by_relid(chunk_relid, true);
-	compress_chunk_impl(chunk->hypertable_relid, chunk->fd.relid, NULL, 0);
-}
-
 /*
  * Create a new compressed chunk using existing table with compressed data.
  *

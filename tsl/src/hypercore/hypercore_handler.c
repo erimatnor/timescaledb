@@ -325,7 +325,7 @@ lazy_build_hypercore_info_cache(Relation rel, bool create_chunk_constraints,
 		/* Creates the compressed chunk relation and also records the
 		 * mapping in the compression settings and updates the chunk
 		 * status. */
-		Oid compressed_relid = create_compress_chunk_ext(chunk, InvalidOid, false, NULL, true);
+		Oid compressed_relid = create_compress_chunk(chunk, InvalidOid, false, NULL);
 
 		if (create_chunk_constraints)
 		{

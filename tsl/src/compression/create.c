@@ -102,7 +102,6 @@ is_sparse_index_type(const char *type)
 
 static void validate_hypertable_for_compression(Hypertable *ht);
 static List *build_columndefs(CompressionSettings *settings, Oid src_reloid);
-static List *build_columndefs_hypercore(CompressionSettings *settings, Oid src_reloid);
 static ColumnDef *build_columndef_singlecolumn(const char *colname, Oid typid);
 static void compression_settings_set_manually_for_create(Hypertable *ht,
 														 CompressionSettings *settings,
@@ -944,73 +943,6 @@ build_columndefs(CompressionSettings *settings, Oid src_reloid)
 	return all_column_defs;
 }
 
-/*
- * Build the column definitions of a compressed chunk for Hypercore.
- *
- * Hypercore keeps per-segment metadata in index access methods (sparse btree
- * and zonemap indexes on the chunk) instead of in metadata columns of the
- * compressed relation. The compressed relation has the batch row count
- * followed by one column per column of the chunk, in the same order: the
- * segmentby columns with their original types and all other columns as
- * compressed data.
- *
- * The row count column is still needed: it is the only way to know the
- * number of rows of a batch without decompressing a column, and a table
- * where all columns are segmentby columns has no column to decompress.
- */
-static List *
-build_columndefs_hypercore(CompressionSettings *settings, Oid src_reloid)
-{
-	Oid compresseddata_oid = ts_custom_type_cache_get(CUSTOM_TYPE_COMPRESSED_DATA)->type_oid;
-	List *column_defs = list_make1(makeColumnDef(COMPRESSION_COLUMN_METADATA_COUNT_NAME,
-												 INT4OID,
-												 -1 /* typemod */,
-												 0 /*collation*/));
-	Relation rel = table_open(src_reloid, AccessShareLock);
-	TupleDesc tupdesc = RelationGetDescr(rel);
-
-	for (int attoffset = 0; attoffset < tupdesc->natts; attoffset++)
-	{
-		Form_pg_attribute attr = TupleDescAttr(tupdesc, attoffset);
-
-		if (attr->attisdropped)
-		{
-			continue;
-		}
-
-		if (strncmp(NameStr(attr->attname),
-					COMPRESSION_COLUMN_METADATA_PREFIX,
-					strlen(COMPRESSION_COLUMN_METADATA_PREFIX)) == 0)
-		{
-			ereport(ERROR,
-					(errcode(ERRCODE_RESERVED_NAME),
-					 errmsg("cannot convert tables with reserved column prefix '%s'",
-							COMPRESSION_COLUMN_METADATA_PREFIX)));
-		}
-
-		if (ts_array_is_member(settings->fd.segmentby, NameStr(attr->attname)))
-		{
-			column_defs = lappend(column_defs,
-								  makeColumnDef(NameStr(attr->attname),
-												attr->atttypid,
-												attr->atttypmod,
-												attr->attcollation));
-		}
-		else
-		{
-			column_defs = lappend(column_defs,
-								  makeColumnDef(NameStr(attr->attname),
-												compresseddata_oid,
-												/* typmod = */ -1,
-												/* collOid = */ InvalidOid));
-		}
-	}
-
-	table_close(rel, AccessShareLock);
-
-	return column_defs;
-}
-
 /* use this api for the case when you add a single column to a table that already has
  * compression setup
  * such as ALTER TABLE xyz ADD COLUMN .....
@@ -1093,29 +1025,6 @@ Oid
 create_compress_chunk(Chunk *src_chunk, Oid table_id, bool skip_segmentby_default,
 					  CompressionSettings *settings)
 {
-	/*
-	 * Chunks that already use Hypercore get the Hypercore format, for
-	 * example when a Hypercore chunk is recompressed or split.
-	 */
-	bool hypercore_format = ts_is_hypercore_am(ts_get_rel_am(src_chunk->fd.relid));
-
-	return create_compress_chunk_ext(src_chunk,
-									 table_id,
-									 skip_segmentby_default,
-									 settings,
-									 hypercore_format);
-}
-
-/*
- * Create the compressed chunk of a chunk.
- *
- * With hypercore_format, the compressed relation gets no metadata columns
- * (see build_columndefs_hypercore()) and no index.
- */
-Oid
-create_compress_chunk_ext(Chunk *src_chunk, Oid table_id, bool skip_segmentby_default,
-						  CompressionSettings *settings, bool hypercore_format)
-{
 	Oid tablespace_oid;
 	bool settings_provided = (settings != NULL);
 
@@ -1163,14 +1072,8 @@ create_compress_chunk_ext(Chunk *src_chunk, Oid table_id, bool skip_segmentby_de
 
 	if (!OidIsValid(table_id))
 	{
-		List *column_defs = hypercore_format ?
-								build_columndefs_hypercore(settings, src_chunk->fd.relid) :
-								build_columndefs(settings, src_chunk->fd.relid);
-		table_id = compression_table_create(src_chunk,
-											column_defs,
-											tablespace_oid,
-											settings,
-											hypercore_format);
+		List *column_defs = build_columndefs(settings, src_chunk->fd.relid);
+		table_id = compression_table_create(src_chunk, column_defs, tablespace_oid, settings);
 	}
 	else
 	{
@@ -1347,18 +1250,7 @@ create_compress_chunk_ext(Chunk *src_chunk, Oid table_id, bool skip_segmentby_de
 	/* Materialize current compression settings for this chunk */
 	if (!settings_provided)
 	{
-		CompressionSettings chunk_settings = *settings;
-
-		/*
-		 * The Hypercore format has no sparse index metadata columns, so the
-		 * chunk does not get the sparse index settings of the hypertable.
-		 */
-		if (hypercore_format)
-		{
-			chunk_settings.fd.index = NULL;
-		}
-
-		ts_compression_settings_materialize(&chunk_settings, src_chunk->fd.relid, table_id);
+		ts_compression_settings_materialize(settings, src_chunk->fd.relid, table_id);
 	}
 	else
 	{

@@ -416,13 +416,6 @@ compress_chunk_populate_recompress_ctx(CompressionSettings *settings,
 										  position,
 										  &first_attno,
 										  &last_attno);
-
-		/* No metadata in the Hypercore format of the compressed relation */
-		if (first_attno == InvalidAttrNumber || last_attno == InvalidAttrNumber)
-		{
-			continue;
-		}
-
 		AttrNumber key1 = index_rel->rd_index->indkey.values[base];
 		AttrNumber key2 = index_rel->rd_index->indkey.values[base + 1];
 		if (key1 == first_attno && key2 == last_attno)
@@ -487,250 +480,87 @@ recompress_chunk_segmentwise_impl(Chunk *uncompressed_chunk,
 	ts_security_context_exit(&secctx);
 }
 
-/*
- * Compare the segmentby values of a row with a segment key.
- */
-static int
-compare_segment_key(const SortSupportData *ssups, int nsegmentby, const Datum *values,
-					const bool *isnull, const Datum *key_values, const bool *key_isnull)
-{
-	for (int i = 0; i < nsegmentby; i++)
-	{
-		const int cmp = ApplySortComparator(values[i],
-											isnull[i],
-											key_values[i],
-											key_isnull[i],
-											(SortSupport) &ssups[i]);
-
-		if (cmp != 0)
-		{
-			return cmp;
-		}
-	}
-
-	return 0;
-}
-
-/*
- * Recompress the segments of a Hypercore chunk that have rowstore rows.
- *
- * The Hypercore format of the compressed relation has no orderby metadata
- * and no index, so the segments with new rows are recompressed in full. The
- * rowstore rows are sorted, which gives the keys of their segments in
- * order. One scan of the compressed relation then decompresses the batches
- * of those segments into a second sort, together with the rowstore rows,
- * and the sorted rows are compressed again. The scan only reads the
- * segmentby values of the other batches, whose compressed data stays in
- * TOAST.
- */
 static void
-recompress_hypercore_segments(Relation uncompressed_chunk_rel, Relation compressed_chunk_rel,
-							  CompressionSettings *settings)
+recompress_chunk_segmentwise_rewrite(Chunk *uncompressed_chunk, bool fullrecompress)
 {
-	const TupleDesc uncompressed_desc = RelationGetDescr(uncompressed_chunk_rel);
-	const int nsegmentby = ts_array_length(settings->fd.segmentby);
-	AttrNumber *attnos = palloc(sizeof(AttrNumber) * Max(nsegmentby, 1));
-	AttrNumber *cattnos = palloc(sizeof(AttrNumber) * Max(nsegmentby, 1));
-	SortSupportData *ssups = palloc0(sizeof(SortSupportData) * Max(nsegmentby, 1));
-	Datum *values = palloc(sizeof(Datum) * Max(nsegmentby, 1));
-	bool *isnull = palloc(sizeof(bool) * Max(nsegmentby, 1));
-
-	for (int i = 0; i < nsegmentby; i++)
-	{
-		const char *attname = ts_array_get_element_text(settings->fd.segmentby, i + 1);
-		Oid sort_operator;
-
-		compress_chunk_populate_sort_info_for_column(settings,
-													 RelationGetRelid(uncompressed_chunk_rel),
-													 attname,
-													 &attnos[i],
-													 &sort_operator,
-													 &ssups[i].ssup_collation,
-													 &ssups[i].ssup_nulls_first);
-		ssups[i].ssup_cxt = CurrentMemoryContext;
-		PrepareSortSupportFromOrderingOp(sort_operator, &ssups[i]);
-		cattnos[i] = get_attnum(RelationGetRelid(compressed_chunk_rel), attname);
-		Ensure(cattnos[i] != InvalidAttrNumber, "column \"%s\" not found", attname);
-	}
-
-	Snapshot snapshot = RegisterSnapshot(GetTransactionSnapshot());
-	Tuplesortstate *rowstore_sort =
-		compression_create_tuplesort_state(settings, uncompressed_chunk_rel, false);
-
-	if (!fetch_uncompressed_chunk_into_tuplesort(rowstore_sort, uncompressed_chunk_rel, snapshot))
-	{
-		tuplesort_end(rowstore_sort);
-		UnregisterSnapshot(snapshot);
-		return;
-	}
-
-	tuplesort_performsort(rowstore_sort);
+	Oid uncompressed_relid = uncompressed_chunk->fd.relid;
 
 	/*
-	 * Move the rowstore rows to the sort of the rows to compress, and keep
-	 * the distinct segment keys, which come in sort order.
+	 * only proceed if status in (3, 9, 11)
+	 * 1: compressed
+	 * 2: compressed_unordered
+	 * 4: frozen
+	 * 8: compressed_partial
 	 */
-	Tuplesortstate *sort =
-		compression_create_tuplesort_state(settings, uncompressed_chunk_rel, false);
-	TupleTableSlot *slot = MakeTupleTableSlotCompat(uncompressed_desc, &TTSOpsMinimalTuple, 0);
-	Datum *key_values = NULL;
-	bool *key_isnull = NULL;
-	int nkeys = 0;
-	int capacity = 0;
-
-	while (tuplesort_gettupleslot(rowstore_sort, true, false, slot, NULL))
+	if (!ts_chunk_is_compressed(uncompressed_chunk) && ts_chunk_is_partial(uncompressed_chunk))
 	{
-		for (int i = 0; i < nsegmentby; i++)
-		{
-			values[i] = slot_getattr(slot, attnos[i], &isnull[i]);
-		}
-
-		if (nkeys == 0 || compare_segment_key(ssups,
-											  nsegmentby,
-											  values,
-											  isnull,
-											  &key_values[(nkeys - 1) * nsegmentby],
-											  &key_isnull[(nkeys - 1) * nsegmentby]) != 0)
-		{
-			if (nkeys == capacity)
-			{
-				capacity = Max(16, capacity * 2);
-				key_values =
-					key_values == NULL ?
-						palloc(sizeof(Datum) * capacity * Max(nsegmentby, 1)) :
-						repalloc(key_values, sizeof(Datum) * capacity * Max(nsegmentby, 1));
-				key_isnull = key_isnull == NULL ?
-								 palloc(sizeof(bool) * capacity * Max(nsegmentby, 1)) :
-								 repalloc(key_isnull, sizeof(bool) * capacity * Max(nsegmentby, 1));
-			}
-
-			for (int i = 0; i < nsegmentby; i++)
-			{
-				const Form_pg_attribute attr =
-					TupleDescAttr(uncompressed_desc, AttrNumberGetAttrOffset(attnos[i]));
-
-				key_values[nkeys * nsegmentby + i] =
-					isnull[i] ? (Datum) 0 : datumCopy(values[i], attr->attbyval, attr->attlen);
-				key_isnull[nkeys * nsegmentby + i] = isnull[i];
-			}
-
-			nkeys++;
-		}
-
-		tuplesort_puttupleslot(sort, slot);
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("unexpected chunk status %d in chunk %s.%s",
+						uncompressed_chunk->fd.status,
+						ts_chunk_get_schema_name(uncompressed_chunk),
+						ts_chunk_get_table_name(uncompressed_chunk))));
 	}
 
-	tuplesort_end(rowstore_sort);
+	/* need it to find the segby cols from the catalog */
+	CompressionSettings *settings = ts_compression_settings_get(uncompressed_chunk->fd.relid);
 
-	/* Decompress the batches of the segments with rowstore rows */
-	RowDecompressor decompressor = build_decompressor(RelationGetDescr(compressed_chunk_rel),
-													  uncompressed_desc,
-													  RelationGetRelid(compressed_chunk_rel),
-													  RelationGetRelid(uncompressed_chunk_rel));
-	TupleTableSlot *compressed_slot = table_slot_create(compressed_chunk_rel, NULL);
-	TableScanDesc scan = table_beginscan_compat(compressed_chunk_rel, snapshot, 0, NULL, 0);
+	/* We should not do segment-wise recompression with empty orderby, see #7748
+	 */
+	Ensure(settings->fd.orderby, "empty order by, cannot recompress segmentwise");
 
-	while (table_scan_getnextslot(scan, ForwardScanDirection, compressed_slot))
+	ereport(DEBUG1,
+			(errmsg("acquiring locks for recompression: \"%s.%s\"",
+					ts_chunk_get_schema_name(uncompressed_chunk),
+					ts_chunk_get_table_name(uncompressed_chunk))));
+
+	LOCKMODE recompression_lockmode =
+		ts_guc_enable_exclusive_locking_recompression ? ExclusiveLock : ShareUpdateExclusiveLock;
+	/* lock both chunks, compressed and uncompressed */
+	Relation uncompressed_chunk_rel =
+		table_open(uncompressed_chunk->fd.relid, recompression_lockmode);
+	Relation compressed_chunk_rel = table_open(settings->fd.compress_relid, recompression_lockmode);
+
+	bool has_unique_constraints =
+		ts_indexing_relation_has_primary_or_unique_index(uncompressed_chunk_rel);
+	int count;
+	LOCKTAG locktag;
+	SET_LOCKTAG_RELATION(locktag, MyDatabaseId, uncompressed_relid);
+
+	/*
+	 * Recompression does not block inserts but it can interfere with
+	 * constraint checking since it moves uncompressed tuples from
+	 * uncompressed chunk to compressed chunk but the INSERTs check
+	 * tuples in the opposite order.
+	 *
+	 * If there are unique constraints and multiple INSERTs happening at start
+	 * we want to just bail out so not to cause wasted work and bloat.
+	 */
+	if (has_unique_constraints)
 	{
-		bool found = (nsegmentby == 0);
+		GetLockConflicts(&locktag, ExclusiveLock, &count);
 
-		CHECK_FOR_INTERRUPTS();
-
-		if (!found)
+		if (count > 1)
 		{
-			int lo = 0;
-			int hi = nkeys - 1;
+			elog(WARNING,
+				 "skipping recompression of chunk %s.%s due to unique constraints and concurrent "
+				 "DML",
+				 ts_chunk_get_schema_name(uncompressed_chunk),
+				 ts_chunk_get_table_name(uncompressed_chunk));
 
-			for (int i = 0; i < nsegmentby; i++)
-			{
-				values[i] = slot_getattr(compressed_slot, cattnos[i], &isnull[i]);
-			}
+			table_close(uncompressed_chunk_rel, NoLock);
+			table_close(compressed_chunk_rel, NoLock);
 
-			while (lo <= hi && !found)
-			{
-				const int mid = lo + (hi - lo) / 2;
-				const int cmp = compare_segment_key(ssups,
-													nsegmentby,
-													values,
-													isnull,
-													&key_values[mid * nsegmentby],
-													&key_isnull[mid * nsegmentby]);
-
-				if (cmp == 0)
-				{
-					found = true;
-				}
-				else if (cmp < 0)
-				{
-					hi = mid - 1;
-				}
-				else
-				{
-					lo = mid + 1;
-				}
-			}
-		}
-
-		if (!found)
-		{
-			continue;
-		}
-
-		bool should_free;
-		HeapTuple compressed_tuple = ExecFetchSlotHeapTuple(compressed_slot, false, &should_free);
-
-		row_decompressor_set_compressed_tuple(&decompressor, compressed_tuple);
-		row_decompressor_decompress_row_to_tuplesort(&decompressor, sort);
-
-		if (!delete_tuple_for_recompression(compressed_chunk_rel,
-											&compressed_slot->tts_tid,
-											snapshot))
-		{
-			ereport(ERROR,
-					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
-					 errmsg("aborting recompression due to concurrent updates on "
-							"compressed data, retrying with next policy run")));
-		}
-
-		if (should_free)
-		{
-			heap_freetuple(compressed_tuple);
+			return;
 		}
 	}
 
-	table_endscan(scan);
-	ExecDropSingleTupleTableSlot(compressed_slot);
-	row_decompressor_close(&decompressor);
-	CommandCounterIncrement();
+	Hypertable *ht = ts_hypertable_get_by_id(uncompressed_chunk->fd.hypertable_id);
+	if (ht->range_space)
+	{
+		ts_chunk_column_stats_calculate(ht, uncompressed_chunk);
+	}
 
-	/* Compress the rows of the segments again */
-	RowCompressor row_compressor;
-	BulkWriter writer = bulk_writer_build(compressed_chunk_rel, 0);
-
-	row_compressor_init(&row_compressor,
-						settings,
-						uncompressed_desc,
-						RelationGetDescr(compressed_chunk_rel));
-	recompress_segment(sort, uncompressed_chunk_rel, &row_compressor, &writer);
-	row_compressor_close(&row_compressor);
-	bulk_writer_close(&writer);
-
-	tuplesort_end(sort);
-	ExecDropSingleTupleTableSlot(slot);
-	UnregisterSnapshot(snapshot);
-}
-
-/*
- * Recompress the segments of a chunk that have new rows, using the index on
- * the compressed relation to find the batches of each segment, and its
- * orderby metadata to find the batches that overlap the new rows unless
- * fullrecompress is set.
- */
-static void
-recompress_segments_by_index(Chunk *uncompressed_chunk, Relation uncompressed_chunk_rel,
-							 Relation compressed_chunk_rel, CompressionSettings *settings,
-							 bool fullrecompress)
-{
 	TupleDesc uncompressed_rel_tupdesc = RelationGetDescr(uncompressed_chunk_rel);
 	/******************** row decompressor **************/
 
@@ -758,6 +588,9 @@ recompress_segments_by_index(Chunk *uncompressed_chunk, Relation uncompressed_ch
 						ts_chunk_get_table_name(uncompressed_chunk))));
 	}
 
+	/* For chunks with no segmentby settings, we can still do segmentwise recompression
+	 * The entire chunk is treated as a single segment
+	 */
 	elog(ts_guc_debug_compression_path_info ? INFO : DEBUG1,
 		 "Using index \"%s\" for recompression",
 		 get_rel_name(index_oid));
@@ -1092,109 +925,6 @@ finish:
 	tuplesort_end(recompress_tuplesortstate);
 
 	free_chunk_recompress_ctx(recompress_ctx);
-}
-
-static void
-recompress_chunk_segmentwise_rewrite(Chunk *uncompressed_chunk, bool fullrecompress)
-{
-	Oid uncompressed_relid = uncompressed_chunk->fd.relid;
-
-	/*
-	 * only proceed if status in (3, 9, 11)
-	 * 1: compressed
-	 * 2: compressed_unordered
-	 * 4: frozen
-	 * 8: compressed_partial
-	 */
-	if (!ts_chunk_is_compressed(uncompressed_chunk) && ts_chunk_is_partial(uncompressed_chunk))
-	{
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("unexpected chunk status %d in chunk %s.%s",
-						uncompressed_chunk->fd.status,
-						ts_chunk_get_schema_name(uncompressed_chunk),
-						ts_chunk_get_table_name(uncompressed_chunk))));
-	}
-
-	/* need it to find the segby cols from the catalog */
-	CompressionSettings *settings = ts_compression_settings_get(uncompressed_chunk->fd.relid);
-
-	/* We should not do segment-wise recompression with empty orderby, see #7748
-	 */
-	Ensure(settings->fd.orderby, "empty order by, cannot recompress segmentwise");
-
-	/*
-	 * The Hypercore format of the compressed relation has no metadata and no
-	 * index, so it is recompressed by segment (see
-	 * recompress_hypercore_segments()).
-	 */
-	const bool hypercore_format =
-		compressed_relation_is_hypercore_format(settings->fd.compress_relid);
-
-	ereport(DEBUG1,
-			(errmsg("acquiring locks for recompression: \"%s.%s\"",
-					ts_chunk_get_schema_name(uncompressed_chunk),
-					ts_chunk_get_table_name(uncompressed_chunk))));
-
-	LOCKMODE recompression_lockmode =
-		ts_guc_enable_exclusive_locking_recompression ? ExclusiveLock : ShareUpdateExclusiveLock;
-	/* lock both chunks, compressed and uncompressed */
-	Relation uncompressed_chunk_rel =
-		table_open(uncompressed_chunk->fd.relid, recompression_lockmode);
-	Relation compressed_chunk_rel = table_open(settings->fd.compress_relid, recompression_lockmode);
-
-	bool has_unique_constraints =
-		ts_indexing_relation_has_primary_or_unique_index(uncompressed_chunk_rel);
-	int count;
-	LOCKTAG locktag;
-	SET_LOCKTAG_RELATION(locktag, MyDatabaseId, uncompressed_relid);
-
-	/*
-	 * Recompression does not block inserts but it can interfere with
-	 * constraint checking since it moves uncompressed tuples from
-	 * uncompressed chunk to compressed chunk but the INSERTs check
-	 * tuples in the opposite order.
-	 *
-	 * If there are unique constraints and multiple INSERTs happening at start
-	 * we want to just bail out so not to cause wasted work and bloat.
-	 */
-	if (has_unique_constraints)
-	{
-		GetLockConflicts(&locktag, ExclusiveLock, &count);
-
-		if (count > 1)
-		{
-			elog(WARNING,
-				 "skipping recompression of chunk %s.%s due to unique constraints and concurrent "
-				 "DML",
-				 ts_chunk_get_schema_name(uncompressed_chunk),
-				 ts_chunk_get_table_name(uncompressed_chunk));
-
-			table_close(uncompressed_chunk_rel, NoLock);
-			table_close(compressed_chunk_rel, NoLock);
-
-			return;
-		}
-	}
-
-	Hypertable *ht = ts_hypertable_get_by_id(uncompressed_chunk->fd.hypertable_id);
-	if (ht->range_space)
-	{
-		ts_chunk_column_stats_calculate(ht, uncompressed_chunk);
-	}
-
-	if (hypercore_format)
-	{
-		recompress_hypercore_segments(uncompressed_chunk_rel, compressed_chunk_rel, settings);
-	}
-	else
-	{
-		recompress_segments_by_index(uncompressed_chunk,
-									 uncompressed_chunk_rel,
-									 compressed_chunk_rel,
-									 settings,
-									 fullrecompress);
-	}
 
 	/* Need to rebuild indexes if the relation is using hypercore
 	 * TAM. Alternatively, we could insert into indexes when inserting into
@@ -1711,16 +1441,6 @@ compact_chunk_impl(Chunk *uncompressed_chunk, int max_batches)
 	Ensure(OidIsValid(compressed_relid),
 		   "compressed chunk not found for chunk \"%s\"",
 		   get_rel_name(uncompressed_chunk->fd.relid));
-
-	/* Compaction needs the batch metadata that the Hypercore format lacks */
-	if (compressed_relation_is_hypercore_format(compressed_relid))
-	{
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("cannot compact chunk \"%s.%s\" that uses Hypercore",
-						ts_chunk_get_schema_name(uncompressed_chunk),
-						ts_chunk_get_table_name(uncompressed_chunk))));
-	}
 
 	ereport(DEBUG1,
 			(errmsg("acquiring locks for recompression: \"%s.%s\"",
@@ -2510,15 +2230,8 @@ create_orderby_scankeys(CompressionSettings *settings, Relation index_rel,
 		AttrNumber second_attno = upper_attno;
 		StrategyNumber second_strategy = BTGreaterEqualStrategyNumber;
 
-		/*
-		 * The Hypercore format of the compressed relation has no metadata.
-		 * Recompression then recompresses whole segments, which does not use
-		 * these scan keys.
-		 */
-		if (first_attno == InvalidAttrNumber || second_attno == InvalidAttrNumber)
-		{
-			continue;
-		}
+		Assert(first_attno != InvalidAttrNumber);
+		Assert(second_attno != InvalidAttrNumber);
 
 		bool is_desc = ts_array_get_element_bool(settings->fd.orderby_desc, position);
 

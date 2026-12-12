@@ -50,14 +50,13 @@
 		}                                                                                          \
 	} while (0);
 
-static void create_compressed_chunk_indexes(Oid relid, CompressionSettings *settings,
-											bool hypercore_format);
+static void create_compressed_chunk_indexes(Oid relid, CompressionSettings *settings);
 static void set_toast_tuple_target_on_chunk(Oid compressed_table_id);
 static void set_statistics_on_compressed_chunk(Oid compressed_table_id);
 
 Oid
 compression_table_create(Chunk *src_chunk, List *column_defs, Oid tablespace_oid,
-						 CompressionSettings *settings, bool hypercore_format)
+						 CompressionSettings *settings)
 {
 	ObjectAddress tbladdress;
 	Datum toast_options;
@@ -111,7 +110,7 @@ compression_table_create(Chunk *src_chunk, List *column_defs, Oid tablespace_oid
 	set_toast_tuple_target_on_chunk(table_id);
 	ts_security_context_exit(&secctx);
 
-	create_compressed_chunk_indexes(table_id, settings, hypercore_format);
+	create_compressed_chunk_indexes(table_id, settings);
 
 	return table_id;
 }
@@ -249,8 +248,8 @@ modify_compressed_toast_table_storage(CompressionSettings *settings, List *colde
 	}
 }
 
-static void
-create_compressed_chunk_indexes(Oid relid, CompressionSettings *settings, bool hypercore_format)
+void
+create_compressed_chunk_indexes(Oid relid, CompressionSettings *settings)
 {
 	/*
 	 * The index covers the segmentby columns followed by each orderby column's
@@ -258,16 +257,6 @@ create_compressed_chunk_indexes(Oid relid, CompressionSettings *settings, bool h
 	 * two metadata columns as `first` then `last`, inheriting that column's
 	 * ASC/DESC and NULLS FIRST/LAST options.
 	 */
-	/*
-	 * The Hypercore format, which only chunks that use Hypercore get, needs
-	 * no index: lookups use the indexes on the chunk, and recompression
-	 * scans the compressed relation (see recompress_hypercore_segments()).
-	 */
-	if (hypercore_format)
-	{
-		return;
-	}
-
 	RangeVar *rv =
 		makeRangeVar(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid), -1);
 	IndexStmt stmt = {

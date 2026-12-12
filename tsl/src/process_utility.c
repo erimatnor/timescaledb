@@ -20,7 +20,6 @@
 #include <utils/lsyscache.h>
 
 #include "bgw_policy/policies_v2.h"
-#include "compression/api.h"
 #include "compression/create.h"
 #include "continuous_aggs/create.h"
 #include "continuous_aggs/tenant_tracker.h"
@@ -183,14 +182,6 @@ tsl_ddl_command_start(ProcessUtilityArgs *args)
 								hypercore_drop_replaced_chunk_indexes(relid, false);
 								hypercore_set_am(stmt->relation, "heap");
 								hypercore_create_missing_chunk_indexes(relid);
-
-								/*
-								 * The Hypercore format of the compressed
-								 * relation has no metadata, which regular
-								 * compression needs, so compress the chunk
-								 * again.
-								 */
-								compression_rebuild_hypercore_format(relid);
 								stmt->cmds = foreach_delete_current(stmt->cmds, lc);
 								continue;
 							}

@@ -26,8 +26,6 @@ void tsl_process_compress_table_drop_column(Hypertable *ht, char *name);
 void tsl_process_compress_table_rename_column(Hypertable *ht, const RenameStmt *stmt);
 Oid create_compress_chunk(Chunk *src_chunk, Oid table_id, bool skip_segmentby_default,
 						  CompressionSettings *settings);
-Oid create_compress_chunk_ext(Chunk *src_chunk, Oid table_id, bool skip_segmentby_default,
-							  CompressionSettings *settings, bool hypercore_format);
 NameData build_compressed_relation_name(const Chunk *chunk);
 void rename_compressed_chunk_for_replacement(Oid compressed_relid);
 

@@ -564,7 +564,6 @@ extern BulkWriter *bulk_writer_alloc(Relation out_rel, int insert_options);
 extern void bulk_writer_close(BulkWriter *writer);
 extern RowDecompressor build_decompressor(const TupleDesc in_desc, const TupleDesc out_desc,
 										  Oid in_oid, Oid out_oid);
-extern bool compressed_relation_is_hypercore_format(Oid compress_relid);
 extern void validate_compressed_chunk_columns(const CompressionSettings *settings,
 											  Relation chunk_rel, Relation compressed_rel);
 

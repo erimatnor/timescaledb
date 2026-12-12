@@ -668,7 +668,6 @@ select _timescaledb_debug.is_compressed_tid(ctid), * from recompress order by ti
 -- Add a segmentby key to test segmentwise recompression
 -- Insert another value to compress that goes into same segment
 alter table :unique_chunk set access method heap;
-NOTICE:  timescaledb.enable_delete_after_compression is deprecated and will be removed in a future version. Please use timescaledb.compress_truncate_behaviour instead.
 alter table recompress set (timescaledb.compress_orderby='time', timescaledb.compress_segmentby='value');
 NOTICE:  updated compression settings will only apply to future compressions
 alter table :unique_chunk set access method hypercore;

@@ -4,10 +4,11 @@
 
 -- Tests for the format of the compressed relation of Hypercore chunks.
 --
--- Converting a chunk to Hypercore creates a compressed relation without
--- metadata columns: the batch row count followed by the columns of the chunk
--- in the same order. Converting a chunk that is already compressed keeps
--- its compressed relation, metadata columns included.
+-- Converting a chunk to Hypercore creates the same compressed relation as
+-- regular compression: segmentby columns, min/max and first/last metadata
+-- columns for the orderby columns, and an index on the segmentby and
+-- metadata columns. Converting a chunk that is already compressed keeps its
+-- compressed relation.
 
 \c :TEST_DBNAME :ROLE_SUPERUSER
 
@@ -56,18 +57,18 @@ SELECT ch AS plain_chunk FROM show_chunks('readings') ch ORDER BY ch LIMIT 1 OFF
 
 CREATE TABLE readings_orig AS SELECT * FROM readings;
 
--- Convert a heap chunk to Hypercore: no metadata columns, the columns in the
--- order of the chunk (without the dropped column), and no index, since
--- lookups use the indexes of the chunk.
+-- Convert a heap chunk to Hypercore: metadata columns and an index on the
+-- compressed relation, as with regular compression (without the dropped
+-- column).
 SELECT compress_chunk(:'hyper_chunk', hypercore_use_access_method => true);
 SELECT * FROM compressed_columns(:'hyper_chunk');
 SELECT * FROM compressed_indexes(:'hyper_chunk');
 
--- The chunk does not get sparse index settings
+-- The chunk gets the same sparse index settings as with regular compression
 SELECT index FROM _timescaledb_catalog.compression_settings
 WHERE relid = :'hyper_chunk'::regclass;
 
--- Plain compression keeps the metadata columns
+-- Plain compression gives the same columns and index
 SELECT compress_chunk(:'plain_chunk');
 SELECT * FROM compressed_columns(:'plain_chunk');
 SELECT * FROM compressed_indexes(:'plain_chunk');
@@ -84,7 +85,7 @@ SELECT count(*), sum(temp) FROM readings_orig
 WHERE time BETWEEN '2024-01-01 06:00' AND '2024-01-01 12:00' AND device = 2;
 
 -- Recompression with new rows recompresses the segments of the new rows,
--- found with a scan of the compressed relation. The batches of other
+-- found with the index of the compressed relation. The batches of other
 -- segments stay as they are.
 SELECT compress_relid AS hyper_cchunk FROM _timescaledb_catalog.compression_settings
 WHERE relid = :'hyper_chunk'::regclass \gset
@@ -118,7 +119,7 @@ SELECT count(*) FROM readings_orig
 WHERE time < '2024-01-01 12:00' AND device = 2 AND temp < 20;
 DROP INDEX readings_partial_idx;
 
--- Converting a compressed chunk keeps its compressed relation and metadata
+-- Converting a compressed chunk keeps its compressed relation
 SELECT compressed_relid AS plain_compressed_relid
 FROM (SELECT compress_relid AS compressed_relid
       FROM _timescaledb_catalog.compression_settings

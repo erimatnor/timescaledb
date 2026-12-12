@@ -272,9 +272,8 @@ qual_satisfied_by_metadata(Expr *qual, TupleTableSlot *slot)
 	 * exact for the whole segment, and orderby min/max metadata is
 	 * maintained by compression. Other sparse-index min/max metadata can be
 	 * stale after DML (deletes, updates, vacuum), which makes elision
-	 * unsound. Without metadata, as in the Hypercore format of the
-	 * compressed relation, computing the min/max would decompress the
-	 * column, which costs as much as the filter.
+	 * unsound. Without min/max metadata, computing the min/max would
+	 * decompress the column, which costs as much as the filter.
 	 */
 	if (!ccs->is_segmentby && !(ccs->is_orderby && hypercore_column_has_minmax(ccs)))
 	{
