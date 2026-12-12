@@ -473,14 +473,33 @@ arrow_scan_path_create(PlannerInfo *root, RelOptInfo *rel, Relids required_outer
 }
 
 /*
- * Return the longest prefix of the query pathkeys that a scan of the rel can
- * be sorted on.
+ * Return the pathkeys to sort a scan of a chunk on, or NIL if a sorted path
+ * is not useful.
+ *
+ * A Sort over the scan of each chunk lets the planner use a MergeAppend of
+ * per-chunk sorts for an ORDER BY over an Append of chunks, instead of
+ * sorting the Append. The rows then go directly from each scan to its sort,
+ * and each sort only keeps the top rows of its chunk. Columnar scans of
+ * compressed chunks offer the same sorted paths.
+ *
+ * The pathkeys are the longest prefix of the query pathkeys that the chunk
+ * can be sorted on, and none are returned if the chunk already has a path
+ * with them. They are only returned for a LIMIT directly above the
+ * sort, which bounds the per-chunk sorts. Without it, the per-chunk sorts
+ * save little, and they can push out better plans, like a vectorized
+ * aggregation for a GROUP BY whose pathkeys are the query pathkeys.
  */
-static List *
-chunk_sort_pathkeys(PlannerInfo *root, RelOptInfo *rel)
+List *
+arrow_scan_sort_pathkeys(PlannerInfo *root, RelOptInfo *rel)
 {
 	List *pathkeys = NIL;
 	ListCell *lc;
+
+	if (rel->reloptkind != RELOPT_OTHER_MEMBER_REL || root->query_pathkeys == NIL ||
+		root->limit_tuples <= 0 || !ts_guc_enable_optimizations)
+	{
+		return NIL;
+	}
 
 	foreach (lc, root->query_pathkeys)
 	{
@@ -506,47 +525,44 @@ chunk_sort_pathkeys(PlannerInfo *root, RelOptInfo *rel)
 		pathkeys = lappend(pathkeys, pk);
 	}
 
+	/*
+	 * A path that already has the order, such as an ordered index scan, can
+	 * go directly under the MergeAppend, so a sort is only for the chunks
+	 * that have no such path. The sorted paths added for the chunk are not
+	 * such paths.
+	 */
+	foreach (lc, rel->pathlist)
+	{
+		Path *path = lfirst(lc);
+
+		if (!IsA(path, SortPath) && pathkeys != NIL &&
+			pathkeys_contained_in(pathkeys, path->pathkeys))
+		{
+			return NIL;
+		}
+	}
+
 	return pathkeys;
 }
 
 /*
- * Add a path that sorts the scan of a chunk on the query pathkeys.
+ * Add a path that sorts an unordered, non-partial scan path of a chunk on the
+ * given pathkeys (see arrow_scan_sort_pathkeys()).
  *
- * Under an Append of chunks, the planner can then use a MergeAppend of
- * per-chunk sorts instead of sorting the Append. The rows then go directly
- * from each scan to its sort, and each sort only keeps the top rows of its
- * chunk. Columnar scans of compressed chunks offer the same sorted paths.
- *
- * The path is only added for a LIMIT directly above the sort, which bounds
- * the per-chunk sorts. Without it, the per-chunk sorts save little, and they
- * can push out better plans, like a vectorized aggregation for a GROUP BY
- * whose pathkeys are the query pathkeys.
- *
- * Only non-partial paths are added, because parallel plans typically sort
+ * Only non-partial paths get a sort, because parallel plans typically sort
  * under the Gather node.
  */
-static void
-add_sorted_path(PlannerInfo *root, RelOptInfo *rel, Relids required_outer)
+void
+arrow_scan_add_sorted_path(PlannerInfo *root, RelOptInfo *rel, Path *subpath, List *pathkeys)
 {
-	if (rel->reloptkind != RELOPT_OTHER_MEMBER_REL || root->query_pathkeys == NIL ||
-		root->limit_tuples <= 0 || !ts_guc_enable_optimizations)
-	{
-		return;
-	}
+	Assert(subpath->pathkeys == NIL);
+	Assert(subpath->parallel_workers == 0);
+	Assert(pathkeys != NIL);
 
-	List *pathkeys = chunk_sort_pathkeys(root, rel);
-
-	if (pathkeys == NIL)
-	{
-		return;
-	}
-
-	ArrowScanPath *cspath = arrow_scan_path_create(root, rel, required_outer, 0);
-	Path *sorted_path = (Path *)
-		create_sort_path(root, rel, &cspath->custom_path.path, pathkeys, root->limit_tuples);
+	Path *sorted_path = (Path *) create_sort_path(root, rel, subpath, pathkeys, root->limit_tuples);
 
 	/* Set in create_sort_path() in PG18 and later */
-	sorted_path->param_info = cspath->custom_path.path.param_info;
+	sorted_path->param_info = subpath->param_info;
 
 	/*
 	 * Like for compressed chunks, add a startup cost that is quadratic in
@@ -581,7 +597,14 @@ arrow_scan_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Hypertable *ht)
 	required_outer = rel->lateral_relids;
 	cspath = arrow_scan_path_create(root, rel, required_outer, 0);
 	add_path(rel, &cspath->custom_path.path);
-	add_sorted_path(root, rel, required_outer);
+
+	List *sort_pathkeys = arrow_scan_sort_pathkeys(root, rel);
+
+	if (sort_pathkeys != NIL)
+	{
+		cspath = arrow_scan_path_create(root, rel, required_outer, 0);
+		arrow_scan_add_sorted_path(root, rel, &cspath->custom_path.path, sort_pathkeys);
+	}
 
 	if (rel->consider_parallel && required_outer == NULL)
 	{

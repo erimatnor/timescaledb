@@ -147,6 +147,22 @@ select explain_anonymize(format($$
        select humidity from %s where device < 10 order by humidity desc
 $$, 'readings'));
 
+-- With a sparse btree on (device, time), a qual on device reads only the
+-- segments of the device, and each chunk sorts them.
+create index readings_device_time_idx on readings (device, time);
+select explain_anonymize(format($$
+       select humidity from %s where device = 3 order by humidity desc limit 5
+$$, 'readings'));
+
+select lhs.humidity, rhs.humidity from
+  (select row_number() over () as n, humidity from
+    (select humidity from readings where device = 3 order by humidity desc limit 5) l) lhs
+  join
+  (select row_number() over () as n, humidity from
+    (select humidity from readings_copy where device = 3 order by humidity desc limit 5) r) rhs
+  using (n);
+drop index readings_device_time_idx;
+
 select lhs.humidity, rhs.humidity from
   (select row_number() over () as n, humidity from
     (select humidity from readings where device < 10 order by humidity desc limit 5) l) lhs

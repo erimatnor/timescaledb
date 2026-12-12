@@ -55,6 +55,7 @@
 #include "hypercore/vector_quals.h"
 #include "hypercore/zonemap.h"
 #include "import/commands/explain.h"
+#include "nodes/arrow_scan/arrow_scan.h"
 #include "nodes/arrow_scan/arrow_scan_common.h"
 #include "nodes/columnar_scan/vector_quals.h"
 #include <commands/explain.h>
@@ -145,6 +146,15 @@ typedef struct ArrowIndexScanParallel
  * transformed, e.g., a non-constant argument).
  */
 static int
+scankey_attno_cmp(const void *a, const void *b)
+{
+	const ScanKeyData *ka = a;
+	const ScanKeyData *kb = b;
+
+	return (ka->sk_attno > kb->sk_attno) - (ka->sk_attno < kb->sk_attno);
+}
+
+static int
 arrow_index_scan_build_scankeys(ArrowIndexScanState *cstate, const List *qual_exprs)
 {
 	Relation rel = cstate->css.ss.ss_currentRelation;
@@ -222,6 +232,12 @@ arrow_index_scan_build_scankeys(ArrowIndexScanState *cstate, const List *qual_ex
 							   ((Const *) arg)->constvalue);
 		(void) rel;
 	}
+
+	/*
+	 * A btree index requires its scan keys in the order of the index
+	 * columns, but the quals come in the order of the query.
+	 */
+	qsort(cstate->scankeys, nkeys, sizeof(ScanKeyData), scankey_attno_cmp);
 
 	return nkeys;
 }
@@ -982,6 +998,40 @@ add_prefix_ordered_paths(PlannerInfo *root, RelOptInfo *rel, IndexOptInfo *index
 }
 
 /*
+ * Add a path that sorts an unordered scan of the segments that match the
+ * quals on the prefix columns of a sparse btree.
+ *
+ * For example, with a sparse btree on (device, time), a query with "device
+ * = 5" and an ORDER BY on another column reads only the segments of the
+ * device, and each chunk sorts its rows under a MergeAppend (see
+ * arrow_scan_sort_pathkeys()).
+ */
+static void
+add_prefix_sorted_path(PlannerInfo *root, RelOptInfo *rel, IndexOptInfo *index)
+{
+	const int nprefix = index->nkeycolumns - 2;
+	List *sort_pathkeys = arrow_scan_sort_pathkeys(root, rel);
+
+	if (sort_pathkeys == NIL)
+	{
+		return;
+	}
+
+	List *indexquals = match_restrictions(rel, index, nprefix);
+
+	/* Without quals on the prefix, the path would read all segments */
+	if (indexquals == NIL)
+	{
+		return;
+	}
+
+	arrow_scan_add_sorted_path(root,
+							   rel,
+							   arrow_index_scan_path_create(root, rel, index, indexquals, 0),
+							   sort_pathkeys);
+}
+
+/*
  * Generate ArrowIndexScan paths for zonemap indexes on the relation: match
  * the relation's restriction clauses to each zonemap index and create a path
  * that uses the index for segment pruning.
@@ -1015,6 +1065,7 @@ arrow_index_scan_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Hypertable
 		if (ts_is_sbtree_am(ts_get_rel_am(index->indexoid)) && index->nkeycolumns > 2)
 		{
 			add_prefix_ordered_paths(root, rel, index);
+			add_prefix_sorted_path(root, rel, index);
 			continue;
 		}
 
@@ -1027,6 +1078,20 @@ arrow_index_scan_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Hypertable
 		}
 
 		add_path(rel, arrow_index_scan_path_create(root, rel, index, indexquals, 0));
+
+		List *sort_pathkeys = arrow_scan_sort_pathkeys(root, rel);
+
+		if (sort_pathkeys != NIL)
+		{
+			arrow_scan_add_sorted_path(root,
+									   rel,
+									   arrow_index_scan_path_create(root,
+																	rel,
+																	index,
+																	indexquals,
+																	0),
+									   sort_pathkeys);
+		}
 
 		if (rel->consider_parallel && rel->lateral_relids == NULL)
 		{

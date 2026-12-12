@@ -20,6 +20,9 @@ typedef struct ArrowScanPath
 extern ArrowScanPath *arrow_scan_path_create(PlannerInfo *root, RelOptInfo *rel,
 											 Relids required_outer, int parallel_workers);
 extern void arrow_scan_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Hypertable *ht);
+extern List *arrow_scan_sort_pathkeys(PlannerInfo *root, RelOptInfo *rel);
+extern void arrow_scan_add_sorted_path(PlannerInfo *root, RelOptInfo *rel, Path *subpath,
+									   List *pathkeys);
 extern bool is_arrow_scan(const Plan *plan);
 extern void _arrow_scan_init(void);
 

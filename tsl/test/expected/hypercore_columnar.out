@@ -362,6 +362,70 @@ $$, 'readings'));
          ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk
                Scankey: (device < 10)
 
+-- With a sparse btree on (device, time), a qual on device reads only the
+-- segments of the device, and each chunk sorts them.
+create index readings_device_time_idx on readings (device, time);
+select explain_anonymize(format($$
+       select humidity from %s where device = 3 order by humidity desc limit 5
+$$, 'readings'));
+                          explain_anonymize                           
+----------------------------------------------------------------------
+ Limit
+   ->  Merge Append
+         Sort Key: readings.humidity DESC
+         ->  Sort
+               Sort Key: _hyper_I_N_chunk.humidity DESC
+               ->  Custom Scan (ArrowIndexScan) on _hyper_I_N_chunk
+                     Index: _hyper_I_N_chunk_readings_device_time_idx
+                     Pruning Cond: (device = 3)
+                     Segment Filter: (device = 3)
+         ->  Sort
+               Sort Key: _hyper_I_N_chunk.humidity DESC
+               ->  Custom Scan (ArrowIndexScan) on _hyper_I_N_chunk
+                     Index: _hyper_I_N_chunk_readings_device_time_idx
+                     Pruning Cond: (device = 3)
+                     Segment Filter: (device = 3)
+         ->  Sort
+               Sort Key: _hyper_I_N_chunk.humidity DESC
+               ->  Custom Scan (ArrowIndexScan) on _hyper_I_N_chunk
+                     Index: _hyper_I_N_chunk_readings_device_time_idx
+                     Pruning Cond: (device = 3)
+                     Segment Filter: (device = 3)
+         ->  Sort
+               Sort Key: _hyper_I_N_chunk.humidity DESC
+               ->  Custom Scan (ArrowIndexScan) on _hyper_I_N_chunk
+                     Index: _hyper_I_N_chunk_readings_device_time_idx
+                     Pruning Cond: (device = 3)
+                     Segment Filter: (device = 3)
+         ->  Sort
+               Sort Key: _hyper_I_N_chunk.humidity DESC
+               ->  Custom Scan (ArrowIndexScan) on _hyper_I_N_chunk
+                     Index: _hyper_I_N_chunk_readings_device_time_idx
+                     Pruning Cond: (device = 3)
+                     Segment Filter: (device = 3)
+         ->  Sort
+               Sort Key: _hyper_I_N_chunk.humidity DESC
+               ->  Custom Scan (ArrowIndexScan) on _hyper_I_N_chunk
+                     Index: _hyper_I_N_chunk_readings_device_time_idx
+                     Pruning Cond: (device = 3)
+                     Segment Filter: (device = 3)
+
+select lhs.humidity, rhs.humidity from
+  (select row_number() over () as n, humidity from
+    (select humidity from readings where device = 3 order by humidity desc limit 5) l) lhs
+  join
+  (select row_number() over () as n, humidity from
+    (select humidity from readings_copy where device = 3 order by humidity desc limit 5) r) rhs
+  using (n);
+     humidity     |     humidity     
+------------------+------------------
+ 99.9130542604211 | 99.9130542604211
+ 98.9395215494231 | 98.9395215494231
+ 98.7342601568461 | 98.7342601568461
+ 97.9402907345698 | 97.9402907345698
+ 97.2240960527728 | 97.2240960527728
+
+drop index readings_device_time_idx;
 select lhs.humidity, rhs.humidity from
   (select row_number() over () as n, humidity from
     (select humidity from readings where device < 10 order by humidity desc limit 5) l) lhs
