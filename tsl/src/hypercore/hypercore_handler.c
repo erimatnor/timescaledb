@@ -375,6 +375,8 @@ lazy_build_hypercore_info_cache(Relation rel, bool create_chunk_constraints,
 		colsettings->is_segmentby = segmentby_pos > 0;
 		colsettings->is_orderby = orderby_pos > 0;
 		colsettings->orderby_pos = Max(orderby_pos, 0);
+		colsettings->orderby_desc =
+			orderby_pos > 0 && ts_array_get_element_bool(settings->fd.orderby_desc, orderby_pos);
 
 		if (OidIsValid(hcinfo->compressed_relid))
 		{

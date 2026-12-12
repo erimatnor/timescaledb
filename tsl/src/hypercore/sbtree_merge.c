@@ -47,6 +47,12 @@
  * matters when a scan reads only a few rows of each segment, as each search
  * of a SkipScan does.
  *
+ * If the output order is the order of the rows in the segment, the run also
+ * decodes the column lazily, a chunk of rows at a time: it decodes until it
+ * finds the first row that passes the scan keys, and decodes more rows only
+ * as it advances. A scan that reads the first rows of a segment then
+ * decompresses only those.
+ *
  * Segments are read through an arrow slot that shares its cache of
  * decompressed segments with the table fetch of the index scan, so the fetch
  * of a row finds the indexed column decompressed. An open run pins its cache
@@ -133,6 +139,11 @@ typedef struct SBTreeRun
 	int first_row;				  /* Row in buffer of the first value */
 	int step;					  /* Rows between consecutive values: 1 or -1 */
 	int16 typlen;				  /* Length of a value in buffer */
+	bool lazy;					  /* The run decodes its rows as it advances */
+	bool check_keys;			  /* A lazy run checks the scan keys on its rows */
+	int row;					  /* Current row of a lazy run */
+	int count;					  /* Rows in the segment of a lazy run */
+	int ndecoded;				  /* Rows of the segment known to be decoded */
 	SBTreeRowValue single;		  /* Storage for a rowstore row */
 	bool isnull;				  /* All values of the run are NULL */
 	MemoryContext mcxt;			  /* Memory of a compressed segment's run */
@@ -194,6 +205,7 @@ struct SBTreeMerge
 	bool typbyval;
 	bool is_segmentby;
 	bool is_first_orderby;	  /* Segments are sorted on the column */
+	bool orderby_desc;		  /* The segments are sorted in descending order */
 	AttrNumber attno;		  /* Column in the table */
 	AttrNumber cattno;		  /* Column in the compressed relation */
 	AttrNumber count_cattno;  /* Count column in the compressed relation */
@@ -486,6 +498,13 @@ entry_passes_filters(const SBTreeMerge *merge, Datum min)
  * ------------------------------------------------------------------------
  */
 
+/* The value of a row of a run that reads its values in place */
+static pg_attribute_always_inline Datum
+run_buffer_value(const SBTreeRun *run, int row)
+{
+	return fetch_att(&run->buffer[row * run->typlen], true, run->typlen);
+}
+
 /* The value at a position of a run */
 static pg_attribute_always_inline Datum
 run_value_at(const SBTreeRun *run, int pos)
@@ -494,7 +513,7 @@ run_value_at(const SBTreeRun *run, int pos)
 	{
 		const int row = run->first_row + pos * run->step;
 
-		return fetch_att(&run->buffer[row * run->typlen], true, run->typlen);
+		return run_buffer_value(run, row);
 	}
 
 	return run->values[pos].value;
@@ -512,10 +531,28 @@ run_row_at(const SBTreeRun *run, int pos)
 	return run->values[pos].row;
 }
 
+/* The current value of a run */
 static inline Datum
 run_value(const SBTreeRun *run)
 {
+	if (run->lazy)
+	{
+		return run_buffer_value(run, run->row);
+	}
+
 	return run_value_at(run, run->pos);
+}
+
+/* The row in the segment of the current value of a run */
+static inline int
+run_row(const SBTreeRun *run)
+{
+	if (run->lazy)
+	{
+		return run->row;
+	}
+
+	return run_row_at(run, run->pos);
 }
 
 static inline bool
@@ -700,6 +737,7 @@ merge_init_rel(SBTreeMerge *merge, Relation heaprel)
 	merge->typbyval = attr->attbyval;
 	merge->is_segmentby = column->is_segmentby;
 	merge->is_first_orderby = column->orderby_pos == 1;
+	merge->orderby_desc = column->orderby_desc;
 	merge->attno = attno;
 	merge->cattno = column->cattnum;
 	merge->count_cattno = hcinfo->count_cattno;
@@ -1187,6 +1225,231 @@ read_sorted_in_place(const SBTreeMerge *merge, const SBTreeEntry *entry, const A
 }
 
 /*
+ * Check if a row of a lazy run comes at or after the first row that passes
+ * the scan keys, in output order. The rows of the run are in output order,
+ * so this is false for some rows and then true for the rest.
+ */
+static bool
+lazy_row_started(const SBTreeMerge *merge, Datum value)
+{
+	for (int i = 0; i < merge->nrow_keys; i++)
+	{
+		const ScanKey key = &merge->row_keys[i];
+
+		switch (key->sk_strategy)
+		{
+			case BTEqualStrategyNumber:
+			{
+				const int cmp = compare_values(merge, value, key->sk_argument);
+
+				if (merge->asc ? cmp < 0 : cmp > 0)
+				{
+					return false;
+				}
+				break;
+			}
+			case BTGreaterStrategyNumber:
+			case BTGreaterEqualStrategyNumber:
+				/* A lower bound starts the passing rows of ascending output */
+				if (merge->asc && !row_passes_key(merge, i, value))
+				{
+					return false;
+				}
+				break;
+			default:
+				if (!merge->asc && !row_passes_key(merge, i, value))
+				{
+					return false;
+				}
+				break;
+		}
+	}
+
+	return true;
+}
+
+/*
+ * Check if a row of a lazy run comes after the last row that passes the
+ * scan keys, in output order.
+ */
+static bool
+lazy_row_ended(const SBTreeMerge *merge, Datum value)
+{
+	for (int i = 0; i < merge->nrow_keys; i++)
+	{
+		const ScanKey key = &merge->row_keys[i];
+
+		switch (key->sk_strategy)
+		{
+			case BTEqualStrategyNumber:
+			{
+				const int cmp = compare_values(merge, value, key->sk_argument);
+
+				if (merge->asc ? cmp > 0 : cmp < 0)
+				{
+					return true;
+				}
+				break;
+			}
+			case BTGreaterStrategyNumber:
+			case BTGreaterEqualStrategyNumber:
+				/* A lower bound ends the passing rows of descending output */
+				if (!merge->asc && !row_passes_key(merge, i, value))
+				{
+					return true;
+				}
+				break;
+			default:
+				if (merge->asc && !row_passes_key(merge, i, value))
+				{
+					return true;
+				}
+				break;
+		}
+	}
+
+	return false;
+}
+
+/*
+ * Advance a lazy run to its next row, decoding more rows if needed. Returns
+ * false if the run has no more rows that pass the scan keys.
+ */
+static bool
+lazy_run_next(SBTreeMerge *merge, SBTreeRun *run)
+{
+#ifdef USE_ASSERT_CHECKING
+	const Datum prev = run_value(run);
+#endif
+
+	run->row++;
+
+	if (run->row >= run->count)
+	{
+		return false;
+	}
+
+	if (run->row >= run->ndecoded)
+	{
+		run->ndecoded = arrow_column_cache_entry_decode(run->entry, merge->attno, run->row + 1);
+	}
+
+	Assert(run->row < run->ndecoded);
+	Assert(compare_output(merge, prev, false, run_value(run), false) <= 0);
+
+	return !run->check_keys || !lazy_row_ended(merge, run_value(run));
+}
+
+/*
+ * Set up a lazy run on a segment in the arrow slot, if the indexed column is
+ * the first orderby column, the output order is the order of the segment's
+ * rows, and the values have a fixed length and no NULLs. The run starts at
+ * the first row that passes the scan keys, which is found by decoding a chunk
+ * of rows at a time and searching the chunk that has it. Sets the run's
+ * nvalues to zero if no row passes. Returns false if the segment cannot be
+ * read lazily.
+ */
+static bool
+read_lazily(SBTreeMerge *merge, const SBTreeEntry *entry, int count, SBTreeRun *run)
+{
+	if (!merge->is_first_orderby || merge->asc == merge->orderby_desc || !merge->typbyval ||
+		merge->typid == BOOLOID || count == 0)
+	{
+		return false;
+	}
+
+	switch (merge->typlen)
+	{
+#if SIZEOF_DATUM >= 8
+		case 8:
+#endif
+		case 4:
+		case 2:
+		case 1:
+			break;
+		default:
+			return false;
+	}
+
+	/* Equality keys are compared inline, since they start and end the rows */
+	for (int i = 0; i < merge->nrow_keys; i++)
+	{
+		if (merge->row_keys[i].sk_strategy == BTEqualStrategyNumber && !merge->row_key_inline[i])
+		{
+			return false;
+		}
+	}
+
+	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) merge->aslot;
+	ArrowArray **arrays = arrow_column_cache_read_rows(aslot, merge->attno, 1);
+	const ArrowArray *arrow = arrays[AttrNumberGetAttrOffset(merge->attno)];
+
+	/* The NULL count can be unknown until all rows are decoded */
+	if (arrow == NULL || arrow->null_count != 0 || arrow->length != count)
+	{
+		return false;
+	}
+
+	ArrowColumnCacheEntry *cache_entry = arrow_column_cache_get_entry(aslot);
+
+	run->lazy = true;
+	run->buffer = arrow->buffers[1];
+	run->typlen = merge->typlen;
+	run->count = count;
+	run->ndecoded = arrow_column_cache_entry_decode(cache_entry, merge->attno, 1);
+	run->check_keys = merge->nrow_keys > 0 && !entry_rows_all_pass(merge, entry);
+	run->row = 0;
+	run->nvalues = 1;
+
+	if (!run->check_keys)
+	{
+		return true;
+	}
+
+	/* Decode chunks until the last decoded row is a started row */
+	int lo = 0;
+
+	while (!lazy_row_started(merge, run_buffer_value(run, run->ndecoded - 1)))
+	{
+		if (run->ndecoded >= count)
+		{
+			/* No row passes */
+			run->nvalues = 0;
+			return true;
+		}
+
+		lo = run->ndecoded;
+		run->ndecoded = arrow_column_cache_entry_decode(cache_entry, merge->attno, lo + 1);
+	}
+
+	/* Find the first started row in the last chunk */
+	int hi = run->ndecoded - 1;
+
+	while (lo < hi)
+	{
+		const int mid = lo + (hi - lo) / 2;
+
+		if (lazy_row_started(merge, run_buffer_value(run, mid)))
+		{
+			hi = mid;
+		}
+		else
+		{
+			lo = mid + 1;
+		}
+	}
+
+	run->row = lo;
+
+	if (lazy_row_ended(merge, run_buffer_value(run, lo)))
+	{
+		run->nvalues = 0;
+	}
+
+	return true;
+}
+
+/*
  * Open a compressed segment: decompress the indexed column and collect the
  * rows that pass the scan keys, in ascending order.
  */
@@ -1260,6 +1523,10 @@ open_segment(SBTreeMerge *merge, const SBTreeEntry *entry, Snapshot snapshot)
 				}
 			}
 		}
+	}
+	else if (!isnull && read_lazily(merge, entry, count, &direct))
+	{
+		nvalues = direct.nvalues;
 	}
 	else if (!isnull)
 	{
@@ -1370,6 +1637,11 @@ open_segment(SBTreeMerge *merge, const SBTreeEntry *entry, Snapshot snapshot)
 	run->first_row = direct.first_row;
 	run->step = direct.step;
 	run->typlen = direct.typlen;
+	run->lazy = direct.lazy;
+	run->check_keys = direct.check_keys;
+	run->row = direct.row;
+	run->count = direct.count;
+	run->ndecoded = direct.ndecoded;
 	run->mcxt = run_mcxt;
 	run->entry = cache_entry;
 
@@ -1884,7 +2156,7 @@ merge_next_row(SBTreeMerge *merge, Snapshot snapshot, ItemPointer tid, Datum *va
 
 	if (run->compressed)
 	{
-		hypercore_tid_encode(tid, &run->tid, run_row_at(run, run->pos) + 1);
+		hypercore_tid_encode(tid, &run->tid, run_row(run) + 1);
 	}
 	else
 	{
@@ -1901,9 +2173,19 @@ merge_next_row(SBTreeMerge *merge, Snapshot snapshot, ItemPointer tid, Datum *va
 		MemoryContextSwitchTo(oldcxt);
 	}
 
-	run->pos += merge->asc ? 1 : -1;
+	bool exhausted;
 
-	if (run->pos < 0 || run->pos >= run->nvalues)
+	if (run->lazy)
+	{
+		exhausted = !lazy_run_next(merge, run);
+	}
+	else
+	{
+		run->pos += merge->asc ? 1 : -1;
+		exhausted = run->pos < 0 || run->pos >= run->nvalues;
+	}
+
+	if (exhausted)
 	{
 		/* The run is exhausted, so replace it with the last run in the heap */
 		merge->heap[0] = merge->heap[--merge->heap_size];

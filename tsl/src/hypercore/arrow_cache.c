@@ -577,6 +577,40 @@ arrow_column_cache_read(ArrowTupleTableSlot *aslot, AttrNumber attno, uint32 nro
 	return entry->arrow_arrays;
 }
 
+/*
+ * Continue decoding an attribute of a pinned entry until at least its first
+ * nrows rows are decoded, and return the number of decoded rows. The
+ * attribute must have been read through a slot before. Unlike
+ * arrow_column_cache_read_rows(), this needs no slot, so the holder of a pin
+ * can decode more rows after the slot has moved on to another segment.
+ */
+uint32
+arrow_column_cache_entry_decode(ArrowColumnCacheEntry *entry, AttrNumber attno, uint32 nrows)
+{
+	const int16 attoff = AttrNumberGetAttrOffset(attno);
+
+	Assert(entry->pins > 0);
+	Assert(entry->arrow_arrays[attoff] != NULL);
+
+	if (entry->decodings == NULL || entry->decodings[attoff].decoder == NULL)
+	{
+		return entry->arrow_arrays[attoff]->length;
+	}
+
+	ArrowColumnDecoding *decoding = &entry->decodings[attoff];
+
+	arrow_chunked_decoder_decode(decoding->decoder, nrows);
+
+	const uint32 ndecoded = decoding->decoder->n_decoded;
+
+	if (arrow_chunked_decoder_done(decoding->decoder))
+	{
+		release_decoding(decoding);
+	}
+
+	return ndecoded;
+}
+
 ArrowArray **
 arrow_column_cache_read_one(ArrowTupleTableSlot *aslot, AttrNumber attno)
 {

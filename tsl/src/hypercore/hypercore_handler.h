@@ -56,6 +56,8 @@ typedef struct ColumnCompressionSettings
 	bool is_orderby;
 	/* Position of an orderby column in the orderby list, starting from 1 */
 	int16 orderby_pos;
+	/* An orderby column is sorted in descending order */
+	bool orderby_desc;
 	bool is_segmentby;
 	bool is_dropped;
 } ColumnCompressionSettings;
