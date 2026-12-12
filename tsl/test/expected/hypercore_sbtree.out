@@ -395,7 +395,7 @@ EXPLAIN (COSTS OFF)
 SELECT count(*) FROM :ord_chunk WHERE temp <= 3;
 --- QUERY PLAN ---
  Aggregate
-   ->  Index Scan using _hyper_2_2_chunk_ordered_temp_nf_sbtree on _hyper_2_2_chunk
+   ->  Index Only Scan using _hyper_2_2_chunk_ordered_temp_nf_sbtree on _hyper_2_2_chunk
          Index Cond: (temp <= '3'::double precision)
 
 SELECT count(*) FROM :ord_chunk WHERE temp <= 3;
@@ -548,7 +548,9 @@ FROM (VALUES
 -- a row finds the indexed column of its segment decompressed: each
 -- segment is a cache miss when the merge opens it and a hit when its rows
 -- are fetched. Only other columns are decompressed again. Rows from
--- 2025-01-08 on are in compressed segments.
+-- 2025-01-08 on are in compressed segments. Queries on only the indexed
+-- columns are index-only scans, which take the values from the index
+-- tuples and so have no cache hits.
 CREATE FUNCTION cache_stats(q text)
 RETURNS TABLE(hits int, misses int, decompressions int)
 LANGUAGE plpgsql AS $$
@@ -572,7 +574,7 @@ SELECT * FROM cache_stats(format(
   'ORDER BY time LIMIT 100', :'ord_chunk'));
  hits | misses | decompressions 
 ------+--------+----------------
-  100 |      1 |              1
+    0 |      1 |              1
 
 SELECT * FROM cache_stats(format(
   'SELECT time, temp FROM %s WHERE device = 3 AND time >= ''2025-01-10'' '
@@ -586,7 +588,7 @@ SELECT * FROM cache_stats(format(
   'ORDER BY device, time LIMIT 1500', :'ord_chunk'));
  hits | misses | decompressions 
 ------+--------+----------------
- 1500 |      3 |              3
+    0 |      3 |              3
 
 DROP FUNCTION cache_stats;
 -- Open runs pin their cache entries, which are not evicted even when the

@@ -4585,13 +4585,26 @@ convert_index_only_scans(Relation rel, List *pathlist)
 			const int2vector *indkeys = &irel->rd_index->indkey;
 
 			/*
-			 * A zonemap or sparse btree index stores one entry per segment
-			 * (or rowstore row), not one per row, so it cannot satisfy
-			 * index-only scans. Treat it like a segmentby index.
+			 * A zonemap index stores one entry per segment (or rowstore
+			 * row), not one per row, so it cannot satisfy index-only scans.
 			 */
-			if (ts_is_zonemap_am(irel->rd_rel->relam) || ts_is_sbtree_index(irel))
+			if (ts_is_zonemap_am(irel->rd_rel->relam))
 			{
 				path->pathtype = T_IndexScan;
+				relation_close(irel, AccessShareLock);
+				continue;
+			}
+
+			/*
+			 * A sparse btree index also stores one entry per segment, but
+			 * its scan returns one TID per row and, when asked for index
+			 * tuples, forms a tuple with the row's own values (see
+			 * sbtree_merge_next()), so it supports index-only scans.
+			 * Compressed TIDs are never all-visible in the visibility map,
+			 * so compressed rows are always fetched from the table.
+			 */
+			if (ts_is_sbtree_index(irel))
+			{
 				relation_close(irel, AccessShareLock);
 				continue;
 			}

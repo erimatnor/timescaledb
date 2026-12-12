@@ -365,7 +365,9 @@ FROM (VALUES
 -- a row finds the indexed column of its segment decompressed: each
 -- segment is a cache miss when the merge opens it and a hit when its rows
 -- are fetched. Only other columns are decompressed again. Rows from
--- 2025-01-08 on are in compressed segments.
+-- 2025-01-08 on are in compressed segments. Queries on only the indexed
+-- columns are index-only scans, which take the values from the index
+-- tuples and so have no cache hits.
 CREATE FUNCTION cache_stats(q text)
 RETURNS TABLE(hits int, misses int, decompressions int)
 LANGUAGE plpgsql AS $$
