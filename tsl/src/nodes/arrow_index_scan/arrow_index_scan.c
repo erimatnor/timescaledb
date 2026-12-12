@@ -742,29 +742,52 @@ is_arrow_index_scan(const Plan *plan)
 }
 
 /*
- * Cost an ArrowIndexScan path: the index scan cost (from the wrapped index
- * path) plus vectorized processing of the selected batches.
+ * Cost an ArrowIndexScan with the cost model of ArrowScan (see
+ * arrow_scan_cost_info_init()), for the segments and rowstore rows that the
+ * index returns instead of all of them.
+ *
+ * The index quals on segmentby columns select the segments exactly, while
+ * the quals on other columns select the segments whose range of values
+ * overlaps them. Other quals on segmentby columns then filter the fetched
+ * segments before their values are decoded. Every participant of a parallel
+ * scan scans the index, but they divide the segments and rows.
  */
 static void
-cost_arrow_index_scan(ArrowIndexScanPath *aipath, PlannerInfo *root, RelOptInfo *rel)
+cost_arrow_index_scan(ArrowIndexScanPath *aipath, PlannerInfo *root, RelOptInfo *rel,
+					  ArrowScanCostInfo *info)
 {
 	Path *path = &aipath->custom_path.path;
+	List *range_quals = NIL;
+	ListCell *lc;
 
-	/* Rows selected by the index quals */
-	Selectivity sel =
+	/* The other quals on segmentby columns also apply to fetched segments */
+	foreach (lc, aipath->indexquals)
+	{
+		RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
+
+		if (!list_member_ptr(info->segmentby_quals, rinfo))
+		{
+			range_quals = lappend(range_quals, rinfo);
+		}
+	}
+
+	const double fetched_segments =
+		arrow_scan_estimate_segments(root, rel, info, aipath->indexquals);
+	const double segments =
+		Min(arrow_scan_estimate_segments(root,
+										 rel,
+										 info,
+										 list_concat_copy(info->segmentby_quals, range_quals)),
+			fetched_segments);
+	const Selectivity index_sel =
 		clauselist_selectivity(root, aipath->indexquals, rel->relid, JOIN_INNER, NULL);
-	double rows = rel->tuples * sel;
+	const double rowstore_rows = info->rowstore_rows * index_sel;
+	const double entries = fetched_segments + rowstore_rows;
+	const double all_entries = info->num_segments + info->rowstore_rows;
 
 	/*
-	 * Cost: scanning the zonemap's entries plus fetching the matching
-	 * segments and vectorized processing of their rows. There is no per-row
-	 * index fetch cost: rows are processed a batch at a time, so the per-row
-	 * cost is a fraction of the usual.
-	 */
-	/*
-	 * Cost of scanning the index's entries: zonemap indexes are scanned
-	 * sequentially, while the sparse btree is descended (O(log n) in its
-	 * entries, one per batch or rowstore row, as in its own cost estimate).
+	 * Cost of descending the index: zonemap indexes are scanned sequentially,
+	 * while the sparse btree is descended, as in its own cost estimate.
 	 */
 	Cost index_cost;
 
@@ -774,44 +797,35 @@ cost_arrow_index_scan(ArrowIndexScanPath *aipath, PlannerInfo *root, RelOptInfo 
 	}
 	else
 	{
-		double num_entries;
-		double batch_rows;
-
-		sbtree_estimate_entries(root, rel, &num_entries, &batch_rows);
-		index_cost = 2.0 + 0.1 * log(num_entries + 1);
+		index_cost = log(all_entries + 1.0) * cpu_operator_cost * 50.0;
 	}
 
+	/* The entries returned and the segments fetched but filtered out */
+	Cost cpu_run_cost = entries * cpu_index_tuple_cost +
+						(fetched_segments - segments) * ARROW_SCAN_SEGMENT_COST +
+						arrow_scan_segments_cost(info, segments, rowstore_rows);
+
 	/*
-	 * In a parallel scan, every participant scans the index, but the
-	 * participants divide the segments and rows between them.
+	 * The pages of the relation that hold the entries. The values of the
+	 * segments are mostly stored out of line, and decoding them is part of
+	 * the cost per segment.
 	 */
-	double divisor = 1.0;
+	const Cost disk_run_cost =
+		seq_page_cost * rel->pages * (all_entries > 0 ? Min(entries / all_entries, 1.0) : 1.0);
+
+	path->rows = rel->rows;
+	cpu_run_cost += path->pathtarget->cost.per_tuple * path->rows;
 
 	if (path->parallel_workers > 0)
 	{
-		divisor = path->parallel_workers;
+		const double divisor = arrow_scan_parallel_divisor(path);
 
-		if (parallel_leader_participation)
-		{
-			const double leader_contribution = 1.0 - (0.3 * path->parallel_workers);
-
-			if (leader_contribution > 0)
-			{
-				divisor += leader_contribution;
-			}
-		}
+		cpu_run_cost /= divisor;
+		path->rows = clamp_row_est(path->rows / divisor);
 	}
 
-	path->startup_cost = 0;
-	path->total_cost =
-		index_cost + ((rows * cpu_tuple_cost * 0.1) + (rows / 500.0) * 2.0) / divisor;
-
-	/*
-	 * The cost is for the rows the index selects, but the output is
-	 * further reduced by the segment filter and the other quals.
-	 */
-	path->rows = path->param_info ? rows : clamp_row_est(Min(rows, rel->rows));
-	path->rows = clamp_row_est(path->rows / divisor);
+	path->startup_cost = index_cost + path->pathtarget->cost.startup;
+	path->total_cost = path->startup_cost + cpu_run_cost + disk_run_cost;
 }
 
 /*
@@ -959,8 +973,8 @@ is_exact_prefix_qual(RelOptInfo *rel, IndexOptInfo *index, Expr *clause)
 }
 
 static Path *
-arrow_index_scan_path_create(PlannerInfo *root, RelOptInfo *rel, IndexOptInfo *index,
-							 List *indexquals, int parallel_workers)
+arrow_index_scan_path_create(PlannerInfo *root, RelOptInfo *rel, ArrowScanCostInfo *info,
+							 IndexOptInfo *index, List *indexquals, int parallel_workers)
 {
 	ArrowIndexScanPath *aipath =
 		(ArrowIndexScanPath *) newNode(sizeof(ArrowIndexScanPath), T_CustomPath);
@@ -995,7 +1009,7 @@ arrow_index_scan_path_create(PlannerInfo *root, RelOptInfo *rel, IndexOptInfo *i
 		}
 	}
 
-	cost_arrow_index_scan(aipath, root, rel);
+	cost_arrow_index_scan(aipath, root, rel, info);
 
 	return cpath;
 }
@@ -1045,7 +1059,8 @@ match_restrictions(RelOptInfo *rel, IndexOptInfo *index, int ncolumns)
  * as a regular index scan on the index must.
  */
 static void
-add_prefix_ordered_paths(PlannerInfo *root, RelOptInfo *rel, IndexOptInfo *index)
+add_prefix_ordered_paths(PlannerInfo *root, RelOptInfo *rel, ArrowScanCostInfo *info,
+						 IndexOptInfo *index)
 {
 	const int nprefix = index->nkeycolumns - 2;
 	IndexOptInfo prefix_index = *index;
@@ -1086,8 +1101,8 @@ add_prefix_ordered_paths(PlannerInfo *root, RelOptInfo *rel, IndexOptInfo *index
 			continue;
 		}
 
-		ArrowIndexScanPath *aipath =
-			(ArrowIndexScanPath *) arrow_index_scan_path_create(root, rel, index, indexquals, 0);
+		ArrowIndexScanPath *aipath = (ArrowIndexScanPath *)
+			arrow_index_scan_path_create(root, rel, info, index, indexquals, 0);
 
 		aipath->indexdir = dirs[i];
 		aipath->custom_path.path.pathkeys = pathkeys;
@@ -1096,25 +1111,19 @@ add_prefix_ordered_paths(PlannerInfo *root, RelOptInfo *rel, IndexOptInfo *index
 }
 
 /*
- * Add a path that sorts an unordered scan of the segments that match the
- * quals on the prefix columns of a sparse btree.
+ * Add an unordered path that scans the segments that match the quals on the
+ * prefix columns of a sparse btree, and a path that sorts it.
  *
  * For example, with a sparse btree on (device, time), a query with "device
- * = 5" and an ORDER BY on another column reads only the segments of the
- * device, and each chunk sorts its rows under a MergeAppend (see
+ * = 5" reads only the segments of the device. With an ORDER BY on another
+ * column, each chunk can then sort its rows under a MergeAppend (see
  * arrow_scan_sort_pathkeys()).
  */
 static void
-add_prefix_sorted_path(PlannerInfo *root, RelOptInfo *rel, IndexOptInfo *index)
+add_prefix_unordered_paths(PlannerInfo *root, RelOptInfo *rel, ArrowScanCostInfo *info,
+						   IndexOptInfo *index)
 {
 	const int nprefix = index->nkeycolumns - 2;
-	List *sort_pathkeys = arrow_scan_sort_pathkeys(root, rel);
-
-	if (sort_pathkeys == NIL)
-	{
-		return;
-	}
-
 	List *indexquals = match_restrictions(rel, index, nprefix);
 
 	/* Without quals on the prefix, the path would read all segments */
@@ -1123,10 +1132,22 @@ add_prefix_sorted_path(PlannerInfo *root, RelOptInfo *rel, IndexOptInfo *index)
 		return;
 	}
 
-	arrow_scan_add_sorted_path(root,
-							   rel,
-							   arrow_index_scan_path_create(root, rel, index, indexquals, 0),
-							   sort_pathkeys);
+	add_path(rel, arrow_index_scan_path_create(root, rel, info, index, indexquals, 0));
+
+	List *sort_pathkeys = arrow_scan_sort_pathkeys(root, rel);
+
+	if (sort_pathkeys != NIL)
+	{
+		arrow_scan_add_sorted_path(root,
+								   rel,
+								   arrow_index_scan_path_create(root,
+																rel,
+																info,
+																index,
+																indexquals,
+																0),
+								   sort_pathkeys);
+	}
 }
 
 /*
@@ -1138,6 +1159,8 @@ void
 arrow_index_scan_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Hypertable *ht)
 {
 	ListCell *lc;
+	ArrowScanCostInfo info;
+	bool have_info = false;
 
 	foreach (lc, rel->indexlist)
 	{
@@ -1155,6 +1178,12 @@ arrow_index_scan_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Hypertable
 			continue;
 		}
 
+		if (!have_info)
+		{
+			arrow_scan_cost_info_init(root, rel, &info);
+			have_info = true;
+		}
+
 		/*
 		 * Segment mode prunes segments on the value column only for a sparse
 		 * btree on a single column. An index with leading segmentby columns
@@ -1162,8 +1191,8 @@ arrow_index_scan_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Hypertable
 		 */
 		if (ts_is_sbtree_am(ts_get_rel_am(index->indexoid)) && index->nkeycolumns > 2)
 		{
-			add_prefix_ordered_paths(root, rel, index);
-			add_prefix_sorted_path(root, rel, index);
+			add_prefix_ordered_paths(root, rel, &info, index);
+			add_prefix_unordered_paths(root, rel, &info, index);
 			continue;
 		}
 
@@ -1175,7 +1204,7 @@ arrow_index_scan_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Hypertable
 			continue;
 		}
 
-		add_path(rel, arrow_index_scan_path_create(root, rel, index, indexquals, 0));
+		add_path(rel, arrow_index_scan_path_create(root, rel, &info, index, indexquals, 0));
 
 		List *sort_pathkeys = arrow_scan_sort_pathkeys(root, rel);
 
@@ -1185,6 +1214,7 @@ arrow_index_scan_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Hypertable
 									   rel,
 									   arrow_index_scan_path_create(root,
 																	rel,
+																	&info,
 																	index,
 																	indexquals,
 																	0),
@@ -1200,6 +1230,7 @@ arrow_index_scan_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Hypertable
 				add_partial_path(rel,
 								 arrow_index_scan_path_create(root,
 															  rel,
+															  &info,
 															  index,
 															  indexquals,
 															  parallel_workers));

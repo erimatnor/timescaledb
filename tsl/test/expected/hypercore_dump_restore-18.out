@@ -52,10 +52,13 @@ explain (costs off)
 select * from hyperdump where device = 2 and time < '2022-06-03';
 --- QUERY PLAN ---
  Append
-   ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
-         Scankey: (device = 2)
-   ->  Index Scan using _hyper_1_2_chunk_time_device_idx on _hyper_1_2_chunk
-         Index Cond: ((device = 2) AND ("time" < 'Fri Jun 03 00:00:00 2022 PDT'::timestamp with time zone))
+   ->  Custom Scan (ArrowIndexScan) on _hyper_1_1_chunk
+         Index: _hyper_1_1_chunk_time_device_idx
+         Pruning Cond: (device = 2)
+   ->  Custom Scan (ArrowIndexScan) on _hyper_1_2_chunk
+         Index: _hyper_1_2_chunk_time_device_idx
+         Pruning Cond: (device = 2)
+         Vectorized Filter: ("time" < 'Fri Jun 03 00:00:00 2022 PDT'::timestamp with time zone)
 
 \set ON_ERROR_STOP 0
 -- Test unsupported GUC values
@@ -192,10 +195,13 @@ explain (costs off)
 select * from hyperdump where device = 2 and time < '2022-06-03';
 --- QUERY PLAN ---
  Append
-   ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
-         Scankey: (device = 2)
-   ->  Index Scan using _hyper_1_2_chunk_time_device_idx on _hyper_1_2_chunk
-         Index Cond: ((device = 2) AND ("time" < 'Fri Jun 03 00:00:00 2022 PDT'::timestamp with time zone))
+   ->  Custom Scan (ArrowIndexScan) on _hyper_1_1_chunk
+         Index: _hyper_1_1_chunk_time_device_idx
+         Pruning Cond: (device = 2)
+   ->  Custom Scan (ArrowIndexScan) on _hyper_1_2_chunk
+         Index: _hyper_1_2_chunk_time_device_idx
+         Pruning Cond: (device = 2)
+         Vectorized Filter: ("time" < 'Fri Jun 03 00:00:00 2022 PDT'::timestamp with time zone)
 
 ---
 -- Create an "uncompressed" dump where _all_ data is dumped via the

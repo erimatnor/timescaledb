@@ -26,13 +26,16 @@
 #include <optimizer/cost.h>
 #include <optimizer/optimizer.h>
 #include <optimizer/paths.h>
+#include <parser/parsetree.h>
 #include <utils/lsyscache.h>
+#include <utils/rel.h>
 #include <utils/typcache.h>
 
 #include "arrow_scan_common.h"
 #include "guc.h"
 #include "hypercore/arrow_tts.h"
 #include "hypercore/hypercore_handler.h"
+#include "hypercore/scan_cost.h"
 #include "hypercore/vector_quals.h"
 #include "nodes/columnar_scan/vector_quals.h"
 
@@ -184,6 +187,12 @@ process_opexpr(QualProcessState *qpi, OpExpr *opexpr)
 	}
 
 	if (!OidIsValid(opno) || !op_strict(opno))
+	{
+		return true;
+	}
+
+	/* A system column, such as ctid, has no compression settings */
+	if (!AttrNumberIsForUserDefinedAttr(relvar->varattno))
 	{
 		return true;
 	}
@@ -694,4 +703,209 @@ arrow_scan_exec_quals(ArrowScanQualState *aqstate, ScanState *ss, ArrowScanFetch
 
 		ResetExprContext(econtext);
 	}
+}
+
+/* ------------------------------------------------------------------------
+ * Shared cost model
+ * ------------------------------------------------------------------------
+ */
+
+/*
+ * Cost of decoding a value of a column for a vectorized filter. Decoding and
+ * filtering the values of a segment in bulk is a fraction of the cost of
+ * returning a row.
+ */
+#define ARROW_SCAN_DECODE_COST (0.5 * cpu_operator_cost)
+
+/*
+ * Cost of returning a row of a segment. Without filters on the rows, the
+ * scans project the rows directly from the decoded values, which is cheaper
+ * than returning them through the qual loop.
+ */
+#define ARROW_SCAN_ROW_COST (cpu_tuple_cost)
+#define ARROW_SCAN_UNFILTERED_ROW_COST (0.85 * cpu_tuple_cost)
+
+/*
+ * Collect the estimates for the cost of scanning the compressed segments and
+ * rowstore rows of a Hypercore TAM relation.
+ *
+ * The restrictions are classified as in the plans: quals on segmentby columns
+ * filter whole segments, quals that become scan keys on the min and max of a
+ * column skip whole segments, vectorized quals decode the values of their
+ * columns and filter them in bulk, and the remaining quals are evaluated per
+ * row.
+ */
+void
+arrow_scan_cost_info_init(PlannerInfo *root, RelOptInfo *rel, ArrowScanCostInfo *info)
+{
+	RangeTblEntry *rte = planner_rt_fetch(rel->relid, root);
+	Relation relation = RelationIdGetRelation(rte->relid);
+	HypercoreInfo *hcinfo = RelationGetHypercoreInfo(relation);
+	const VectorQualInfo vqinfo = {
+		.rti = rel->relid,
+		.maxattno = hcinfo->num_columns,
+		.vector_attrs = arrow_scan_build_vector_attrs(hcinfo->columns, hcinfo->num_columns),
+	};
+	double compressed_tuples;
+	double noncompressed_tuples;
+	List *vectorized_quals = NIL;
+	List *row_quals = NIL;
+	List *quals = NIL;
+	Bitmapset *filter_attnos = NULL;
+	ListCell *lc;
+	QualCost qcost;
+
+	memset(info, 0, sizeof(*info));
+	hypercore_estimate_tuple_counts(relation, &compressed_tuples, &noncompressed_tuples);
+
+	const double tuples = Max(rel->tuples, 1.0);
+
+	info->num_segments = compressed_tuples;
+	info->rowstore_rows = Min(noncompressed_tuples, tuples);
+	info->segment_rows =
+		compressed_tuples > 0 ? Max((tuples - info->rowstore_rows) / compressed_tuples, 1.0) : 0;
+
+	foreach (lc, rel->baserestrictinfo)
+	{
+		RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
+
+		if (rinfo->pseudoconstant)
+		{
+			continue;
+		}
+
+		quals = lappend(quals, rinfo);
+
+		if (hypercore_is_segmentby_clause(hcinfo, rel->relid, (Node *) rinfo->clause))
+		{
+			info->segmentby_quals = lappend(info->segmentby_quals, rinfo);
+
+			if (ts_guc_enable_hypercore_scankey_pushdown)
+			{
+				QualProcessState qpi = { .rel = relation, .relid = rel->relid };
+
+				(void) process_scan_key_quals(&qpi, list_make1(rinfo->clause));
+				info->num_scankeys += list_length(qpi.scankey_quals);
+			}
+
+			continue;
+		}
+
+		if (ts_guc_enable_hypercore_scankey_pushdown)
+		{
+			QualProcessState qpi = { .rel = relation, .relid = rel->relid };
+
+			(void) process_scan_key_quals(&qpi, list_make1(rinfo->clause));
+
+			if (qpi.scankey_quals != NIL)
+			{
+				info->minmax_quals = lappend(info->minmax_quals, rinfo);
+				info->num_scankeys++;
+			}
+		}
+
+		if (vector_qual_make((Node *) rinfo->clause, &vqinfo) != NULL)
+		{
+			vectorized_quals = lappend(vectorized_quals, rinfo);
+			pull_varattnos((Node *) rinfo->clause, rel->relid, &filter_attnos);
+		}
+		else
+		{
+			row_quals = lappend(row_quals, rinfo);
+		}
+	}
+
+	info->num_filter_columns = bms_num_members(filter_attnos);
+	info->has_row_filters = vectorized_quals != NIL || row_quals != NIL;
+	RelationClose(relation);
+
+	const double compressed_rows = info->num_segments * info->segment_rows;
+	const Selectivity filtered_sel =
+		clauselist_selectivity(root,
+							   list_concat_copy(info->segmentby_quals, vectorized_quals),
+							   rel->relid,
+							   JOIN_INNER,
+							   NULL);
+	const Selectivity output_sel =
+		clauselist_selectivity(root, quals, rel->relid, JOIN_INNER, NULL);
+
+	info->filtered_rows = compressed_rows * filtered_sel;
+	info->output_rows = Min(compressed_rows * output_sel, info->filtered_rows);
+
+	cost_qual_eval(&qcost, info->segmentby_quals, root);
+	info->segment_qual_cost = qcost.per_tuple;
+	cost_qual_eval(&qcost, row_quals, root);
+	info->row_qual_cost = qcost.per_tuple;
+	cost_qual_eval(&qcost, quals, root);
+	info->qual_cost = qcost.per_tuple;
+}
+
+/*
+ * Estimate the number of segments that pass the given quals (see
+ * hypercore_estimate_segments()). The estimate of the segmentby groups is
+ * kept in the info, since several paths need it.
+ */
+double
+arrow_scan_estimate_segments(PlannerInfo *root, RelOptInfo *rel, ArrowScanCostInfo *info,
+							 List *quals)
+{
+	RangeTblEntry *rte = planner_rt_fetch(rel->relid, root);
+	Relation relation = RelationIdGetRelation(rte->relid);
+	const double segments = hypercore_estimate_segments(root,
+														rel,
+														relation,
+														info->num_segments,
+														info->segment_rows,
+														&info->num_groups,
+														quals);
+
+	RelationClose(relation);
+	return segments;
+}
+
+/*
+ * CPU cost of processing the given number of segments and rowstore rows:
+ * reading the segments, decoding the columns of the vectorized filters,
+ * evaluating the other quals on the rows that pass, and returning the rows.
+ */
+Cost
+arrow_scan_segments_cost(const ArrowScanCostInfo *info, double segments, double rowstore_rows)
+{
+	const double segment_rows = segments * info->segment_rows;
+	const double filtered_rows = Min(segment_rows, info->filtered_rows);
+	const double output_rows = Min(filtered_rows, info->output_rows);
+
+	return segments * (ARROW_SCAN_SEGMENT_COST + info->segment_qual_cost) +
+		   segment_rows * info->num_filter_columns * ARROW_SCAN_DECODE_COST +
+		   filtered_rows * info->row_qual_cost +
+		   output_rows *
+			   (info->has_row_filters ? ARROW_SCAN_ROW_COST : ARROW_SCAN_UNFILTERED_ROW_COST) +
+		   rowstore_rows * (cpu_tuple_cost + info->qual_cost);
+}
+
+/*
+ * The share of the work of a parallel scan done by each participant, as in
+ * PostgreSQL's get_parallel_divisor().
+ */
+double
+arrow_scan_parallel_divisor(const Path *path)
+{
+	double divisor = path->parallel_workers;
+
+	if (divisor <= 0)
+	{
+		return 1.0;
+	}
+
+	if (parallel_leader_participation)
+	{
+		const double leader_contribution = 1.0 - (0.3 * path->parallel_workers);
+
+		if (leader_contribution > 0)
+		{
+			divisor += leader_contribution;
+		}
+	}
+
+	return divisor;
 }

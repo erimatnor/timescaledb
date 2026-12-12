@@ -409,35 +409,24 @@ $$, 'readings'));
                           explain_anonymize                           
 ----------------------------------------------------------------------
  Limit
-   ->  Merge Append
+   ->  Sort
          Sort Key: readings.humidity DESC
-         ->  Sort
-               Sort Key: _hyper_I_N_chunk.humidity DESC
+         ->  Append
                ->  Custom Scan (ArrowIndexScan) on _hyper_I_N_chunk
                      Index: _hyper_I_N_chunk_readings_device_time_idx
                      Pruning Cond: (device = 3)
-         ->  Sort
-               Sort Key: _hyper_I_N_chunk.humidity DESC
                ->  Custom Scan (ArrowIndexScan) on _hyper_I_N_chunk
                      Index: _hyper_I_N_chunk_readings_device_time_idx
                      Pruning Cond: (device = 3)
-         ->  Sort
-               Sort Key: _hyper_I_N_chunk.humidity DESC
                ->  Custom Scan (ArrowIndexScan) on _hyper_I_N_chunk
                      Index: _hyper_I_N_chunk_readings_device_time_idx
                      Pruning Cond: (device = 3)
-         ->  Sort
-               Sort Key: _hyper_I_N_chunk.humidity DESC
                ->  Custom Scan (ArrowIndexScan) on _hyper_I_N_chunk
                      Index: _hyper_I_N_chunk_readings_device_time_idx
                      Pruning Cond: (device = 3)
-         ->  Sort
-               Sort Key: _hyper_I_N_chunk.humidity DESC
                ->  Custom Scan (ArrowIndexScan) on _hyper_I_N_chunk
                      Index: _hyper_I_N_chunk_readings_device_time_idx
                      Pruning Cond: (device = 3)
-         ->  Sort
-               Sort Key: _hyper_I_N_chunk.humidity DESC
                ->  Custom Scan (ArrowIndexScan) on _hyper_I_N_chunk
                      Index: _hyper_I_N_chunk_readings_device_time_idx
                      Pruning Cond: (device = 3)
@@ -473,35 +462,24 @@ $$, 'readings'));
                           explain_anonymize                           
 ----------------------------------------------------------------------
  Limit
-   ->  Merge Append
+   ->  Sort
          Sort Key: readings.humidity DESC
-         ->  Sort
-               Sort Key: _hyper_I_N_chunk.humidity DESC
+         ->  Append
                ->  Custom Scan (ArrowIndexScan) on _hyper_I_N_chunk
                      Index: _hyper_I_N_chunk_readings_device_time_idx
                      Pruning Cond: (device = 3)
-         ->  Sort
-               Sort Key: _hyper_I_N_chunk.humidity DESC
                ->  Custom Scan (ArrowIndexScan) on _hyper_I_N_chunk
                      Index: _hyper_I_N_chunk_readings_device_time_idx
                      Pruning Cond: (device = 3)
-         ->  Sort
-               Sort Key: _hyper_I_N_chunk.humidity DESC
                ->  Custom Scan (ArrowIndexScan) on _hyper_I_N_chunk
                      Index: _hyper_I_N_chunk_readings_device_time_idx
                      Pruning Cond: (device = 3)
-         ->  Sort
-               Sort Key: _hyper_I_N_chunk.humidity DESC
                ->  Custom Scan (ArrowIndexScan) on _hyper_I_N_chunk
                      Index: _hyper_I_N_chunk_readings_device_time_idx
                      Pruning Cond: (device = 3)
-         ->  Sort
-               Sort Key: _hyper_I_N_chunk.humidity DESC
                ->  Custom Scan (ArrowIndexScan) on _hyper_I_N_chunk
                      Index: _hyper_I_N_chunk_readings_device_time_idx
                      Pruning Cond: (device = 3)
-         ->  Sort
-               Sort Key: _hyper_I_N_chunk.humidity DESC
                ->  Custom Scan (ArrowIndexScan) on _hyper_I_N_chunk
                      Index: _hyper_I_N_chunk_readings_device_time_idx
                      Pruning Cond: (device = 3)
@@ -530,40 +508,30 @@ prepare device_humidity(int) as
 explain (costs off) execute device_humidity(3);
 --- QUERY PLAN ---
  Limit
-   ->  Merge Append
+   ->  Sort
          Sort Key: readings.humidity DESC
-         ->  Sort
-               Sort Key: _hyper_1_1_chunk.humidity DESC
+         ->  Custom Scan (ChunkAppend) on readings
+               Chunks excluded during startup: 0
                ->  Custom Scan (ArrowIndexScan) on _hyper_1_1_chunk
                      Index: _hyper_1_1_chunk_readings_device_time_idx
                      Pruning Cond: (device = $1)
                      Segment Filter: (device = $1)
-         ->  Sort
-               Sort Key: _hyper_1_2_chunk.humidity DESC
                ->  Custom Scan (ArrowIndexScan) on _hyper_1_2_chunk
                      Index: _hyper_1_2_chunk_readings_device_time_idx
                      Pruning Cond: (device = $1)
                      Segment Filter: (device = $1)
-         ->  Sort
-               Sort Key: _hyper_1_3_chunk.humidity DESC
                ->  Custom Scan (ArrowIndexScan) on _hyper_1_3_chunk
                      Index: _hyper_1_3_chunk_readings_device_time_idx
                      Pruning Cond: (device = $1)
                      Segment Filter: (device = $1)
-         ->  Sort
-               Sort Key: _hyper_1_4_chunk.humidity DESC
                ->  Custom Scan (ArrowIndexScan) on _hyper_1_4_chunk
                      Index: _hyper_1_4_chunk_readings_device_time_idx
                      Pruning Cond: (device = $1)
                      Segment Filter: (device = $1)
-         ->  Sort
-               Sort Key: _hyper_1_5_chunk.humidity DESC
                ->  Custom Scan (ArrowIndexScan) on _hyper_1_5_chunk
                      Index: _hyper_1_5_chunk_readings_device_time_idx
                      Pruning Cond: (device = $1)
                      Segment Filter: (device = $1)
-         ->  Sort
-               Sort Key: _hyper_1_6_chunk.humidity DESC
                ->  Custom Scan (ArrowIndexScan) on _hyper_1_6_chunk
                      Index: _hyper_1_6_chunk_readings_device_time_idx
                      Pruning Cond: (device = $1)

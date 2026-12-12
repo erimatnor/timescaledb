@@ -10,6 +10,7 @@
 #include <nodes/bitmapset.h>
 #include <nodes/extensible.h>
 
+#include "arrow_scan_common.h"
 #include "hypertable.h"
 
 typedef struct ArrowScanPath
@@ -18,7 +19,8 @@ typedef struct ArrowScanPath
 } ArrowScanPath;
 
 extern ArrowScanPath *arrow_scan_path_create(PlannerInfo *root, RelOptInfo *rel,
-											 Relids required_outer, int parallel_workers);
+											 ArrowScanCostInfo *info, Relids required_outer,
+											 int parallel_workers);
 extern void arrow_scan_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Hypertable *ht);
 extern List *arrow_scan_sort_pathkeys(PlannerInfo *root, RelOptInfo *rel);
 extern void arrow_scan_add_sorted_path(PlannerInfo *root, RelOptInfo *rel, Path *subpath,

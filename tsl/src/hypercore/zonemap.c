@@ -45,6 +45,7 @@
 #include <access/htup_details.h>
 #include <access/nbtree.h>
 #include <access/relscan.h>
+#include <access/table.h>
 #include <access/tableam.h>
 #include <catalog/pg_type.h>
 #include <commands/defrem.h>
@@ -53,6 +54,7 @@
 #include <optimizer/cost.h>
 #include <optimizer/optimizer.h>
 #include <optimizer/pathnode.h>
+#include <parser/parsetree.h>
 #include <storage/bufmgr.h>
 #include <storage/itemptr.h>
 #include <storage/lockdefs.h>
@@ -70,6 +72,8 @@
 #include "compression/arrow_c_data_interface.h"
 #include "hypercore/arrow_tts.h"
 #include "hypercore/hypercore_handler.h"
+#include "hypercore/sbtree.h"
+#include "hypercore/scan_cost.h"
 #include "hypercore/zonemap.h"
 #include "hypertable.h"
 #include "nodes/columnar_scan/vector_predicates.h"
@@ -1736,23 +1740,49 @@ zonemap_costestimate(struct PlannerInfo *root, struct IndexPath *path, double lo
 	 * Selectivity: the zonemap returns the segments (and rowstore rows)
 	 * whose value ranges overlap the quals. The regular clause selectivity
 	 * is a reasonable approximation of the fraction of the table covered by
-	 * matching segments: segments are big, so the estimate skews
-	 * conservative (more segments overlap a range than the row selectivity
-	 * would suggest), which is the right direction for a pruning index.
+	 * matching segments; the candidate segments are estimated below.
 	 */
+	List *rinfos = NIL;
+	ListCell *lc;
+
+	foreach (lc, path->indexclauses)
 	{
-		List *rinfos = NIL;
-		ListCell *lc;
-
-		foreach (lc, path->indexclauses)
-		{
-			IndexClause *iclause = lfirst_node(IndexClause, lc);
-			rinfos = lappend(rinfos, iclause->rinfo);
-		}
-
-		*indexSelectivity =
-			clauselist_selectivity(root, rinfos, path->path.parent->relid, JOIN_INNER, NULL);
+		IndexClause *iclause = lfirst_node(IndexClause, lc);
+		rinfos = lappend(rinfos, iclause->rinfo);
 	}
+
+	*indexSelectivity =
+		clauselist_selectivity(root, rinfos, path->path.parent->relid, JOIN_INNER, NULL);
+
+	/*
+	 * The scan returns all rows of the candidate segments one at a time
+	 * through the TAM's index fetch, which rechecks the quals on them.
+	 */
+	double num_entries;
+	double batch_rows;
+
+	sbtree_estimate_entries(root, path->path.parent, &num_entries, &batch_rows);
+
+	double num_segments = Max(num_entries * *indexSelectivity, 1.0);
+
+	if (batch_rows > 1.0)
+	{
+		RelOptInfo *rel = path->path.parent;
+		RangeTblEntry *rte = planner_rt_fetch(rel->relid, root);
+		Relation heaprel = table_open(rte->relid, NoLock);
+		double num_groups = 0;
+
+		num_segments = hypercore_estimate_segments(root,
+												   rel,
+												   heaprel,
+												   num_entries,
+												   batch_rows,
+												   &num_groups,
+												   rinfos);
+		table_close(heaprel, NoLock);
+	}
+
+	*indexTotalCost += num_segments * (SBTREE_SEGMENT_COST + batch_rows * SBTREE_ROW_COST);
 }
 
 /* ------------------------------------------------------------------------

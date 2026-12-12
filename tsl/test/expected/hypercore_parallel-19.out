@@ -480,21 +480,20 @@ $$, :'hypertable', :'range_start', :'range_end'));
          Workers Planned: 2
          ->  Parallel Append
                ->  Custom Scan (VectorAgg)
-                     ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
-               ->  Custom Scan (VectorAgg)
-                     ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
-               ->  Custom Scan (VectorAgg)
-                     ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
-               ->  Custom Scan (VectorAgg)
                      ->  Parallel Custom Scan (ArrowIndexScan) on _hyper_I_N_chunk
                            Index: _hyper_I_N_chunk_hypertable_created_at_sbt
                            Pruning Cond: ((created_at >= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone) AND (created_at <= 'Thu Jun 30 00:00:00 2022 PDT'::timestamp with time zone))
                            Vectorized Filter: ((created_at >= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone) AND (created_at <= 'Thu Jun 30 00:00:00 2022 PDT'::timestamp with time zone))
                ->  Custom Scan (VectorAgg)
-                     ->  Parallel Custom Scan (ArrowIndexScan) on _hyper_I_N_chunk
-                           Index: _hyper_I_N_chunk_hypertable_created_at_sbt
-                           Pruning Cond: ((created_at >= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone) AND (created_at <= 'Thu Jun 30 00:00:00 2022 PDT'::timestamp with time zone))
+                     ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
+                           Scankey: ((created_at >= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone) AND (created_at <= 'Thu Jun 30 00:00:00 2022 PDT'::timestamp with time zone))
                            Vectorized Filter: ((created_at >= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone) AND (created_at <= 'Thu Jun 30 00:00:00 2022 PDT'::timestamp with time zone))
+               ->  Custom Scan (VectorAgg)
+                     ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
+               ->  Custom Scan (VectorAgg)
+                     ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
+               ->  Custom Scan (VectorAgg)
+                     ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
 
 select device_id, count(*), round(sum(temp)::numeric, 6) as sum into index_parallel from :hypertable
 where created_at between :'range_start' and :'range_end' group by device_id;

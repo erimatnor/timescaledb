@@ -14,7 +14,9 @@ CREATE TABLE readings(
        temp float
 );
 
-SELECT create_hypertable('readings', 'time', chunk_time_interval => interval '7 days');
+-- No default index on time, so that the zonemap index on time is used
+SELECT create_hypertable('readings', 'time', chunk_time_interval => interval '7 days',
+                         create_default_indexes => false);
 
 -- Insert ordered data so each compressed segment covers a narrow time range
 INSERT INTO readings

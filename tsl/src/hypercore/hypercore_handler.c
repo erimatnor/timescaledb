@@ -4187,6 +4187,23 @@ hypercore_estimate_tuple_counts(Relation rel, double *compressed_tuples,
 	double callvisfrac;
 
 	estimate_rel_size(crel, NULL, &cpages, compressed_tuples, &callvisfrac);
+
+	/*
+	 * A relation that was never vacuumed or analyzed is assumed to have at
+	 * least ten pages, since it might grow before the plan runs. The
+	 * compressed relation only grows with the Hypercore relation, whose own
+	 * estimate covers that, so scale the estimate to its actual pages.
+	 */
+	if (crel->rd_rel->relpages == 0 && cpages > 0)
+	{
+		const BlockNumber actual_pages = RelationGetNumberOfBlocks(crel);
+
+		if (actual_pages < cpages)
+		{
+			*compressed_tuples = rint(*compressed_tuples * actual_pages / cpages);
+		}
+	}
+
 	table_close(crel, AccessShareLock);
 
 	BlockNumber nblocks = relation_number_of_disk_blocks(rel);

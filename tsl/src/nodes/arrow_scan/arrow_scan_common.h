@@ -12,6 +12,7 @@
 #include <nodes/extensible.h>
 #include <nodes/parsenodes.h>
 #include <nodes/pathnodes.h>
+#include <optimizer/cost.h>
 
 #include "hypercore/arrow_tts.h"
 #include "hypercore/hypercore_handler.h"
@@ -102,6 +103,54 @@ extern bool *arrow_scan_build_vector_attrs(const ColumnCompressionSettings *colu
 
 /* Exec-time qual application and projection */
 extern int arrow_scan_parallel_workers(const RelOptInfo *rel);
+
+/*
+ * Planner estimates for the costs of the scans of a Hypercore TAM relation,
+ * which read compressed segments and rowstore rows (see
+ * arrow_scan_cost_info_init()).
+ */
+typedef struct ArrowScanCostInfo
+{
+	double num_segments;  /* Compressed segments */
+	double segment_rows;  /* Average rows per segment */
+	double rowstore_rows; /* Rows in the rowstore */
+	double num_groups;	  /* Segmentby groups, or 0 until estimated */
+
+	/* Restrictions on segmentby columns only, which filter whole segments */
+	List *segmentby_quals;
+
+	/*
+	 * Restrictions that ArrowScan turns into scan keys on the min and max of
+	 * a column, which also filter whole segments
+	 */
+	List *minmax_quals;
+	int num_scankeys; /* All quals that ArrowScan turns into scan keys */
+
+	/* Columns that the vectorized filters decode, excluding segmentby columns */
+	int num_filter_columns;
+	bool has_row_filters; /* Vectorized or other quals filter the rows */
+
+	/* Compressed rows that pass the segment and vectorized filters, and all quals */
+	double filtered_rows;
+	double output_rows;
+
+	Cost segment_qual_cost; /* Segmentby quals, per segment */
+	Cost row_qual_cost;		/* Non-vectorized quals, per row of the vectorized filters */
+	Cost qual_cost;			/* All quals, per rowstore row */
+} ArrowScanCostInfo;
+
+extern void arrow_scan_cost_info_init(PlannerInfo *root, RelOptInfo *rel, ArrowScanCostInfo *info);
+extern double arrow_scan_estimate_segments(PlannerInfo *root, RelOptInfo *rel,
+										   ArrowScanCostInfo *info, List *quals);
+extern Cost arrow_scan_segments_cost(const ArrowScanCostInfo *info, double segments,
+									 double rowstore_rows);
+extern double arrow_scan_parallel_divisor(const Path *path);
+
+/*
+ * Cost of reading a segment: fetching its compressed tuple, detoasting its
+ * columns and setting up their decoders.
+ */
+#define ARROW_SCAN_SEGMENT_COST (8.0 * cpu_tuple_cost)
 extern bool ExecSegmentbyQual(ExprState *qual, ExprContext *econtext);
 extern void create_simple_projection_state_if_possible(SimpleProjInfo *sprojinfo, ScanState *ss);
 

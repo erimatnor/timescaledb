@@ -9,6 +9,7 @@
 #include <access/genam.h>
 #include <fmgr.h>
 #include <nodes/parsenodes.h>
+#include <optimizer/cost.h>
 #include <utils/relcache.h>
 
 extern Datum ts_sbtree_handler(PG_FUNCTION_ARGS);
@@ -36,6 +37,15 @@ extern void _sbtree_init(void);
 
 struct PlannerInfo;
 struct RelOptInfo;
+/*
+ * Costs of an index scan that returns the rows of compressed segments one at
+ * a time through the table access method: setting up a candidate segment,
+ * and returning a row, which costs about twice as much as returning a row
+ * from a vectorized scan of the same segments.
+ */
+#define SBTREE_SEGMENT_COST 0.25
+#define SBTREE_ROW_COST (1.25 * cpu_tuple_cost)
+
 extern void sbtree_estimate_entries(struct PlannerInfo *root, struct RelOptInfo *rel,
 									double *num_entries, double *batch_rows);
 

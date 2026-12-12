@@ -83,6 +83,7 @@
 #include "hypercore/sbtree.h"
 #include "hypercore/sbtree_merge.h"
 #include "hypercore/sbtree_probe.h"
+#include "hypercore/scan_cost.h"
 
 int sbtree_moving_compressed_rows = 0;
 
@@ -2220,13 +2221,7 @@ sbtree_costestimate(struct PlannerInfo *root, struct IndexPath *path, double loo
 	IndexOptInfo *index = path->indexinfo;
 	RelOptInfo *rel = path->path.parent;
 
-	/*
-	 * Selectivity: fraction of the table covered by candidate segments. Use
-	 * the clause selectivity as an approximation; segments are big, so this
-	 * skews conservative (more segments overlap a range than the row
-	 * selectivity suggests), which is the right direction for a pruning
-	 * index.
-	 */
+	/* Selectivity: the fraction of the rows that match the quals */
 	List *rinfos = NIL;
 	ListCell *lc;
 
@@ -2254,19 +2249,28 @@ sbtree_costestimate(struct PlannerInfo *root, struct IndexPath *path, double loo
 
 	sbtree_estimate_entries(root, rel, &num_entries, &batch_rows);
 
-	double sel = *indexSelectivity;
+	const double sel = *indexSelectivity;
+	double num_segments = Max(num_entries * sel, 1.0);
 
 	/*
-	 * Number of candidate segments. Selectivity is against table rows;
-	 * candidate segments overlap the quals, so scale by the segment
-	 * density. With ~1000 rows per segment, selectivity 0.001 (~1000 rows)
-	 * touches roughly 1-2 segments.
+	 * Candidate segments: the entries whose range of values overlaps the
+	 * quals, which depends on how the indexed values are spread over the
+	 * segments.
 	 */
-	double num_segments = num_entries * sel;
-
-	if (num_segments < 1.0)
+	if (batch_rows > 1.0)
 	{
-		num_segments = 1.0;
+		RangeTblEntry *rte = planner_rt_fetch(rel->relid, root);
+		Relation heaprel = table_open(rte->relid, NoLock);
+		double num_groups = 0;
+
+		num_segments = hypercore_estimate_segments(root,
+												   rel,
+												   heaprel,
+												   num_entries,
+												   batch_rows,
+												   &num_groups,
+												   rinfos);
+		table_close(heaprel, NoLock);
 	}
 
 	/* Descent + leaf scan cost: log of entry count plus a page per leaf. */
@@ -2274,18 +2278,15 @@ sbtree_costestimate(struct PlannerInfo *root, struct IndexPath *path, double loo
 	*indexPages = index->pages > 0 ? index->pages : 1;
 
 	/*
-	 * Per-segment cost: fetching a candidate segment plus returning its rows
-	 * one at a time through the TAM's index fetch, which unwraps the batch
-	 * and rechecks each row. That costs about 0.1 µs per row, roughly ten
-	 * times the per-row cost of a vectorized scan (ArrowScan and
-	 * ArrowIndexScan) of the same batches, and on top of what the index scan
-	 * charges per returned tuple. Without this, ordered index scans that
-	 * return millions of rows look cheaper than a vectorized scan plus a
-	 * sort or hash aggregation.
+	 * The merge decodes the indexed column of each candidate segment and
+	 * compares its values, and returns the rows that pass one at a time
+	 * through the TAM's index fetch.
 	 */
-	Cost per_segment_cost = 1.0 + batch_rows * cpu_tuple_cost * 4.5;
+	const double rows = Min(rel->tuples * sel, num_segments * batch_rows);
 
-	*indexTotalCost = *indexStartupCost + num_segments * per_segment_cost;
+	*indexTotalCost = *indexStartupCost +
+					  num_segments * (SBTREE_SEGMENT_COST + batch_rows * 0.5 * cpu_operator_cost) +
+					  rows * SBTREE_ROW_COST;
 }
 
 /* ------------------------------------------------------------------------

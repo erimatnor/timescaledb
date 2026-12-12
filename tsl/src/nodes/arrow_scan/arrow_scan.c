@@ -431,19 +431,56 @@ static CustomPathMethods arrow_scan_path_methods = {
 	.PlanCustomPath = arrow_scan_plan_create,
 };
 
+/*
+ * Cost an ArrowScan, which reads all the segments and rowstore rows of the
+ * relation. The scan keys skip segments while reading them, and vectorized
+ * filters process the segments that remain in bulk.
+ */
 static void
-cost_arrow_scan(Path *path, PlannerInfo *root, RelOptInfo *rel)
+cost_arrow_scan(Path *path, PlannerInfo *root, RelOptInfo *rel, ArrowScanCostInfo *info)
 {
-	cost_seqscan(path, root, rel, path->param_info);
+	const double segments =
+		arrow_scan_estimate_segments(root,
+									 rel,
+									 info,
+									 list_concat_copy(info->segmentby_quals, info->minmax_quals));
+	const double divisor = arrow_scan_parallel_divisor(path);
+	Cost startup_cost = 0;
 
-	/* Just make it a bit cheaper than seqscan for now */
-	path->startup_cost *= 0.9;
-	path->total_cost *= 0.9;
+	/* The scan keys are checked on all segments, including skipped ones */
+	Cost cpu_run_cost = info->num_segments * info->num_scankeys * cpu_operator_cost +
+						arrow_scan_segments_cost(info, segments, info->rowstore_rows);
+
+	path->rows = path->param_info ? path->param_info->ppi_rows : rel->rows;
+
+	/* As cost_seqscan(): the pages are read by all participants together */
+	const Cost disk_run_cost = seq_page_cost * rel->pages;
+
+	startup_cost += path->pathtarget->cost.startup;
+	cpu_run_cost += path->pathtarget->cost.per_tuple * path->rows;
+
+	if (path->parallel_workers > 0)
+	{
+		cpu_run_cost /= divisor;
+		path->rows = clamp_row_est(path->rows / divisor);
+	}
+
+#if PG18_GE
+	path->disabled_nodes = enable_seqscan ? 0 : 1;
+#else
+	if (!enable_seqscan)
+	{
+		startup_cost += disable_cost;
+	}
+#endif
+
+	path->startup_cost = startup_cost;
+	path->total_cost = startup_cost + cpu_run_cost + disk_run_cost;
 }
 
 ArrowScanPath *
-arrow_scan_path_create(PlannerInfo *root, RelOptInfo *rel, Relids required_outer,
-					   int parallel_workers)
+arrow_scan_path_create(PlannerInfo *root, RelOptInfo *rel, ArrowScanCostInfo *info,
+					   Relids required_outer, int parallel_workers)
 {
 	ArrowScanPath *cspath;
 	Path *path;
@@ -465,7 +502,7 @@ arrow_scan_path_create(PlannerInfo *root, RelOptInfo *rel, Relids required_outer
 	cspath->custom_path.flags |= CUSTOMPATH_SUPPORT_PROJECTION;
 	cspath->custom_path.methods = &arrow_scan_path_methods;
 
-	cost_arrow_scan(path, root, rel);
+	cost_arrow_scan(path, root, rel, info);
 
 	return cspath;
 }
@@ -581,11 +618,43 @@ arrow_scan_add_sorted_path(PlannerInfo *root, RelOptInfo *rel, Path *subpath, Li
 	add_path(rel, sorted_path);
 }
 
+/*
+ * Remove the sequential scan paths from a list of paths.
+ */
+static List *
+remove_seqscan_paths(List *paths)
+{
+	List *result = NIL;
+	ListCell *lc;
+
+	foreach (lc, paths)
+	{
+		Path *path = lfirst(lc);
+
+		if (path->pathtype != T_SeqScan)
+		{
+			result = lappend(result, path);
+		}
+	}
+
+	return result;
+}
+
 void
 arrow_scan_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Hypertable *ht)
 {
 	ArrowScanPath *cspath;
 	Relids required_outer;
+	ArrowScanCostInfo info;
+
+	/*
+	 * A sequential scan reads the same segments and rows as ArrowScan, but a
+	 * row at a time, so ArrowScan replaces it.
+	 */
+	rel->pathlist = remove_seqscan_paths(rel->pathlist);
+	rel->partial_pathlist = remove_seqscan_paths(rel->partial_pathlist);
+
+	arrow_scan_cost_info_init(root, rel, &info);
 
 	/*
 	 * We don't support pushing join clauses into the quals of a seqscan, but
@@ -593,14 +662,14 @@ arrow_scan_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Hypertable *ht)
 	 * its tlist.
 	 */
 	required_outer = rel->lateral_relids;
-	cspath = arrow_scan_path_create(root, rel, required_outer, 0);
+	cspath = arrow_scan_path_create(root, rel, &info, required_outer, 0);
 	add_path(rel, &cspath->custom_path.path);
 
 	List *sort_pathkeys = arrow_scan_sort_pathkeys(root, rel);
 
 	if (sort_pathkeys != NIL)
 	{
-		cspath = arrow_scan_path_create(root, rel, required_outer, 0);
+		cspath = arrow_scan_path_create(root, rel, &info, required_outer, 0);
 		arrow_scan_add_sorted_path(root, rel, &cspath->custom_path.path, sort_pathkeys);
 	}
 
@@ -614,7 +683,7 @@ arrow_scan_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Hypertable *ht)
 		if (parallel_workers > 0)
 		{
 			/* Add an unordered partial path based on a parallel sequential scan. */
-			cspath = arrow_scan_path_create(root, rel, required_outer, parallel_workers);
+			cspath = arrow_scan_path_create(root, rel, &info, required_outer, parallel_workers);
 			add_partial_path(rel, &cspath->custom_path.path);
 		}
 	}
