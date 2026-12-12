@@ -1,0 +1,560 @@
+Parsed test spec with 5 sessions
+
+starting permutation: wp_rewrite_on s3_compress s2_insert s2_bulk_insert s1_read wp_rewrite_off s3_layout s1_read s3_cleanup
+step wp_rewrite_on: select debug_waitpoint_enable('merge_chunks_before_rewrite');
+debug_waitpoint_enable
+----------------------
+                      
+
+step s3_compress: call compress_hypercore_chunk(getchunk(), concurrently => true); <waiting ...>
+step s2_insert: 
+    insert into readings values ('2024-01-01 00:00:30', 5, 500);
+    insert into readings values ('2024-01-01 00:01:30', 5, 501);
+    insert into readings values ('2024-01-01 00:02:30', 5, 502);
+
+step s2_bulk_insert: 
+    insert into readings
+    select t, 6, 600 from generate_series('2024-01-01 00:00:10'::timestamptz, '2024-01-01 23:00', '10 seconds') t;
+
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5,
+           count(*) filter (where device = 6) as dev6
+      from readings;
+
+count|    sum|dev1|dev5|dev6
+-----+-------+----+----+----
+14043|6579423|1440|   3|8280
+
+step wp_rewrite_off: select debug_waitpoint_release('merge_chunks_before_rewrite');
+debug_waitpoint_release
+-----------------------
+                       
+
+step s3_compress: <... completed>
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status                      
+-------------+---------------+----------------------------
+            3|           9599|COMPRESSED,UNORDERED,PARTIAL
+
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5,
+           count(*) filter (where device = 6) as dev6
+      from readings;
+
+count|    sum|dev1|dev5|dev6
+-----+-------+----+----+----
+14043|6579423|1440|   3|8280
+
+step s3_cleanup: 
+    select count(*) as rewrites from _timescaledb_catalog.chunk_rewrite;
+    select count(*) as slots from pg_replication_slots;
+
+rewrites
+--------
+       0
+
+slots
+-----
+    0
+
+
+starting permutation: wp_commit_on s3_compress s2_insert s2_bulk_insert wp_commit_off s3_layout s1_read s3_cleanup
+step wp_commit_on: select debug_waitpoint_enable('merge_chunks_after_first_commit');
+debug_waitpoint_enable
+----------------------
+                      
+
+step s3_compress: call compress_hypercore_chunk(getchunk(), concurrently => true); <waiting ...>
+step s2_insert: 
+    insert into readings values ('2024-01-01 00:00:30', 5, 500);
+    insert into readings values ('2024-01-01 00:01:30', 5, 501);
+    insert into readings values ('2024-01-01 00:02:30', 5, 502);
+
+step s2_bulk_insert: 
+    insert into readings
+    select t, 6, 600 from generate_series('2024-01-01 00:00:10'::timestamptz, '2024-01-01 23:00', '10 seconds') t;
+
+step wp_commit_off: select debug_waitpoint_release('merge_chunks_after_first_commit');
+debug_waitpoint_release
+-----------------------
+                       
+
+step s3_compress: <... completed>
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status                      
+-------------+---------------+----------------------------
+            3|           9599|COMPRESSED,UNORDERED,PARTIAL
+
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5,
+           count(*) filter (where device = 6) as dev6
+      from readings;
+
+count|    sum|dev1|dev5|dev6
+-----+-------+----+----+----
+14043|6579423|1440|   3|8280
+
+step s3_cleanup: 
+    select count(*) as rewrites from _timescaledb_catalog.chunk_rewrite;
+    select count(*) as slots from pg_replication_slots;
+
+rewrites
+--------
+       0
+
+slots
+-----
+    0
+
+
+starting permutation: wp_rewrite_on s3_compress s2_begin s2_insert s2_bulk_insert wp_rewrite_off s1_read s2_commit s3_layout s1_read
+step wp_rewrite_on: select debug_waitpoint_enable('merge_chunks_before_rewrite');
+debug_waitpoint_enable
+----------------------
+                      
+
+step s3_compress: call compress_hypercore_chunk(getchunk(), concurrently => true); <waiting ...>
+step s2_begin: begin;
+step s2_insert: 
+    insert into readings values ('2024-01-01 00:00:30', 5, 500);
+    insert into readings values ('2024-01-01 00:01:30', 5, 501);
+    insert into readings values ('2024-01-01 00:02:30', 5, 502);
+
+step s2_bulk_insert: 
+    insert into readings
+    select t, 6, 600 from generate_series('2024-01-01 00:00:10'::timestamptz, '2024-01-01 23:00', '10 seconds') t;
+
+step wp_rewrite_off: select debug_waitpoint_release('merge_chunks_before_rewrite');
+debug_waitpoint_release
+-----------------------
+                       
+
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5,
+           count(*) filter (where device = 6) as dev6
+      from readings;
+ <waiting ...>
+step s2_commit: commit;
+step s3_compress: <... completed>
+step s1_read: <... completed>
+count|    sum|dev1|dev5|dev6
+-----+-------+----+----+----
+14043|6579423|1440|   3|8280
+
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status                      
+-------------+---------------+----------------------------
+            3|           9599|COMPRESSED,UNORDERED,PARTIAL
+
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5,
+           count(*) filter (where device = 6) as dev6
+      from readings;
+
+count|    sum|dev1|dev5|dev6
+-----+-------+----+----+----
+14043|6579423|1440|   3|8280
+
+
+starting permutation: s2_begin s2_insert s3_compress s1_read s2_commit s3_layout s1_read
+step s2_begin: begin;
+step s2_insert: 
+    insert into readings values ('2024-01-01 00:00:30', 5, 500);
+    insert into readings values ('2024-01-01 00:01:30', 5, 501);
+    insert into readings values ('2024-01-01 00:02:30', 5, 502);
+
+step s3_compress: call compress_hypercore_chunk(getchunk(), concurrently => true); <waiting ...>
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5,
+           count(*) filter (where device = 6) as dev6
+      from readings;
+
+count|    sum|dev1|dev5|dev6
+-----+-------+----+----+----
+ 5760|1609920|1440|   0|   0
+
+step s2_commit: commit;
+step s3_compress: <... completed>
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status            
+-------------+---------------+------------------
+            3|           3840|COMPRESSED,PARTIAL
+
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5,
+           count(*) filter (where device = 6) as dev6
+      from readings;
+
+count|    sum|dev1|dev5|dev6
+-----+-------+----+----+----
+ 5763|1611423|1440|   3|   0
+
+
+starting permutation: s1_begin s2_delete wp_rewrite_on s3_compress s2_insert s2_bulk_insert wp_rewrite_off s3_layout s1_read s1_commit s1_read
+step s1_begin: 
+    start transaction isolation level repeatable read;
+    select count(*) > 0 from pg_class;
+
+?column?
+--------
+t       
+
+step s2_delete: delete from readings where device = 1 and time < '2024-01-01 12:00';
+step wp_rewrite_on: select debug_waitpoint_enable('merge_chunks_before_rewrite');
+debug_waitpoint_enable
+----------------------
+                      
+
+step s3_compress: call compress_hypercore_chunk(getchunk(), concurrently => true); <waiting ...>
+step s2_insert: 
+    insert into readings values ('2024-01-01 00:00:30', 5, 500);
+    insert into readings values ('2024-01-01 00:01:30', 5, 501);
+    insert into readings values ('2024-01-01 00:02:30', 5, 502);
+
+step s2_bulk_insert: 
+    insert into readings
+    select t, 6, 600 from generate_series('2024-01-01 00:00:10'::timestamptz, '2024-01-01 23:00', '10 seconds') t;
+
+step wp_rewrite_off: select debug_waitpoint_release('merge_chunks_before_rewrite');
+debug_waitpoint_release
+-----------------------
+                       
+
+step s3_compress: <... completed>
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status                      
+-------------+---------------+----------------------------
+          243|           8639|COMPRESSED,UNORDERED,PARTIAL
+
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5,
+           count(*) filter (where device = 6) as dev6
+      from readings;
+
+count|    sum|dev1|dev5|dev6
+-----+-------+----+----+----
+ 5760|1609920|1440|   0|   0
+
+step s1_commit: commit;
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5,
+           count(*) filter (where device = 6) as dev6
+      from readings;
+
+count|    sum|dev1|dev5|dev6
+-----+-------+----+----+----
+13323|6486183| 720|   3|8280
+
+
+starting permutation: wp_rewrite_on s3_compress s2_delete wp_rewrite_off s3_layout s3_cleanup s3_compress s3_layout s3_cleanup s1_read
+step wp_rewrite_on: select debug_waitpoint_enable('merge_chunks_before_rewrite');
+debug_waitpoint_enable
+----------------------
+                      
+
+step s3_compress: call compress_hypercore_chunk(getchunk(), concurrently => true); <waiting ...>
+step s2_delete: delete from readings where device = 1 and time < '2024-01-01 12:00';
+step wp_rewrite_off: select debug_waitpoint_release('merge_chunks_before_rewrite');
+debug_waitpoint_release
+-----------------------
+                       
+
+step s3_compress: <... completed>
+ERROR:  could not compress chunk "_hyper_X_X_chunk" concurrently
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status            
+-------------+---------------+------------------
+          240|           2880|COMPRESSED,PARTIAL
+
+step s3_cleanup: 
+    select count(*) as rewrites from _timescaledb_catalog.chunk_rewrite;
+    select count(*) as slots from pg_replication_slots;
+
+rewrites
+--------
+       0
+
+slots
+-----
+    0
+
+step s3_compress: call compress_hypercore_chunk(getchunk(), concurrently => true);
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status    
+-------------+---------------+----------
+            0|           3120|COMPRESSED
+
+step s3_cleanup: 
+    select count(*) as rewrites from _timescaledb_catalog.chunk_rewrite;
+    select count(*) as slots from pg_replication_slots;
+
+rewrites
+--------
+       0
+
+slots
+-----
+    0
+
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5,
+           count(*) filter (where device = 6) as dev6
+      from readings;
+
+count|    sum|dev1|dev5|dev6
+-----+-------+----+----+----
+ 5040|1516680| 720|   0|   0
+
+
+starting permutation: wp_rewrite_on s3_compress s2_update wp_rewrite_off s3_layout s3_compress s3_layout s3_cleanup s1_read
+step wp_rewrite_on: select debug_waitpoint_enable('merge_chunks_before_rewrite');
+debug_waitpoint_enable
+----------------------
+                      
+
+step s3_compress: call compress_hypercore_chunk(getchunk(), concurrently => true); <waiting ...>
+step s2_update: update readings set value = value + 1 where device = 2;
+step wp_rewrite_off: select debug_waitpoint_release('merge_chunks_before_rewrite');
+debug_waitpoint_release
+-----------------------
+                       
+
+step s3_compress: <... completed>
+ERROR:  could not compress chunk "_hyper_X_X_chunk" concurrently
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status            
+-------------+---------------+------------------
+          960|           2880|COMPRESSED,PARTIAL
+
+step s3_compress: call compress_hypercore_chunk(getchunk(), concurrently => true);
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status    
+-------------+---------------+----------
+            0|           3840|COMPRESSED
+
+step s3_cleanup: 
+    select count(*) as rewrites from _timescaledb_catalog.chunk_rewrite;
+    select count(*) as slots from pg_replication_slots;
+
+rewrites
+--------
+       0
+
+slots
+-----
+    0
+
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5,
+           count(*) filter (where device = 6) as dev6
+      from readings;
+
+count|    sum|dev1|dev5|dev6
+-----+-------+----+----+----
+ 5760|1611360|1440|   0|   0
+
+
+starting permutation: wp_commit_on s3_compress s2_delete wp_commit_off s3_layout s3_cleanup s3_compress s3_layout s1_read
+step wp_commit_on: select debug_waitpoint_enable('merge_chunks_after_first_commit');
+debug_waitpoint_enable
+----------------------
+                      
+
+step s3_compress: call compress_hypercore_chunk(getchunk(), concurrently => true); <waiting ...>
+step s2_delete: delete from readings where device = 1 and time < '2024-01-01 12:00';
+step wp_commit_off: select debug_waitpoint_release('merge_chunks_after_first_commit');
+debug_waitpoint_release
+-----------------------
+                       
+
+step s3_compress: <... completed>
+ERROR:  could not compress chunk "_hyper_X_X_chunk" concurrently
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status            
+-------------+---------------+------------------
+          240|           2880|COMPRESSED,PARTIAL
+
+step s3_cleanup: 
+    select count(*) as rewrites from _timescaledb_catalog.chunk_rewrite;
+    select count(*) as slots from pg_replication_slots;
+
+rewrites
+--------
+       2
+
+slots
+-----
+    0
+
+step s3_compress: call compress_hypercore_chunk(getchunk(), concurrently => true);
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status    
+-------------+---------------+----------
+            0|           3120|COMPRESSED
+
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5,
+           count(*) filter (where device = 6) as dev6
+      from readings;
+
+count|    sum|dev1|dev5|dev6
+-----+-------+----+----+----
+ 5040|1516680| 720|   0|   0
+
+
+starting permutation: wp_swap_on s3_compress s2_insert s1_read wp_swap_off s3_layout s1_read
+step wp_swap_on: select debug_waitpoint_enable('merge_chunks_before_heap_swap');
+debug_waitpoint_enable
+----------------------
+                      
+
+step s3_compress: call compress_hypercore_chunk(getchunk(), concurrently => true); <waiting ...>
+step s2_insert: 
+    insert into readings values ('2024-01-01 00:00:30', 5, 500);
+    insert into readings values ('2024-01-01 00:01:30', 5, 501);
+    insert into readings values ('2024-01-01 00:02:30', 5, 502);
+ <waiting ...>
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5,
+           count(*) filter (where device = 6) as dev6
+      from readings;
+ <waiting ...>
+step wp_swap_off: select debug_waitpoint_release('merge_chunks_before_heap_swap');
+debug_waitpoint_release
+-----------------------
+                       
+
+step s3_compress: <... completed>
+step s2_insert: <... completed>
+step s1_read: <... completed>
+count|    sum|dev1|dev5|dev6
+-----+-------+----+----+----
+ 5760|1609920|1440|   0|   0
+
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status            
+-------------+---------------+------------------
+            3|           3840|COMPRESSED,PARTIAL
+
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5,
+           count(*) filter (where device = 6) as dev6
+      from readings;
+
+count|    sum|dev1|dev5|dev6
+-----+-------+----+----+----
+ 5763|1611423|1440|   3|   0
+
+
+starting permutation: wp_rewrite_on s3_compress s4_compress wp_rewrite_off s3_layout s3_cleanup
+step wp_rewrite_on: select debug_waitpoint_enable('merge_chunks_before_rewrite');
+debug_waitpoint_enable
+----------------------
+                      
+
+step s3_compress: call compress_hypercore_chunk(getchunk(), concurrently => true); <waiting ...>
+step s4_compress: call compress_hypercore_chunk(getchunk(), concurrently => true); <waiting ...>
+step wp_rewrite_off: select debug_waitpoint_release('merge_chunks_before_rewrite');
+debug_waitpoint_release
+-----------------------
+                       
+
+step s3_compress: <... completed>
+step s4_compress: <... completed>
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status    
+-------------+---------------+----------
+            0|           3840|COMPRESSED
+
+step s3_cleanup: 
+    select count(*) as rewrites from _timescaledb_catalog.chunk_rewrite;
+    select count(*) as slots from pg_replication_slots;
+
+rewrites
+--------
+       0
+
+slots
+-----
+    0
+
+
+starting permutation: wp_rewrite_on s3_compress s4_compress_locking wp_rewrite_off s3_layout s3_cleanup
+step wp_rewrite_on: select debug_waitpoint_enable('merge_chunks_before_rewrite');
+debug_waitpoint_enable
+----------------------
+                      
+
+step s3_compress: call compress_hypercore_chunk(getchunk(), concurrently => true); <waiting ...>
+step s4_compress_locking: call compress_hypercore_chunk(getchunk()); <waiting ...>
+step wp_rewrite_off: select debug_waitpoint_release('merge_chunks_before_rewrite');
+debug_waitpoint_release
+-----------------------
+                       
+
+step s3_compress: <... completed>
+step s4_compress_locking: <... completed>
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status    
+-------------+---------------+----------
+            0|           3840|COMPRESSED
+
+step s3_cleanup: 
+    select count(*) as rewrites from _timescaledb_catalog.chunk_rewrite;
+    select count(*) as slots from pg_replication_slots;
+
+rewrites
+--------
+       0
+
+slots
+-----
+    0
+
+
+starting permutation: wp_rewrite_on s4_compress_locking s3_compress wp_rewrite_off s3_layout s3_cleanup
+step wp_rewrite_on: select debug_waitpoint_enable('merge_chunks_before_rewrite');
+debug_waitpoint_enable
+----------------------
+                      
+
+step s4_compress_locking: call compress_hypercore_chunk(getchunk()); <waiting ...>
+step s3_compress: call compress_hypercore_chunk(getchunk(), concurrently => true); <waiting ...>
+step wp_rewrite_off: select debug_waitpoint_release('merge_chunks_before_rewrite');
+debug_waitpoint_release
+-----------------------
+                       
+
+step s4_compress_locking: <... completed>
+step s3_compress: <... completed>
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status    
+-------------+---------------+----------
+            0|           3840|COMPRESSED
+
+step s3_cleanup: 
+    select count(*) as rewrites from _timescaledb_catalog.chunk_rewrite;
+    select count(*) as slots from pg_replication_slots;
+
+rewrites
+--------
+       0
+
+slots
+-----
+    0
+

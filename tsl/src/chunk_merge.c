@@ -44,6 +44,7 @@
 #include "chunk_index.h"
 #include "compression/api.h"
 #include "debug_point.h"
+#include "hypercore/hypercore_catchup.h"
 #include "hypercore/hypercore_rewrite.h"
 #include "hypercube.h"
 #include "hypertable_cache.h"
@@ -741,6 +742,7 @@ typedef struct SessionLockInfo
 {
 	LockRelId locktag;
 	LOCKMODE lockmode;
+	bool session_locked;
 } SessionLockInfo;
 
 static List *
@@ -750,10 +752,141 @@ append_rellock(List *rellocks, Relation rel, LOCKMODE lockmode, MemoryContext mc
 	SessionLockInfo *lockinfo = palloc_object(SessionLockInfo);
 	lockinfo->locktag = rel->rd_lockInfo.lockRelId;
 	lockinfo->lockmode = lockmode;
+	lockinfo->session_locked = false;
 	rellocks = lappend(rellocks, lockinfo);
 	MemoryContextSwitchTo(oldcontext);
 
 	return rellocks;
+}
+
+/*
+ * Take session locks on all locked relations that do not have one yet, so
+ * that the locks survive a commit.
+ */
+static void
+lock_rels_for_session(List *rellocks)
+{
+	ListCell *lc;
+
+	foreach (lc, rellocks)
+	{
+		SessionLockInfo *lockinfo = (SessionLockInfo *) lfirst(lc);
+
+		if (!lockinfo->session_locked)
+		{
+			LockRelationIdForSession(&lockinfo->locktag, lockinfo->lockmode);
+			lockinfo->session_locked = true;
+		}
+	}
+}
+
+static void
+unlock_rels_for_session(List *rellocks)
+{
+	ListCell *lc;
+
+	foreach (lc, rellocks)
+	{
+		SessionLockInfo *lockinfo = (SessionLockInfo *) lfirst(lc);
+
+		if (lockinfo->session_locked)
+		{
+			UnlockRelationIdForSession(&lockinfo->locktag, lockinfo->lockmode);
+			lockinfo->session_locked = false;
+		}
+	}
+}
+
+/*
+ * Commit the current transaction and start a new one without a snapshot.
+ *
+ * Set pushed_snapshot if the active snapshot was pushed by us rather than by
+ * the portal running the procedure.
+ */
+static void
+commit_and_start_transaction(bool pushed_snapshot)
+{
+	if (pushed_snapshot)
+	{
+		PopActiveSnapshot();
+	}
+
+	/*
+	 * Check if we are being called from another procedure that has an SPI
+	 * context. In that case, we need to use SPI calls to start a new
+	 * transaction.
+	 */
+	if (SPI_inside_nonatomic_context())
+	{
+		/*
+		 * Commit and retain transaction semantics. The commit_and_chain call
+		 * will automatically start a new transaction.
+		 */
+		SPI_commit_and_chain();
+	}
+	else
+	{
+		if (!pushed_snapshot)
+		{
+			PopActiveSnapshot();
+		}
+
+		CommitTransactionCommand();
+		StartTransactionCommand();
+	}
+}
+
+/*
+ * Apply the inserts decoded since the last catch-up pass to the new rowstore.
+ */
+static void
+apply_catchup(HypercoreCatchup *catchup, Oid new_relid, Oid new_crelid,
+			  RelationMergeInfo *result_minfo, RelationMergeInfo *cresult_minfo,
+			  RelationMergeStats *stats, RelationMergeStats *cstats)
+{
+	/* The old relations are still locked */
+	Relation old_rel = table_open(result_minfo->relid, NoLock);
+	Relation old_crel = table_open(cresult_minfo->relid, NoLock);
+	Relation new_rel = table_open(new_relid, AccessExclusiveLock);
+	Relation new_crel = table_open(new_crelid, AccessExclusiveLock);
+	double nrows;
+	double nbatches;
+
+	hypercore_catchup_apply(catchup,
+							old_rel,
+							old_crel,
+							new_rel,
+							new_crel,
+							&result_minfo->cutoffs,
+							&nrows,
+							&nbatches);
+
+	if (nrows > 0)
+	{
+		result_minfo->rowstore_empty = false;
+		stats->reltuples += nrows;
+		stats->num_pages = RelationGetNumberOfBlocks(new_rel);
+	}
+
+	/* Batches compressed by inserts can overlap with the other batches */
+	if (nbatches > 0)
+	{
+		result_minfo->isunordered = true;
+		cstats->reltuples += nbatches;
+		cstats->num_pages = RelationGetNumberOfBlocks(new_crel);
+		stats->ccs.compressed_heap_size = (int64) cstats->num_pages * BLCKSZ;
+		stats->ccs.numrows_post_compression += (int64) nbatches;
+	}
+
+	elog(DEBUG1,
+		 "caught up with %.0f rows and %.0f batches inserted into \"%s\"",
+		 nrows,
+		 nbatches,
+		 get_rel_name(result_minfo->relid));
+	table_close(new_rel, NoLock);
+	table_close(new_crel, NoLock);
+	table_close(old_rel, NoLock);
+	table_close(old_crel, NoLock);
 }
 
 static Oid
@@ -925,8 +1058,8 @@ static void
 merge_hypercore_relinfos(RelationMergeInfo *relinfos, RelationMergeInfo *crelinfos, int nrelids,
 						 int mergeindex, LOCKMODE old_heap_lockmode, List **rellocks,
 						 RelationMergeStats *stats, RelationMergeStats *cstats,
-						 MemoryContext merge_mcxt, bool concurrently, Oid *new_relid,
-						 Oid *new_crelid)
+						 MemoryContext merge_mcxt, bool concurrently, Snapshot snapshot,
+						 Oid *new_relid, Oid *new_crelid)
 {
 	RelationMergeInfo *result_minfo = &relinfos[mergeindex];
 	RelationMergeInfo *cresult_minfo = &crelinfos[mergeindex];
@@ -981,7 +1114,7 @@ merge_hypercore_relinfos(RelationMergeInfo *relinfos, RelationMergeInfo *crelinf
 	Ensure(settings != NULL, "missing compression settings for Hypercore chunk");
 
 	HypercoreRewrite *rw =
-		hypercore_rewrite_begin(result_minfo->rel, new_rel, new_crel, settings, &cutoffs);
+		hypercore_rewrite_begin(result_minfo->rel, new_rel, new_crel, settings, &cutoffs, snapshot);
 
 	for (int i = 0; i < nrelids; i++)
 	{
@@ -1010,7 +1143,7 @@ merge_hypercore_relinfos(RelationMergeInfo *relinfos, RelationMergeInfo *crelinf
 	elog(DEBUG1,
 		 "rewrote \"%s\": %.0f rows compressed into %.0f batches (%.0f batches recompressed, "
 		 "%.0f copied), "
-		 "%.0f rows and %.0f batches kept, %.0f dead, %.0f recently dead",
+		 "%.0f rows and %.0f batches kept, %.0f dead, %.0f recently dead, %.0f skipped",
 		 RelationGetRelationName(result_minfo->rel),
 		 rwstats.rows_compressed,
 		 rwstats.batches_compressed,
@@ -1019,7 +1152,8 @@ merge_hypercore_relinfos(RelationMergeInfo *relinfos, RelationMergeInfo *crelinf
 		 rwstats.rows_kept,
 		 rwstats.batches_kept,
 		 rwstats.tuples_dead,
-		 rwstats.tuples_recently_dead);
+		 rwstats.tuples_recently_dead,
+		 rwstats.tuples_skipped);
 
 	/* Indexes are rebuilt by the heap swap since Hypercore indexes cover
 	 * both the rowstore and the compressed relation. */
@@ -1353,12 +1487,14 @@ relock_new_rels(Oid new_relid, Oid new_crelid, LOCKMODE lockmode)
 typedef enum ChunkRewriteOp
 {
 	CHUNK_REWRITE_MERGE,
-	CHUNK_REWRITE_COMPRESS,
+	CHUNK_REWRITE_COMPRESS,			/* Compress with ExclusiveLock */
+	CHUNK_REWRITE_COMPRESS_CATCHUP, /* Compress with catch-up of inserts */
 } ChunkRewriteOp;
 
 static const char *const chunk_rewrite_op_names[] = {
 	[CHUNK_REWRITE_MERGE] = "merge_chunks",
 	[CHUNK_REWRITE_COMPRESS] = "compress_hypercore_chunk",
+	[CHUNK_REWRITE_COMPRESS_CATCHUP] = "compress_hypercore_chunk",
 };
 
 static void chunk_rewrite_chunks(FunctionCallInfo fcinfo, ArrayType *chunks_array,
@@ -1383,6 +1519,10 @@ chunk_merge_chunks(PG_FUNCTION_ARGS)
  * writers are blocked by an ExclusiveLock during the rewrite while readers
  * continue, and an AccessExclusiveLock is only taken in a second transaction
  * to swap in the new relations.
+ *
+ * With concurrently, the rewrite takes only a ShareUpdateExclusiveLock, so
+ * that writers can continue, and inserts that happen during the rewrite are
+ * caught up with via logical decoding. See hypercore_catchup.c.
  */
 Datum
 chunk_compress_hypercore_chunk(PG_FUNCTION_ARGS)
@@ -1396,16 +1536,21 @@ chunk_compress_hypercore_chunk(PG_FUNCTION_ARGS)
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("invalid chunk")));
 	}
 
-	if (concurrently)
+	if (concurrently && !hypercore_catchup_supported())
 	{
-		hypercore_compress_concurrently(fcinfo, relid);
-		PG_RETURN_VOID();
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("concurrent compression of hypercore chunks requires PostgreSQL 19 or "
+						"later")));
 	}
 
 	ArrayType *chunks_array =
 		construct_array(&relid_datum, 1, REGCLASSOID, sizeof(Oid), true, TYPALIGN_INT);
 
-	chunk_rewrite_chunks(fcinfo, chunks_array, true, CHUNK_REWRITE_COMPRESS);
+	chunk_rewrite_chunks(fcinfo,
+						 chunks_array,
+						 true,
+						 concurrently ? CHUNK_REWRITE_COMPRESS_CATCHUP : CHUNK_REWRITE_COMPRESS);
 
 	PG_RETURN_VOID();
 }
@@ -1434,7 +1579,17 @@ chunk_rewrite_chunks(FunctionCallInfo fcinfo, ArrayType *chunks_array, bool conc
 	int mergeindex = -1;
 	MemoryContext merge_cxt = NULL;
 	List *rellocks = NIL;
-	LOCKMODE lockmode = concurrently ? ExclusiveLock : AccessExclusiveLock;
+	bool is_compress = (op != CHUNK_REWRITE_MERGE);
+	bool catchup_mode = (op == CHUNK_REWRITE_COMPRESS_CATCHUP);
+	HypercoreCatchup *catchup = NULL;
+	/*
+	 * In catch-up mode, the rewrite only blocks other rewrites, vacuum, and
+	 * DDL, but not writers. Otherwise, the concurrent mode blocks writers
+	 * but not readers.
+	 */
+	LOCKMODE lockmode = catchup_mode ? ShareUpdateExclusiveLock :
+						concurrently ? ExclusiveLock :
+									   AccessExclusiveLock;
 
 	PreventCommandIfReadOnly(opname);
 
@@ -1764,7 +1919,7 @@ chunk_rewrite_chunks(FunctionCallInfo fcinfo, ArrayType *chunks_array, bool conc
 							get_am_name(amoid))));
 		}
 
-		if (op == CHUNK_REWRITE_COMPRESS && !ts_is_hypercore_am(amoid))
+		if (is_compress && !ts_is_hypercore_am(amoid))
 		{
 			ereport(ERROR,
 					(errcode(ERRCODE_WRONG_OBJECT_TYPE),
@@ -1972,6 +2127,42 @@ chunk_rewrite_chunks(FunctionCallInfo fcinfo, ArrayType *chunks_array, bool conc
 		}
 	}
 
+	/*
+	 * In catch-up mode, the rewrite reads the chunk with the initial snapshot
+	 * of a logical replication slot, which must be taken first thing in a
+	 * transaction. Keep the locks across the commit with session locks.
+	 */
+	if (catchup_mode)
+	{
+		Assert(nrelids == 1);
+		lock_rels_for_session(rellocks);
+		close_relinfos(relinfos, nrelids);
+		close_relinfos(crelinfos, nrelids);
+		commit_and_start_transaction(false);
+
+		MemoryContext old_mcxt = MemoryContextSwitchTo(merge_cxt);
+		catchup = hypercore_catchup_begin(relinfos[0].relid, crelinfos[0].relid);
+		MemoryContextSwitchTo(old_mcxt);
+		PushActiveSnapshot(GetTransactionSnapshot());
+
+		for (int i = 0; i < nrelids; i++)
+		{
+			relinfos[i].rel = table_open(relinfos[i].relid, lockmode);
+			compute_rel_vacuum_cutoffs(relinfos[i].rel, &relinfos[i].cutoffs);
+
+			if (OidIsValid(relinfos[i].rel->rd_rel->reltoastrelid))
+			{
+				LockRelationOid(relinfos[i].rel->rd_rel->reltoastrelid, lockmode);
+			}
+
+			if (OidIsValid(crelinfos[i].relid))
+			{
+				crelinfos[i].rel = table_open(crelinfos[i].relid, lockmode);
+				compute_rel_vacuum_cutoffs(crelinfos[i].rel, &crelinfos[i].cutoffs);
+			}
+		}
+	}
+
 	DEBUG_WAITPOINT("merge_chunks_before_rewrite");
 
 	/*
@@ -1999,7 +2190,7 @@ chunk_rewrite_chunks(FunctionCallInfo fcinfo, ArrayType *chunks_array, bool conc
 		}
 	}
 
-	if (op == CHUNK_REWRITE_COMPRESS && !hypercore_rewrite)
+	if (is_compress && !hypercore_rewrite)
 	{
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -2019,8 +2210,24 @@ chunk_rewrite_chunks(FunctionCallInfo fcinfo, ArrayType *chunks_array, bool conc
 								 &cmerge_stats,
 								 merge_cxt,
 								 concurrently,
+								 catchup ? GetActiveSnapshot() : NULL,
 								 &new_relid,
 								 &new_crelid);
+
+		/*
+		 * Catch up with the inserts so far, so that the final catch-up with
+		 * AccessExclusiveLock is short.
+		 */
+		if (catchup)
+		{
+			apply_catchup(catchup,
+						  new_relid,
+						  new_crelid,
+						  &relinfos[mergeindex],
+						  &crelinfos[mergeindex],
+						  &merge_stats,
+						  &cmerge_stats);
+		}
 	}
 	else
 	{
@@ -2050,8 +2257,6 @@ chunk_rewrite_chunks(FunctionCallInfo fcinfo, ArrayType *chunks_array, bool conc
 
 	if (concurrently)
 	{
-		ListCell *lc;
-
 		/*
 		 * In concurrent mode, get a session-level lock on each chunk table to
 		 * protect against modifications across transactions.
@@ -2061,34 +2266,10 @@ chunk_rewrite_chunks(FunctionCallInfo fcinfo, ArrayType *chunks_array, bool conc
 		 * ExclusiveLock session lock to an AccessExclusivelock transaction
 		 * lock to do the heap swap.
 		 */
-		foreach (lc, rellocks)
-		{
-			SessionLockInfo *lockinfo = (SessionLockInfo *) lfirst(lc);
-
-			LockRelationIdForSession(&lockinfo->locktag, lockinfo->lockmode);
-		}
+		lock_rels_for_session(rellocks);
 
 		DEBUG_WAITPOINT("merge_chunks_before_first_commit");
-
-		/*
-		 * Check if we are being called from another procedure that has an SPI
-		 * context. In that case, we need to use SPI calls to start a new
-		 * transaction.
-		 */
-		if (SPI_inside_nonatomic_context())
-		{
-			/*
-			 * Commit and retain transaction semantics. The commit_and_chain
-			 * call will automatically start a new transaction.
-			 */
-			SPI_commit_and_chain();
-		}
-		else
-		{
-			PopActiveSnapshot();
-			CommitTransactionCommand();
-			StartTransactionCommand();
-		}
+		commit_and_start_transaction(catchup_mode);
 
 		DEBUG_WAITPOINT("merge_chunks_after_first_commit");
 
@@ -2104,6 +2285,23 @@ chunk_rewrite_chunks(FunctionCallInfo fcinfo, ArrayType *chunks_array, bool conc
 						 AccessExclusiveLock,
 						 op == CHUNK_REWRITE_COMPRESS);
 		relock_new_rels(new_relid, new_crelid, AccessExclusiveLock);
+
+		/*
+		 * All writers are done now, so the last catch-up gets all remaining
+		 * inserts.
+		 */
+		if (catchup)
+		{
+			apply_catchup(catchup,
+						  new_relid,
+						  new_crelid,
+						  &relinfos[mergeindex],
+						  &crelinfos[mergeindex],
+						  &merge_stats,
+						  &cmerge_stats);
+			hypercore_catchup_end(catchup);
+			catchup = NULL;
+		}
 	}
 	else
 	{
@@ -2187,15 +2385,7 @@ chunk_rewrite_chunks(FunctionCallInfo fcinfo, ArrayType *chunks_array, bool conc
 	 */
 	if (concurrently)
 	{
-		ListCell *lc;
-
-		foreach (lc, rellocks)
-		{
-			SessionLockInfo *lockinfo = (SessionLockInfo *) lfirst(lc);
-
-			UnlockRelationIdForSession(&lockinfo->locktag, lockinfo->lockmode);
-		}
-
+		unlock_rels_for_session(rellocks);
 		PopActiveSnapshot();
 	}
 

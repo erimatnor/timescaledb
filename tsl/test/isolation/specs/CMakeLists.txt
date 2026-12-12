@@ -81,6 +81,11 @@ if(CMAKE_BUILD_TYPE MATCHES Debug)
     hypercore_rewrite.spec
     hypercore_unique.spec)
 
+  # Concurrent compression uses logical decoding APIs of PG19
+  if(${PG_VERSION_MAJOR} GREATER_EQUAL "19")
+    list(APPEND TEST_FILES hypercore_compress_concurrent.spec)
+  endif()
+
 endif(CMAKE_BUILD_TYPE MATCHES Debug)
 
 if(CMAKE_BUILD_TYPE MATCHES Debug)

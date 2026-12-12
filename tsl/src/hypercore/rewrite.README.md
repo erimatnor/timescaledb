@@ -198,37 +198,60 @@ the writer should win over maintenance. Running the compression again
 cleans up the abandoned relations. INSERTs do not hold a lock while
 waiting and do not deadlock.
 
-### Concurrent mode (planned)
+### Concurrent mode (`compress_hypercore_chunk(chunk, concurrently => true)`)
 
-This is modeled on PostgreSQL 19's REPACK CONCURRENTLY, but uses only the
-public logical decoding API (`CreateInitDecodingContext`,
-`DecodingContextFindStartpoint`, `LogicalDecodingProcessRecord`) and our
-own output plugin callbacks. PostgreSQL 19 enables logical WAL
-information on demand while a logical slot exists, so `wal_level=replica`
-is enough.
+This is modeled on PostgreSQL 19's REPACK (CONCURRENTLY), but decodes in
+the compressing backend instead of a worker (`hypercore_catchup.c`). It
+requires PostgreSQL 19. Logical WAL information is enabled on demand while
+a logical slot exists, so `wal_level=replica` is enough.
 
-1. Take ShareUpdateExclusiveLock on the chunk. This does not block DML,
-   but blocks DDL, VACUUM and other compressions. Create a temporary
-   logical slot and wait for a consistent point. The initial snapshot is
-   exported from the slot's snapshot builder.
-2. Rewrite as above, classifying against OldestXmin, while inserts,
-   updates and deletes continue on the old relations.
-3. Catch-up: decode WAL from the slot's start point, keeping only changes
-   to the chunk's rowstore and compressed relation:
-   - an INSERT into the rowstore is written into the new rowstore through
-     rewriteheap-style raw insertion **with the inserting transaction's
-     xid as xmin**. Decoding only delivers committed transactions, so
-     this header is exact;
-   - an UPDATE or DELETE that touches a row which was copied with its
-     header can be applied to the copy. One that touches a row which was
-     compressed cannot be expressed in a frozen batch. The run is
-     aborted and retried, or falls back to ExclusiveLock mode.
-4. Take AccessExclusiveLock, decode the remaining WAL once more, and swap.
+1. Transaction 0 validates the chunk under ShareUpdateExclusiveLock, which
+   does not block DML but blocks DDL, VACUUM and other compressions, takes
+   session locks and commits.
+2. Transaction A is REPEATABLE READ. First thing, it creates a temporary
+   logical slot, waits for a consistent point, and makes the slot's
+   initial snapshot S its transaction snapshot. Like any logical slot
+   creation, this waits for transactions that have an xid.
+3. The rewrite runs as above, except that tuples whose inserting
+   transaction S does not see are skipped (decoding delivers them).
+4. A catch-up pass decodes the WAL up to its current end and keeps only
+   changes to the chunk's rowstore and compressed relation:
+   - an INSERT is written into the new rowstore, or into the new
+     compressed relation for batches that bulk inserts compressed
+     directly, **with the inserting transaction's xid as xmin**. Decoding
+     only delivers committed transactions, so the header is exact, and
+     every snapshot sees the row exactly when it saw the original;
+   - an UPDATE, DELETE or TRUNCATE cannot be applied, since a decoded
+     change does not identify the old tuple version (no TID), and the old
+     version may sit in a frozen batch. The compression fails with a
+     serialization error. The writer is never blocked, and running the
+     compression again cleans up and succeeds.
+5. Transaction A commits. Transaction B takes AccessExclusiveLock, which
+   waits for all writers, runs a final catch-up pass, drops the slot, and
+   swaps as in ExclusiveLock mode.
 
-Because replayed inserts keep their original xmin, unlike REPACK, which
-stamps replayed rows with its own xid, this mode stays MVCC-safe for
-inserts. The time-series workload this targets is append-only for cold
-chunks, so the abort-on-UPDATE/DELETE rule should rarely fire.
+Unlike REPACK, which stamps replayed rows with its own xid, replayed
+inserts keep their original xmin, so this mode is MVCC-safe for inserts.
+The time-series workload this targets is append-only for cold chunks, so
+the abort-on-UPDATE/DELETE rule should rarely fire.
+
+Details that matter:
+
+- The slot uses the `pgoutput` plugin, with its callbacks replaced by ours,
+  since PostgreSQL 19 only allows plugins listed in
+  `output_plugin_libraries` (default: pgoutput, test_decoding).
+- Decoding runs callbacks in a subtransaction that is rolled back, so the
+  callbacks only buffer tuples (in a tuplestore that survives
+  subtransactions and spills to disk), and they are written after each
+  pass. Toasted values are flattened since they point into reorder buffer
+  memory.
+- The WAL reader reallocates its buffers in the current memory context,
+  so a pass runs in the decoding context, which outlives transactions.
+- Replayed tuples are written through rewriteheap with the *old* relation
+  as the source, since the freeze check compares xmin with the source's
+  relfrozenxid, and the new relation's can be newer than a decoded
+  transaction.
+- The temporary slot is dropped at the end, on error, or at session exit.
 
 ## Chunk status and metadata
 
@@ -253,18 +276,21 @@ few percent over two runs.
 | `ALTER TABLE ... SET ACCESS METHOD hypercore` | initial | 0.84 s | 60 MB | 70 MB |
 | `compress_chunk()`, hypercore chunk | initial | 3.3 s | 560 MB | 648 MB |
 | `compress_hypercore_chunk()` | initial | 0.81 s | 59 MB | 69 MB |
+| `compress_hypercore_chunk(concurrently)` | initial | 0.81-0.86 s | 59 MB | 69 MB |
 | `VACUUM FULL`, hypercore chunk | initial | 0.82 s | 59 MB | 69 MB |
 | `compress_chunk()` recompress, heap chunk | 10% | 0.82 s | 107 MB | 200 MB |
 | `compress_chunk()` + `VACUUM`, heap chunk | 10% | 0.90 s | 126 MB | 172 MB |
 | `compress_chunk()` + `VACUUM FULL`, heap chunk | 10% | 1.11 s | 267 MB | 87 MB |
 | `compress_chunk()` recompress, hypercore chunk | 10% | 1.3 s | 187 MB | 214 MB |
 | `compress_hypercore_chunk()` | 10% | 0.78 s | 80 MB | 87 MB |
+| `compress_hypercore_chunk(concurrently)` | 10% | 0.79 s | 80 MB | 87 MB |
 | `VACUUM FULL`, hypercore chunk | 10% | 0.87 s | 139 MB | 87 MB |
 | `compress_chunk()` recompress, heap chunk | 1% | 0.69 s | 79 MB | 153 MB |
 | `compress_chunk()` + `VACUUM`, heap chunk | 1% | 0.73 s | 83 MB | 150 MB |
 | `compress_chunk()` + `VACUUM FULL`, heap chunk | 1% | 0.94 s | 226 MB | 80 MB |
 | `compress_chunk()` recompress, hypercore chunk | 1% | 1.05 s | 135 MB | 154 MB |
 | `compress_hypercore_chunk()` | 1% | 0.70 s | 74 MB | 80 MB |
+| `compress_hypercore_chunk(concurrently)` | 1% | 0.71 s | 74 MB | 80 MB |
 | `VACUUM FULL`, hypercore chunk | 1% | 0.78 s | 133 MB | 80 MB |
 
 With the delta rows in only 10 of the 100 devices, so that 90% of the
@@ -275,10 +301,12 @@ segments have no new rows:
 | `compress_chunk()` recompress, heap chunk | 10% | 0.09 s | 11 MB | 82 MB |
 | `compress_chunk()` + `VACUUM FULL`, heap chunk | 10% | 0.30 s | 133 MB | 71 MB |
 | `compress_hypercore_chunk()` | 10% | 0.18 s | 61 MB | 71 MB |
+| `compress_hypercore_chunk(concurrently)` | 10% | 0.19 s | 61 MB | 71 MB |
 | `VACUUM FULL`, hypercore chunk | 10% | 0.27 s | 120 MB | 71 MB |
 | `compress_chunk()` recompress, heap chunk | 1% | 0.08 s | 8 MB | 77 MB |
 | `compress_chunk()` + `VACUUM FULL`, heap chunk | 1% | 0.28 s | 129 MB | 70 MB |
 | `compress_hypercore_chunk()` | 1% | 0.17 s | 61 MB | 70 MB |
+| `compress_hypercore_chunk(concurrently)` | 1% | 0.18 s | 61 MB | 70 MB |
 | `VACUUM FULL`, hypercore chunk | 1% | 0.25 s | 120 MB | 70 MB |
 
 Observations:
@@ -305,15 +333,18 @@ Observations:
   rewrite copies the unchanged batches into a new relation. The rewrite
   still leaves no dead batches (70 MB vs 77-82 MB), and copying the
   unchanged segments brings it from 0.70 s down to 0.17 s.
+- Concurrent mode costs nothing measurable over ExclusiveLock mode when no
+  writes happen.
 - VACUUM FULL writes more WAL than `compress_hypercore_chunk()` since
   PostgreSQL's rewrite also logs the rowstore copy and the index builds
   differently, but produces the same result.
 
 Inserts during compression (4 pgbench clients inserting single rows into
 the chunk, 10% delta, about 140k inserts/s): in ExclusiveLock mode,
-inserts stall for the whole operation (one second at 290 inserts/s).
-Legacy heap recompression does not block inserts, but that is the path
-that is not MVCC-safe.
+inserts stall for the whole operation (one second at 290 inserts/s). In
+concurrent mode, the rate dips to about 75% for one second during the swap
+and never stalls. Legacy heap recompression does not block inserts either,
+but that is the path that is not MVCC-safe.
 
 ## Testing
 
@@ -321,12 +352,17 @@ that is not MVCC-safe.
   results before and after compression are equal; a chunk with recent
   rows stays partial; repeated runs are idempotent; merges of Hypercore
   chunks compress; dropped columns; VACUUM FULL.
-- **Isolation tests** (`hypercore_rewrite.spec`):
+- **Isolation tests** (`hypercore_rewrite.spec`,
+  `hypercore_compress_concurrent.spec`):
   - a REPEATABLE READ reader that took its snapshot before compression
     sees the same rows after, including rows deleted before and rows
     inserted during the compression;
   - in ExclusiveLock mode, inserts wait for the swap, and a DELETE or
     UPDATE makes the compression give up instead of deadlocking;
-  - two compressions of the same chunk serialize;
+  - in concurrent mode, inserts during the rewrite, between the
+    transactions, and in a transaction that stays open across the rewrite
+    are all caught up with; a DELETE or UPDATE makes the compression fail;
+    creating the slot waits for writing transactions;
+  - two compressions of the same chunk, in either mode, serialize;
   - readers are blocked only during the swap; a cursor open across the
     swap.

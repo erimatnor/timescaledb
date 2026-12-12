@@ -2714,7 +2714,7 @@ hypercore_relation_copy_for_cluster(Relation OldHypercore, Relation NewRowstore,
 	pgstat_progress_update_param(PROGRESS_CLUSTER_PHASE, PROGRESS_CLUSTER_PHASE_SEQ_SCAN_HEAP);
 
 	HypercoreRewrite *rw =
-		hypercore_rewrite_begin(OldHypercore, NewRowstore, new_crel, settings, &cutoffs);
+		hypercore_rewrite_begin(OldHypercore, NewRowstore, new_crel, settings, &cutoffs, NULL);
 	/* An unordered chunk stays unordered since its status is not changed */
 	hypercore_rewrite_add(rw, OldHypercore, old_crel, false);
 

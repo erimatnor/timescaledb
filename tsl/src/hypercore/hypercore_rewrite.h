@@ -7,9 +7,10 @@
 
 #include <postgres.h>
 #include <access/htup.h>
+#include <access/rewriteheap.h>
 #include <commands/vacuum.h>
-#include <fmgr.h>
 #include <utils/rel.h>
+#include <utils/snapshot.h>
 
 #include "ts_catalog/compression_settings.h"
 
@@ -35,6 +36,7 @@ typedef struct HypercoreRewriteStats
 	double batches_copied;		 /* old batches copied unchanged, frozen */
 	double tuples_dead;			 /* tuples dropped */
 	double tuples_recently_dead; /* dead tuples kept for older snapshots */
+	double tuples_skipped;		 /* tuples left to the catch-up */
 } HypercoreRewriteStats;
 
 /*
@@ -45,18 +47,20 @@ typedef enum HypercoreRewriteAction
 	HYPERCORE_REWRITE_DROP,		/* dead to every snapshot */
 	HYPERCORE_REWRITE_COMPRESS, /* visible to every snapshot */
 	HYPERCORE_REWRITE_KEEP,		/* anything else: copy with header */
+	HYPERCORE_REWRITE_SKIP,		/* inserted after the rewrite snapshot */
 } HypercoreRewriteAction;
 
 extern HypercoreRewriteAction hypercore_rewrite_classify(HeapTuple tuple, Buffer buf,
 														 TransactionId oldest_xmin,
+														 Snapshot snapshot,
 														 HypercoreRewriteStats *stats);
 
 extern HypercoreRewrite *hypercore_rewrite_begin(Relation dest_rel, Relation new_rel,
 												 Relation new_crel,
 												 const CompressionSettings *settings,
-												 const struct VacuumCutoffs *cutoffs);
+												 const struct VacuumCutoffs *cutoffs,
+												 Snapshot snapshot);
 extern void hypercore_rewrite_add(HypercoreRewrite *rw, Relation src_rel, Relation src_crel,
 								  bool src_unordered);
 extern void hypercore_rewrite_finish(HypercoreRewrite *rw, HypercoreRewriteStats *stats);
-
-extern void hypercore_compress_concurrently(FunctionCallInfo fcinfo, Oid relid);
+extern void hypercore_rewrite_insert_tuple(RewriteState rws, HeapTuple tuple, TransactionId xmin);

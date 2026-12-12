@@ -163,9 +163,6 @@ begin;
 call compress_hypercore_chunk(:'chunk1');
 ERROR:  compress_hypercore_chunk cannot run inside a transaction block
 rollback;
--- Concurrent mode is not supported yet
-call compress_hypercore_chunk(:'chunk1', concurrently => true);
-ERROR:  concurrent compression of hypercore chunks is not supported yet
 -- Not a Hypercore chunk
 create table plain(time timestamptz not null, value int);
 select create_hypertable('plain', 'time');

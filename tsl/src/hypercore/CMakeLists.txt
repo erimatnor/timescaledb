@@ -7,6 +7,7 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/direct_compress.c
     ${CMAKE_CURRENT_SOURCE_DIR}/hypercore_handler.c
     ${CMAKE_CURRENT_SOURCE_DIR}/hypercore_proxy.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/hypercore_catchup.c
     ${CMAKE_CURRENT_SOURCE_DIR}/hypercore_rewrite.c
     ${CMAKE_CURRENT_SOURCE_DIR}/relstats.c
     ${CMAKE_CURRENT_SOURCE_DIR}/utils.c

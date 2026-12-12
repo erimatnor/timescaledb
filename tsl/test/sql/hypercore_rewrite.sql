@@ -57,8 +57,6 @@ select * from chunk_layout(:'chunk1');
 begin;
 call compress_hypercore_chunk(:'chunk1');
 rollback;
--- Concurrent mode is not supported yet
-call compress_hypercore_chunk(:'chunk1', concurrently => true);
 -- Not a Hypercore chunk
 create table plain(time timestamptz not null, value int);
 select create_hypertable('plain', 'time');

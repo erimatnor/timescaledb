@@ -24,6 +24,10 @@
  *   copied with their original header via the rewriteheap module, which
  *   preserves visibility and update chains.
  *
+ * - With a rewrite snapshot (concurrent mode), tuples inserted by
+ *   transactions that the snapshot does not see are skipped, since the
+ *   catch-up decodes them from the WAL. See hypercore_catchup.c.
+ *
  * Frozen tuples are visible even if the inserting transaction aborts, so they
  * can only be written into a relation file created in the same
  * transaction. This is why the compressed relation is rewritten rather than
@@ -46,6 +50,7 @@
 #include <storage/procarray.h>
 #include <utils/lsyscache.h>
 #include <utils/memutils.h>
+#include <utils/snapmgr.h>
 #include <utils/sortsupport.h>
 #include <utils/tuplesort.h>
 #include <utils/tuplestore.h>
@@ -168,6 +173,7 @@ struct HypercoreRewrite
 	Relation new_crel; /* new compressed relation */
 	const CompressionSettings *settings;
 	struct VacuumCutoffs cutoffs;
+	Snapshot snapshot;		  /* rewrite snapshot in concurrent mode, or NULL */
 	TupleTableSlot *sortslot; /* dest_rel layout slot for mapped rows */
 
 	/*
@@ -206,6 +212,30 @@ xmax_lock_is_released(HeapTupleHeader htup)
 }
 
 /*
+ * Check if a snapshot sees the inserting transaction of a tuple.
+ *
+ * The caller has checked that the tuple is not dead, so an inserting
+ * transaction that is not in progress for the snapshot has committed.
+ */
+static bool
+xmin_visible_in_snapshot(HeapTupleHeader htup, Snapshot snapshot)
+{
+	TransactionId xmin = HeapTupleHeaderGetRawXmin(htup);
+
+	if (HeapTupleHeaderXminFrozen(htup) || !TransactionIdIsNormal(xmin))
+	{
+		return true;
+	}
+
+	if (XidInMVCCSnapshot(xmin, snapshot))
+	{
+		return false;
+	}
+
+	return HeapTupleHeaderXminCommitted(htup) || TransactionIdDidCommit(xmin);
+}
+
+/*
  * Classify a tuple for the rewrite.
  *
  * The caller must hold a lock on the buffer. On PG19, an exclusive lock is
@@ -214,18 +244,34 @@ xmax_lock_is_released(HeapTupleHeader htup)
  * A tuple is compressed only if its inserting transaction is committed and
  * precedes OldestXmin, and it is not deleted or locked. This is exactly the
  * set of tuples that every current and future snapshot sees.
+ *
+ * With a rewrite snapshot, tuples that the snapshot does not see as inserted
+ * are skipped, since the catch-up will insert them.
  */
 HypercoreRewriteAction
 hypercore_rewrite_classify(HeapTuple tuple, Buffer buf, TransactionId oldest_xmin,
-						   HypercoreRewriteStats *stats)
+						   Snapshot snapshot, HypercoreRewriteStats *stats)
 {
 	HeapTupleHeader htup = tuple->t_data;
+	HTSV_Result result = HeapTupleSatisfiesVacuum(tuple, oldest_xmin, buf);
 
-	switch (HeapTupleSatisfiesVacuum(tuple, oldest_xmin, buf))
+	if (result == HEAPTUPLE_DEAD)
+	{
+		stats->tuples_dead += 1;
+		return HYPERCORE_REWRITE_DROP;
+	}
+
+	if (snapshot != NULL && !xmin_visible_in_snapshot(htup, snapshot))
+	{
+		stats->tuples_skipped += 1;
+		return HYPERCORE_REWRITE_SKIP;
+	}
+
+	switch (result)
 	{
 		case HEAPTUPLE_DEAD:
-			stats->tuples_dead += 1;
-			return HYPERCORE_REWRITE_DROP;
+			pg_unreachable();
+			break;
 		case HEAPTUPLE_LIVE:
 			/*
 			 * LIVE means the inserter committed and the tuple is not deleted
@@ -258,14 +304,14 @@ hypercore_rewrite_classify(HeapTuple tuple, Buffer buf, TransactionId oldest_xmi
 }
 
 /*
- * Write a tuple through the rewrite with a frozen header.
+ * Write a new tuple through a rewrite, inserted by the given transaction.
  *
  * rewrite_heap_tuple() copies the visibility information of an "old" tuple
- * into the new one. Pass a template header that is frozen and not deleted,
- * so the tuple looks like one that the rewrite froze.
+ * into the new one. Pass a template header that is inserted by the given
+ * (committed or frozen) transaction and not deleted.
  */
-static void
-rewrite_insert_frozen_tuple(RewriteState rws, HeapTuple tuple)
+void
+hypercore_rewrite_insert_tuple(RewriteState rws, HeapTuple tuple, TransactionId xmin)
 {
 	HeapTupleHeaderData template_header;
 	HeapTupleData template = {
@@ -276,9 +322,16 @@ rewrite_insert_frozen_tuple(RewriteState rws, HeapTuple tuple)
 
 	memcpy(&template_header, tuple->t_data, SizeofHeapTupleHeader);
 	template_header.t_infomask &= ~HEAP_XACT_MASK;
-	template_header.t_infomask |= HEAP_XMIN_FROZEN | HEAP_XMAX_INVALID;
+	template_header.t_infomask |= HEAP_XMAX_INVALID;
 	template_header.t_infomask2 &= ~HEAP2_XACT_MASK;
-	HeapTupleHeaderSetXmin(&template_header, FrozenTransactionId);
+
+	/* Hint bits for a normal xmin are left for readers to set */
+	if (xmin == FrozenTransactionId)
+	{
+		template_header.t_infomask |= HEAP_XMIN_FROZEN;
+	}
+
+	HeapTupleHeaderSetXmin(&template_header, xmin);
 	HeapTupleHeaderSetXmax(&template_header, InvalidTransactionId);
 	HeapTupleHeaderSetCmin(&template_header, FirstCommandId);
 	ItemPointerSetInvalid(&template_header.t_ctid);
@@ -288,20 +341,22 @@ rewrite_insert_frozen_tuple(RewriteState rws, HeapTuple tuple)
 }
 
 /*
- * Write a new compressed batch with a frozen header.
+ * Write a new compressed batch with a frozen header, so the batch looks
+ * like a tuple that the rewrite froze.
  */
 static void
 rewrite_insert_frozen(BulkWriter *writer, HeapTuple tuple)
 {
 	HypercoreRewrite *rw = writer->insert_arg;
 
-	rewrite_insert_frozen_tuple(rw->frozen_rws, tuple);
+	hypercore_rewrite_insert_tuple(rw->frozen_rws, tuple, FrozenTransactionId);
 	rw->stats.batches_compressed += 1;
 }
 
 HypercoreRewrite *
 hypercore_rewrite_begin(Relation dest_rel, Relation new_rel, Relation new_crel,
-						const CompressionSettings *settings, const struct VacuumCutoffs *cutoffs)
+						const CompressionSettings *settings, const struct VacuumCutoffs *cutoffs,
+						Snapshot snapshot)
 {
 	HypercoreRewrite *rw = palloc0_object(HypercoreRewrite);
 	AttrNumber *keys;
@@ -314,6 +369,8 @@ hypercore_rewrite_begin(Relation dest_rel, Relation new_rel, Relation new_crel,
 	rw->new_crel = new_crel;
 	rw->settings = settings;
 	rw->cutoffs = *cutoffs;
+	rw->snapshot = snapshot;
+
 	/*
 	 * Sort rows and batches by segment only, not by all columns, and sort the
 	 * rows of each segment by the orderby columns when the segment is
@@ -446,7 +503,11 @@ rewrite_rowstore(HypercoreRewrite *rw, Relation src_rel)
 			CHECK_FOR_INTERRUPTS();
 
 			lock_tuple_buffer(buf);
-			action = hypercore_rewrite_classify(tuple, buf, rw->cutoffs.OldestXmin, &rw->stats);
+			action = hypercore_rewrite_classify(tuple,
+												buf,
+												rw->cutoffs.OldestXmin,
+												rw->snapshot,
+												&rw->stats);
 			LockBuffer(buf, BUFFER_LOCK_UNLOCK);
 
 			switch (action)
@@ -454,6 +515,8 @@ rewrite_rowstore(HypercoreRewrite *rw, Relation src_rel)
 				case HYPERCORE_REWRITE_DROP:
 					/* The rewrite module needs to see dead tuples for update chains */
 					rewrite_heap_dead_tuple(rws, tuple);
+					break;
+				case HYPERCORE_REWRITE_SKIP:
 					break;
 				case HYPERCORE_REWRITE_KEEP:
 				{
@@ -525,13 +588,19 @@ rewrite_compressed(HypercoreRewrite *rw, Relation src_rel, Relation src_crel)
 		CHECK_FOR_INTERRUPTS();
 
 		lock_tuple_buffer(buf);
-		action = hypercore_rewrite_classify(tuple, buf, rw->cutoffs.OldestXmin, &rw->stats);
+		action = hypercore_rewrite_classify(tuple,
+											buf,
+											rw->cutoffs.OldestXmin,
+											rw->snapshot,
+											&rw->stats);
 		LockBuffer(buf, BUFFER_LOCK_UNLOCK);
 
 		switch (action)
 		{
 			case HYPERCORE_REWRITE_DROP:
 				rewrite_heap_dead_tuple(rws, tuple);
+				break;
+			case HYPERCORE_REWRITE_SKIP:
 				break;
 			case HYPERCORE_REWRITE_KEEP:
 			{
@@ -640,7 +709,7 @@ copy_batch(HypercoreRewrite *rw, TupleTableSlot *slot)
 	bool shouldfree;
 	HeapTuple tuple = ExecFetchSlotHeapTuple(slot, false, &shouldfree);
 
-	rewrite_insert_frozen_tuple(rw->frozen_rws, tuple);
+	hypercore_rewrite_insert_tuple(rw->frozen_rws, tuple, FrozenTransactionId);
 	rw->stats.batches_copied += 1;
 
 	if (shouldfree)
@@ -845,16 +914,4 @@ hypercore_rewrite_finish(HypercoreRewrite *rw, HypercoreRewriteStats *stats)
 	}
 
 	pfree(rw);
-}
-
-/*
- * Compress a Hypercore chunk without blocking writers, using logical decoding
- * to catch up with concurrent changes.
- */
-void
-hypercore_compress_concurrently(FunctionCallInfo fcinfo, Oid relid)
-{
-	ereport(ERROR,
-			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-			 errmsg("concurrent compression of hypercore chunks is not supported yet")));
 }
