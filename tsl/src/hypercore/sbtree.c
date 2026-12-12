@@ -126,6 +126,14 @@ typedef struct SBTreeScanState
 	 */
 	bool segment_mode;
 	bool segment_mode_initialized; /* The fields above are set up */
+
+	/*
+	 * Number of leading (segmentby) prefix columns. In segment mode, an
+	 * index with prefix columns returns its entries in the order of the
+	 * inner btree, which orders them by the prefix, and applies only the
+	 * scan keys on the prefix columns.
+	 */
+	int nprefix;
 	SBTreeMerge *merge;
 
 	/* An equality probe on all key columns, instead of the merge */
@@ -1323,6 +1331,7 @@ sbtree_init_segment_mode(SBTreeScanState *state, Relation rel)
 	}
 
 	state->segment_mode_initialized = true;
+	state->nprefix = Max(IndexRelationGetNumberOfKeyAttributes(rel) - 2, 0);
 
 	/* Resolve the type's comparison function for boundary checks */
 	if (rel->rd_index->indnatts > 0)
@@ -1330,11 +1339,11 @@ sbtree_init_segment_mode(SBTreeScanState *state, Relation rel)
 		Relation heap_rel = RelationIdGetRelation(rel->rd_index->indrelid);
 		Form_pg_attribute attr =
 			TupleDescAttr(RelationGetDescr(heap_rel),
-						  AttrNumberGetAttrOffset(rel->rd_index->indkey.values[0]));
+						  AttrNumberGetAttrOffset(rel->rd_index->indkey.values[state->nprefix]));
 		TypeCacheEntry *tce = lookup_type_cache(attr->atttypid, TYPECACHE_BTREE_OPFAMILY);
 
 		state->typid = attr->atttypid;
-		state->collation = rel->rd_indcollation[0];
+		state->collation = rel->rd_indcollation[state->nprefix];
 		state->cmp_proc =
 			get_opfamily_proc(tce->btree_opf, tce->type_id, tce->type_id, BTORDER_PROC);
 		fmgr_info(state->cmp_proc, &state->cmp_finfo);
@@ -1468,7 +1477,6 @@ sbtree_rescan(IndexScanDesc scan, ScanKey scankey, int nscankeys, ScanKey orderb
 	}
 
 	sbtree_init_segment_mode(state, scan->indexRelation);
-	sbtree_translate_scankeys(state, scankey, nscankeys);
 	state->checked_spanning = false;
 
 	/*
@@ -1479,6 +1487,34 @@ sbtree_rescan(IndexScanDesc scan, ScanKey scankey, int nscankeys, ScanKey orderb
 	 */
 	state->btree_scan->xs_snapshot = scan->xs_snapshot;
 	state->btree_scan->heapRelation = scan->heapRelation;
+
+	if (state->nprefix > 0)
+	{
+		/*
+		 * The prefix columns of the inner btree hold the values of the
+		 * segmentby columns, so scan keys on them apply as is. Keys on the
+		 * value column are left to the caller, which filters the rows of
+		 * the segments.
+		 */
+		ScanKeyData *keys = palloc(sizeof(ScanKeyData) * Max(nscankeys, 1));
+		int nkeys = 0;
+
+		for (int i = 0; i < nscankeys; i++)
+		{
+			if (scankey[i].sk_attno <= state->nprefix)
+			{
+				keys[nkeys++] = scankey[i];
+			}
+		}
+
+		state->qual_kind = SB_NONE;
+		state->btree_scan->numberOfKeys = nkeys;
+		btrescan(state->btree_scan, nkeys > 0 ? keys : NULL, nkeys, NULL, 0);
+		pfree(keys);
+		return;
+	}
+
+	sbtree_translate_scankeys(state, scankey, nscankeys);
 
 	/*
 	 * The sparse btree is a pruning index: it finds a superset of candidate
@@ -1567,6 +1603,44 @@ sbtree_gettuple(IndexScanDesc scan, ScanDirection dir)
 
 		scan->xs_recheck = sbtree_merge_needs_recheck(state->merge);
 		return found;
+	}
+
+	if (state->nprefix > 0)
+	{
+		const TupleDesc itupdesc = RelationGetDescr(scan->indexRelation);
+
+		while (btgettuple(state->btree_scan, dir))
+		{
+			bool maxnull;
+			bool minnull;
+
+			/*
+			 * Skip the extra entry of a segment with both NULL and non-NULL
+			 * values, as below. Both entries have the segment's prefix, so
+			 * the order is the same either way.
+			 */
+			(void)
+				index_getattr(state->btree_scan->xs_itup, state->nprefix + 1, itupdesc, &maxnull);
+
+			if (maxnull)
+			{
+				(void) index_getattr(state->btree_scan->xs_itup,
+									 state->nprefix + 2,
+									 itupdesc,
+									 &minnull);
+
+				if (!minnull)
+				{
+					continue;
+				}
+			}
+
+			scan->xs_heaptid = state->btree_scan->xs_heaptid;
+			scan->xs_recheck = true;
+			return true;
+		}
+
+		return false;
 	}
 
 	for (;;)

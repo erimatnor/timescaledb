@@ -74,6 +74,12 @@ typedef struct ArrowIndexScanPath
 	Oid indexoid;		   /* OID of the index driving the scan */
 	List *indexquals;	   /* RestrictInfos pushed to the index for pruning */
 	List *indexqual_exprs; /* The qual exprs (scan-var form) pushed to the index */
+
+	/*
+	 * Direction of the index scan for a path ordered by the segmentby prefix
+	 * of a sparse btree, or NoMovementScanDirection for an unordered path
+	 */
+	ScanDirection indexdir;
 } ArrowIndexScanPath;
 
 /* ------------------------------------------------------------------------
@@ -91,6 +97,7 @@ typedef struct ArrowIndexScanState
 
 	/* Index scan state */
 	Oid indexoid;
+	ScanDirection indexdir; /* See ArrowIndexScanPath */
 	Relation index_rel;
 	ScanKey scankeys;
 	int nscankeys;
@@ -285,12 +292,14 @@ arrow_index_scan_fetch(void *fetch_state, ScanDirection direction, TupleTableSlo
 	 * slot was consumed outside of it, so force a fresh TID fetch.
 	 */
 	IndexScanDesc scan = cstate->index_scandesc;
+	const ScanDirection indexdir =
+		ScanDirectionIsNoMovement(cstate->indexdir) ? direction : cstate->indexdir;
 
 	scan->xs_heap_continue = false;
 
 	if (cstate->pstate == NULL)
 	{
-		return index_getnext_slot(scan, direction, slot);
+		return index_getnext_slot(scan, indexdir, slot);
 	}
 
 	/* As index_getnext_slot(), but only fetch the TIDs this participant claims */
@@ -298,7 +307,7 @@ arrow_index_scan_fetch(void *fetch_state, ScanDirection direction, TupleTableSlo
 	{
 		if (!scan->xs_heap_continue)
 		{
-			ItemPointer tid = index_getnext_tid(scan, direction);
+			ItemPointer tid = index_getnext_tid(scan, indexdir);
 
 			if (tid == NULL)
 			{
@@ -464,6 +473,11 @@ arrow_index_scan_explain(CustomScanState *node, List *ancestors, ExplainState *e
 
 	ExplainPropertyText("Index", RelationGetRelationName(cstate->index_rel), es);
 
+	if (ScanDirectionIsBackward(cstate->indexdir))
+	{
+		ExplainPropertyText("Scan Direction", "Backward", es);
+	}
+
 	if (cstate->indexqual_exprs != NIL)
 	{
 		ts_show_scan_qual(cstate->indexqual_exprs, "Pruning Cond", &node->ss.ps, ancestors, es);
@@ -619,7 +633,9 @@ arrow_index_scan_plan_create(PlannerInfo *root, RelOptInfo *rel, CustomPath *bes
 
 	plan->scan.plan.qual = qpi.nonsegmentby_quals;
 	plan->custom_exprs = list_make3(qpi.vectorized_quals, qpi.segmentby_quals, NIL);
-	plan->custom_private = list_make2(makeInteger((int) aipath->indexoid), aipath->indexqual_exprs);
+	plan->custom_private = list_make3(makeInteger((int) aipath->indexoid),
+									  aipath->indexqual_exprs,
+									  makeInteger((int) aipath->indexdir));
 
 	RelationClose(relation);
 
@@ -638,6 +654,7 @@ arrow_index_scan_state_create(CustomScan *cscan)
 	cstate->segmentby_quals = lsecond(cscan->custom_exprs);
 	cstate->indexoid = (Oid) intVal(linitial(cscan->custom_private));
 	cstate->indexqual_exprs = (List *) lsecond(cscan->custom_private);
+	cstate->indexdir = (ScanDirection) intVal(lthird(cscan->custom_private));
 
 	/*
 	 * The segmentby quals are initialized in arrow_index_scan_begin() since
@@ -767,7 +784,7 @@ cost_arrow_index_scan(ArrowIndexScanPath *aipath, PlannerInfo *root, RelOptInfo 
  * operator in the index's operator family.
  */
 static bool
-match_restriction_to_zonemap(RestrictInfo *rinfo, IndexOptInfo *index)
+match_restriction_to_zonemap(RestrictInfo *rinfo, IndexOptInfo *index, int ncolumns)
 {
 	Expr *clause = rinfo->clause;
 
@@ -794,7 +811,7 @@ match_restriction_to_zonemap(RestrictInfo *rinfo, IndexOptInfo *index)
 		return false;
 	}
 
-	for (int i = 0; i < index->nkeycolumns; i++)
+	for (int i = 0; i < ncolumns; i++)
 	{
 		if (index->indexkeys[i] != var->varattno)
 		{
@@ -856,6 +873,7 @@ arrow_index_scan_path_create(PlannerInfo *root, RelOptInfo *rel, IndexOptInfo *i
 	aipath->indexoid = index->indexoid;
 	aipath->indexquals = indexquals;
 	aipath->indexqual_exprs = NIL;
+	aipath->indexdir = NoMovementScanDirection;
 
 	foreach (lc, indexquals)
 	{
@@ -866,6 +884,101 @@ arrow_index_scan_path_create(PlannerInfo *root, RelOptInfo *rel, IndexOptInfo *i
 	cost_arrow_index_scan(aipath, root, rel);
 
 	return cpath;
+}
+
+/*
+ * Match the relation's restriction clauses to the first columns of an index.
+ */
+static List *
+match_restrictions(RelOptInfo *rel, IndexOptInfo *index, int ncolumns)
+{
+	List *indexquals = NIL;
+	ListCell *lc;
+
+	foreach (lc, rel->baserestrictinfo)
+	{
+		RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
+
+		if (rinfo->pseudoconstant)
+		{
+			continue;
+		}
+
+		/* The qual must reference only this relation */
+		if (!bms_equal(rinfo->clause_relids, rel->relids))
+		{
+			continue;
+		}
+
+		if (match_restriction_to_zonemap(rinfo, index, ncolumns))
+		{
+			indexquals = lappend(indexquals, rinfo);
+		}
+	}
+
+	return indexquals;
+}
+
+/*
+ * Add paths ordered by the prefix columns of a sparse btree.
+ *
+ * The leading columns of a sparse btree are segmentby columns, and the inner
+ * btree orders its entries by them, so a scan of the entries in segment mode
+ * returns the segments and rowstore rows in the order of the prefix. The rows
+ * of a segment all have the segment's prefix. A query that only needs the
+ * order of the prefix, such as "max(device)" or "ORDER BY device", can then
+ * read segments without decompressing the value column to order their rows,
+ * as a regular index scan on the index must.
+ */
+static void
+add_prefix_ordered_paths(PlannerInfo *root, RelOptInfo *rel, IndexOptInfo *index)
+{
+	const int nprefix = index->nkeycolumns - 2;
+	IndexOptInfo prefix_index = *index;
+	List *indexquals = match_restrictions(rel, index, nprefix);
+	static const ScanDirection dirs[] = { ForwardScanDirection, BackwardScanDirection };
+
+	Assert(nprefix > 0);
+
+	/*
+	 * The path reads only as many segments as the query needs, so it is for
+	 * queries with a limit on the number of rows, such as the subqueries of
+	 * min() and max(). Without one, a scan of the table is as good, and the
+	 * path could push out an index path with the same pathkeys, which
+	 * SkipScan needs for DISTINCT.
+	 */
+	if (root->limit_tuples <= 0)
+	{
+		return;
+	}
+
+	/* The pathkeys of the prefix columns only */
+	prefix_index.nkeycolumns = nprefix;
+
+	for (size_t i = 0; i < lengthof(dirs); i++)
+	{
+		List *pathkeys = build_index_pathkeys(root, &prefix_index, dirs[i]);
+
+		/*
+		 * Only offer the path when the order of the prefix is all the query
+		 * needs. A query that also needs the order of the value column is
+		 * better served by an ordered scan of the index, which merges the
+		 * rows of the segments, than by sorting the rows of each prefix
+		 * group on top of this path.
+		 */
+		if (pathkeys == NIL || root->query_pathkeys == NIL ||
+			!pathkeys_contained_in(root->query_pathkeys, pathkeys))
+		{
+			continue;
+		}
+
+		ArrowIndexScanPath *aipath =
+			(ArrowIndexScanPath *) arrow_index_scan_path_create(root, rel, index, indexquals, 0);
+
+		aipath->indexdir = dirs[i];
+		aipath->custom_path.path.pathkeys = pathkeys;
+		add_path(rel, &aipath->custom_path.path);
+	}
 }
 
 /*
@@ -895,39 +1008,18 @@ arrow_index_scan_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Hypertable
 		}
 
 		/*
-		 * Segment mode only handles a sparse btree on a single column. An
-		 * index with leading segmentby columns is used by regular index
-		 * scans.
+		 * Segment mode prunes segments on the value column only for a sparse
+		 * btree on a single column. An index with leading segmentby columns
+		 * gives paths ordered by those columns.
 		 */
 		if (ts_is_sbtree_am(ts_get_rel_am(index->indexoid)) && index->nkeycolumns > 2)
 		{
+			add_prefix_ordered_paths(root, rel, index);
 			continue;
 		}
 
 		/* Match restriction clauses to the index */
-		List *indexquals = NIL;
-		ListCell *lc2;
-
-		foreach (lc2, rel->baserestrictinfo)
-		{
-			RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc2);
-
-			if (rinfo->pseudoconstant)
-			{
-				continue;
-			}
-
-			/* The qual must reference only this relation */
-			if (!bms_equal(rinfo->clause_relids, rel->relids))
-			{
-				continue;
-			}
-
-			if (match_restriction_to_zonemap(rinfo, index))
-			{
-				indexquals = lappend(indexquals, rinfo);
-			}
-		}
+		List *indexquals = match_restrictions(rel, index, index->nkeycolumns);
 
 		if (indexquals == NIL)
 		{

@@ -425,6 +425,56 @@ GROUP BY d ORDER BY d;
 RESET enable_sort;
 RESET enable_seqscan;
 
+-- A query that only needs the order of the segmentby prefix reads the
+-- segments in the order of the index entries with ArrowIndexScan, without
+-- decompressing the value column to order the rows of a segment.
+CREATE FUNCTION decompressions(q text) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE
+  ln text;
+  n int := 0;
+BEGIN
+  FOR ln IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, '
+                    'BUFFERS OFF, decompress_cache_stats) ' || q LOOP
+    IF ln LIKE 'Array: %' THEN
+      n := coalesce((regexp_match(ln, 'decompress count=(\d+)'))[1]::int, 0);
+    END IF;
+  END LOOP;
+  RETURN n;
+END $$;
+
+EXPLAIN (COSTS OFF)
+SELECT device FROM :ord_chunk WHERE device IS NOT NULL ORDER BY device DESC LIMIT 1;
+SELECT decompressions(format('SELECT max(device) FROM %s', :'ord_chunk'));
+EXPLAIN (COSTS OFF)
+SELECT device, time FROM :ord_chunk ORDER BY device LIMIT 5;
+EXPLAIN (COSTS OFF)
+SELECT device, time FROM :ord_chunk WHERE device < 100 ORDER BY device DESC LIMIT 5;
+-- Without a limit, a scan of the table is as good
+EXPLAIN (COSTS OFF)
+SELECT device, count(*) FROM :ord_chunk WHERE device < 100 GROUP BY device ORDER BY device;
+-- The order of the value column is still the ordered scan's
+EXPLAIN (COSTS OFF)
+SELECT device, time FROM :ord_chunk ORDER BY device, time LIMIT 5;
+DROP FUNCTION decompressions;
+
+SELECT min(device), max(device) FROM :ord_chunk;
+SELECT min(device), max(device) FROM ordered_ref;
+SELECT (SELECT array_agg(device) FROM (SELECT device FROM :ord_chunk
+                                       ORDER BY device DESC LIMIT 2500) s) =
+       (SELECT array_agg(device) FROM (SELECT device FROM ordered_ref
+                                       ORDER BY device DESC LIMIT 2500) r)
+       AS same_desc,
+       (SELECT array_agg(device) FROM (SELECT device FROM :ord_chunk
+                                       ORDER BY device) s) =
+       (SELECT array_agg(device) FROM (SELECT device FROM ordered_ref
+                                       ORDER BY device) r)
+       AS same_asc;
+(SELECT device, count(*), sum(temp) FROM :ord_chunk
+ WHERE device < 100 GROUP BY device ORDER BY device)
+EXCEPT ALL
+(SELECT device, count(*), sum(temp) FROM ordered_ref
+ WHERE device < 100 GROUP BY device ORDER BY device);
+
 DROP FUNCTION ordk_check;
 
 -- Segments ordered by time in descending order, with integer, date and
