@@ -630,6 +630,37 @@ span_ensure(Relation index, Relation heaprel, const SBTreeSpanEntry *span)
 }
 
 /*
+ * Get the span bound of the index, for adding to values with
+ * sbtree_span_add(). Returns false if there is no bound.
+ *
+ * A scan can read the bound once: the bound is raised before a wider entry
+ * is inserted, and an entry inserted after the scan's snapshot was taken
+ * points to rows that the scan does not see.
+ */
+bool
+sbtree_span_fetch(Relation index, Relation heaprel, SBTreeSpan *span)
+{
+	if (heaprel == NULL)
+	{
+		return false;
+	}
+
+	SBTreeSpanEntry spanentry;
+
+	span_get(index, heaprel, &spanentry);
+
+	if (!spanentry.bounded)
+	{
+		return false;
+	}
+
+	span->typid = sbtree_value_type(index);
+	span->ispan = spanentry.ispan;
+	span->fspan = spanentry.fspan;
+	return true;
+}
+
+/*
  * Get the upper bound on the max of the entries that can contain a value:
  * the value plus the span bound of the index. Returns false if there is no
  * bound. The value must have the type of the value column.
@@ -637,23 +668,20 @@ span_ensure(Relation index, Relation heaprel, const SBTreeSpanEntry *span)
 bool
 sbtree_span_upper_bound(Relation index, Relation heaprel, Datum value, Datum *bound)
 {
-	const Oid typid = sbtree_value_type(index);
+	SBTreeSpan span;
+
+	return sbtree_span_fetch(index, heaprel, &span) && sbtree_span_add(&span, value, bound);
+}
+
+/*
+ * Add a span bound to a value of the value column, rounding up. Returns
+ * false if the result does not fit the type.
+ */
+bool
+sbtree_span_add(const SBTreeSpan *span, Datum value, Datum *bound)
+{
+	const Oid typid = span->typid;
 	const SBTreeSpanKind kind = span_kind(typid);
-
-	if (heaprel == NULL)
-	{
-		return false;
-	}
-
-	SBTreeSpanEntry spanentry;
-	const SBTreeSpanEntry *span = &spanentry;
-
-	span_get(index, heaprel, &spanentry);
-
-	if (!span->bounded)
-	{
-		return false;
-	}
 
 	if (kind == SBTREE_SPAN_NONE)
 	{

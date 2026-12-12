@@ -29,11 +29,16 @@
  *   lazily, so "ORDER BY ... DESC LIMIT n" reads only the segments it needs.
  *
  * - For ascending output, entries must be opened in order of their minimum.
- *   The index is not ordered on the minimum, so the qualifying entries are
- *   read up front (without decompressing anything) and sorted by their
- *   minimum. Segments are still opened lazily. A bound on the span of
- *   segments would allow reading the entries lazily too (see
- *   sbtree.README.md).
+ *   The inner btree is scanned in ascending maximum order, and the entries
+ *   read wait in a heap ordered by their minimum. An entry that is not yet
+ *   read has a maximum of at least that of the last entry read, and so a
+ *   minimum of at least that maximum minus the span bound W of the index
+ *   (the largest maximum minus minimum of an entry). The entry with the
+ *   smallest minimum in the heap can therefore be opened once the last
+ *   entry read has a maximum of at least its minimum plus W. Entries are
+ *   read lazily, so "ORDER BY ... LIMIT n" reads only the entries up to the
+ *   segments it needs plus W. Without a bound, the entries of a prefix
+ *   group are all read before the first one is opened.
  *
  * Opening a compressed segment decompresses only the indexed column, applies
  * the scan keys on the indexed column to each row, and sorts the remaining
@@ -252,12 +257,25 @@ struct SBTreeMerge
 	Datum *cur_prefix;
 	bool *cur_prefixnull;
 
-	/* Entries sorted by their minimum, for ascending output */
-	SBTreeEntry *entries;
-	int nentries;
-	int next_entry;
+	/*
+	 * For ascending output: the entries of the current prefix group that
+	 * are read but not opened, in a heap ordered by their minimum, and the
+	 * maximum of the last entry read
+	 */
+	SBTreeEntry *pending;
+	int npending;
+	int pending_capacity;
+	bool group_done; /* All entries of the current group are read */
+	int read_group;	 /* Group of the last entry read */
+	Datum last_max;
+	bool last_maxnull;
+	bool have_span;
+	SBTreeSpan span; /* Span bound of the index, if have_span */
 
-	/* Next entry of the inner scan, for descending output */
+	/*
+	 * Next entry of the inner scan: for descending output, the next entry to
+	 * open, and for ascending output, the first entry of the next group
+	 */
 	SBTreeEntry lookahead;
 	bool have_lookahead;
 	bool inner_done;
@@ -356,21 +374,11 @@ compare_row_values(const void *a, const void *b, void *arg)
 	return (ra->row > rb->row) - (ra->row < rb->row);
 }
 
-/* Order entries by prefix and then by the first value of their rows */
-static int
-compare_entries_by_bound(const void *a, const void *b, void *arg)
+/* Check if an entry's first row comes before another's in output order */
+static inline bool
+entry_before(const SBTreeMerge *merge, const SBTreeEntry *a, const SBTreeEntry *b)
 {
-	const SBTreeMerge *merge = arg;
-	const SBTreeEntry *ea = a;
-	const SBTreeEntry *eb = b;
-	const int cmp = compare_prefix(merge, ea->prefix, ea->prefixnull, eb->prefix, eb->prefixnull);
-
-	if (cmp != 0)
-	{
-		return cmp;
-	}
-
-	return compare_output(merge, ea->bound, ea->boundnull, eb->bound, eb->boundnull);
+	return compare_output(merge, a->bound, a->boundnull, b->bound, b->boundnull) < 0;
 }
 
 /*
@@ -1688,14 +1696,208 @@ open_entry(SBTreeMerge *merge, const SBTreeEntry *entry, Snapshot snapshot)
 }
 
 /*
+ * Add an entry to the heap of pending entries, for ascending output.
+ */
+static void
+pending_push(SBTreeMerge *merge, const SBTreeEntry *entry)
+{
+	if (merge->npending >= merge->pending_capacity)
+	{
+		merge->pending_capacity = merge->pending_capacity == 0 ? 16 : merge->pending_capacity * 2;
+
+		if (merge->pending == NULL)
+		{
+			merge->pending =
+				MemoryContextAlloc(merge->scan_mcxt, sizeof(SBTreeEntry) * merge->pending_capacity);
+		}
+		else
+		{
+			merge->pending =
+				repalloc(merge->pending, sizeof(SBTreeEntry) * merge->pending_capacity);
+		}
+	}
+
+	int i = merge->npending++;
+
+	while (i > 0)
+	{
+		const int parent = (i - 1) / 2;
+
+		if (!entry_before(merge, entry, &merge->pending[parent]))
+		{
+			break;
+		}
+
+		merge->pending[i] = merge->pending[parent];
+		i = parent;
+	}
+
+	merge->pending[i] = *entry;
+}
+
+/*
+ * Remove the entry at the top of the heap of pending entries.
+ */
+static void
+pending_pop(SBTreeMerge *merge)
+{
+	Assert(merge->npending > 0);
+
+	const SBTreeEntry last = merge->pending[--merge->npending];
+	const int n = merge->npending;
+	int i = 0;
+
+	if (n == 0)
+	{
+		return;
+	}
+
+	for (;;)
+	{
+		int child = 2 * i + 1;
+
+		if (child >= n)
+		{
+			break;
+		}
+
+		if (child + 1 < n &&
+			entry_before(merge, &merge->pending[child + 1], &merge->pending[child]))
+		{
+			child++;
+		}
+
+		if (!entry_before(merge, &merge->pending[child], &last))
+		{
+			break;
+		}
+
+		merge->pending[i] = merge->pending[child];
+		i = child;
+	}
+
+	merge->pending[i] = last;
+}
+
+/*
+ * Check if no entry that is not yet read can have a row before the first row
+ * of a pending entry, for ascending output. The entries of a group are read
+ * in ascending maximum order, with the NULL entries where the index puts
+ * NULLs.
+ */
+static bool
+pending_entry_is_first(const SBTreeMerge *merge, const SBTreeEntry *entry)
+{
+	/* NULLs first are output first, and NULLs last are read last */
+	if (entry->boundnull)
+	{
+		return true;
+	}
+
+	/* With NULLs last, all non-NULL entries are read before a NULL entry */
+	if (merge->last_maxnull)
+	{
+		return !merge->nulls_first;
+	}
+
+	/* An entry not yet read has a minimum of at least last_max - W */
+	Datum limit;
+
+	return merge->have_span && sbtree_span_add(&merge->span, entry->bound, &limit) &&
+		   compare_values(merge, limit, merge->last_max) <= 0;
+}
+
+/*
+ * Get the next entry to open for ascending output, without consuming it.
+ * Entries are read until the pending entry with the smallest minimum is
+ * known to come first.
+ */
+static SBTreeEntry *
+peek_next_entry_asc(SBTreeMerge *merge)
+{
+	for (;;)
+	{
+		if (merge->npending > 0)
+		{
+			SBTreeEntry *top = &merge->pending[0];
+
+			if (merge->group_done || pending_entry_is_first(merge, top))
+			{
+				return top;
+			}
+		}
+		else if (merge->group_done)
+		{
+			if (!merge->have_lookahead)
+			{
+				return NULL;
+			}
+
+			/* Start reading the next group with its first entry */
+			merge->have_lookahead = false;
+			merge->group_done = merge->inner_done;
+			merge->last_max = merge->lookahead.max;
+			merge->last_maxnull = merge->lookahead.maxnull;
+			pending_push(merge, &merge->lookahead);
+			continue;
+		}
+
+		SBTreeEntry entry;
+
+		if (!inner_next_entry(merge, merge->inner_dir, merge->scan_mcxt, &entry))
+		{
+			merge->inner_done = true;
+			merge->group_done = true;
+			continue;
+		}
+
+		/*
+		 * The entries arrive in index order, so an entry starts a new group
+		 * if its prefix differs from that of the last entry read.
+		 */
+		const bool new_group =
+			merge->read_group == 0 ||
+			(merge->nprefix > 0 && compare_prefix(merge,
+												  entry.prefix,
+												  entry.prefixnull,
+												  merge->lookahead.prefix,
+												  merge->lookahead.prefixnull) != 0);
+
+		if (new_group)
+		{
+			merge->read_group++;
+		}
+
+		entry.group = merge->read_group;
+
+		if (new_group && merge->read_group > 1)
+		{
+			/* Hold the entry until the current group is done */
+			merge->lookahead = entry;
+			merge->have_lookahead = true;
+			merge->group_done = true;
+			continue;
+		}
+
+		/* The last entry read, for comparing prefixes */
+		merge->lookahead = entry;
+		merge->last_max = entry.max;
+		merge->last_maxnull = entry.maxnull;
+		pending_push(merge, &entry);
+	}
+}
+
+/*
  * Get the next entry to open, without consuming it.
  */
+static SBTreeEntry *peek_next_entry_asc(SBTreeMerge *merge);
+
 static SBTreeEntry *
 peek_next_entry(SBTreeMerge *merge)
 {
 	if (merge->asc)
 	{
-		return merge->next_entry < merge->nentries ? &merge->entries[merge->next_entry] : NULL;
+		return peek_next_entry_asc(merge);
 	}
 
 	if (!merge->have_lookahead && !merge->inner_done)
@@ -1765,7 +1967,8 @@ consume_next_entry(SBTreeMerge *merge, const SBTreeEntry *entry)
 
 	if (merge->asc)
 	{
-		merge->next_entry++;
+		Assert(entry == &merge->pending[0]);
+		pending_pop(merge);
 	}
 	else
 	{
@@ -1959,9 +2162,13 @@ sbtree_merge_rescan(SBTreeMerge *merge, ScanKey scankeys, int nscankeys)
 	merge->cur_group = 0;
 	merge->cur_prefix = NULL;
 	merge->cur_prefixnull = NULL;
-	merge->entries = NULL;
-	merge->nentries = 0;
-	merge->next_entry = 0;
+	merge->pending = NULL;
+	merge->npending = 0;
+	merge->pending_capacity = 0;
+	merge->group_done = false;
+	merge->read_group = 0;
+	merge->last_maxnull = false;
+	merge->have_span = false;
 	merge->have_lookahead = false;
 	merge->inner_done = false;
 	merge->heap = NULL;
@@ -2054,51 +2261,10 @@ merge_start(SBTreeMerge *merge, IndexScanDesc scan, ScanDirection dir)
 
 	inner_rescan(merge, merge->inner_keys, merge->ninner_keys);
 
+	/* Ascending output reads entries lazily within the span bound */
 	if (merge->asc)
 	{
-		/*
-		 * Read the qualifying entries and sort them by prefix and then by
-		 * their minimum, which is the order in which they must be opened.
-		 */
-		int capacity = 64;
-		SBTreeEntry entry;
-
-		merge->entries = MemoryContextAlloc(merge->scan_mcxt, sizeof(SBTreeEntry) * capacity);
-
-		while (inner_next_entry(merge, merge->inner_dir, merge->scan_mcxt, &entry))
-		{
-			if (merge->nentries >= capacity)
-			{
-				capacity *= 2;
-				merge->entries = repalloc(merge->entries, sizeof(SBTreeEntry) * capacity);
-			}
-
-			merge->entries[merge->nentries++] = entry;
-		}
-
-		qsort_arg(merge->entries,
-				  merge->nentries,
-				  sizeof(SBTreeEntry),
-				  compare_entries_by_bound,
-				  merge);
-
-		/* Number the groups of entries with the same prefix */
-		int group = 0;
-
-		for (int i = 0; i < merge->nentries; i++)
-		{
-			SBTreeEntry *e = &merge->entries[i];
-
-			if (i == 0 ||
-				(merge->nprefix > 0 &&
-				 compare_prefix(merge, e->prefix, e->prefixnull, e[-1].prefix, e[-1].prefixnull) !=
-					 0))
-			{
-				group++;
-			}
-
-			e->group = group;
-		}
+		merge->have_span = sbtree_span_fetch(merge->index, scan->heapRelation, &merge->span);
 	}
 
 	merge->started = true;

@@ -16,6 +16,17 @@ extern bool ts_is_sbtree_am(Oid amoid);
 extern bool ts_is_sbtree_index(Relation index);
 extern void ts_sbtree_scan_set_segment_mode(IndexScanDesc scan);
 extern IndexScanDesc sbtree_inner_beginscan(Relation rel, int nkeys);
+
+/* The span bound of a sparse btree: the largest max minus min of an entry */
+typedef struct SBTreeSpan
+{
+	Oid typid;	  /* Type of the value column */
+	int64 ispan;  /* The bound for integer, date and timestamp types */
+	double fspan; /* The bound for floating point types */
+} SBTreeSpan;
+
+extern bool sbtree_span_fetch(Relation index, Relation heaprel, SBTreeSpan *span);
+extern bool sbtree_span_add(const SBTreeSpan *span, Datum value, Datum *bound);
 extern bool sbtree_span_upper_bound(Relation index, Relation heaprel, Datum value, Datum *bound);
 extern bool sbtree_span_scankey(Relation index, Relation heaprel, AttrNumber attno, Datum value,
 								Oid valuetype, Oid collation, ScanKey key);
