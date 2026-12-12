@@ -575,7 +575,7 @@ select * from readings
 where time between '2022-06-03' and '2022-06-05' and device = 1;
 --- QUERY PLAN ---
  Custom Scan (ArrowScan) on _hyper_1_2_chunk
-   Filter: (device = 1)
+   Segment Filter: (device = 1)
    Vectorized Filter: (("time" >= 'Fri Jun 03 00:00:00 2022 PDT'::timestamp with time zone) AND ("time" <= 'Sun Jun 05 00:00:00 2022 PDT'::timestamp with time zone))
 
 select sum(humidity) from readings
@@ -612,9 +612,9 @@ where time < '2022-06-05' and device > 5;
 --- QUERY PLAN ---
  Append
    ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
-         Filter: (device > 5)
+         Segment Filter: (device > 5)
    ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
-         Filter: (device > 5)
+         Segment Filter: (device > 5)
          Vectorized Filter: ("time" < 'Sun Jun 05 00:00:00 2022 PDT'::timestamp with time zone)
 
 select sum(humidity) from readings
@@ -657,16 +657,16 @@ where time >= '2022-06-05' and device > 5;
 --- QUERY PLAN ---
  Append
    ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
-         Filter: (device > 5)
+         Segment Filter: (device > 5)
          Vectorized Filter: ("time" >= 'Sun Jun 05 00:00:00 2022 PDT'::timestamp with time zone)
    ->  Custom Scan (ArrowScan) on _hyper_1_3_chunk
-         Filter: (device > 5)
+         Segment Filter: (device > 5)
    ->  Custom Scan (ArrowScan) on _hyper_1_4_chunk
-         Filter: (device > 5)
+         Segment Filter: (device > 5)
    ->  Custom Scan (ArrowScan) on _hyper_1_5_chunk
-         Filter: (device > 5)
+         Segment Filter: (device > 5)
    ->  Custom Scan (ArrowScan) on _hyper_1_6_chunk
-         Filter: (device > 5)
+         Segment Filter: (device > 5)
 
 select sum(humidity) from readings
 where time >= '2022-06-05' and device > 5;
@@ -698,7 +698,7 @@ select * from readings
 where time = '2022-06-01' and 5 < device;
 --- QUERY PLAN ---
  Custom Scan (ArrowScan) on _hyper_1_1_chunk
-   Filter: (5 < device)
+   Segment Filter: (5 < device)
    Vectorized Filter: ("time" = 'Wed Jun 01 00:00:00 2022 PDT'::timestamp with time zone)
 
 select sum(humidity) from readings
@@ -751,10 +751,10 @@ where time <= '2022-06-02' and device <> 1;
  Aggregate
    ->  Append
          ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
-               Filter: (device <> 1)
+               Segment Filter: (device <> 1)
          ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
-               Filter: (device <> 1)
                Scankey: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
+               Segment Filter: (device <> 1)
                Vectorized Filter: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
 
 select sum(humidity) from readings
@@ -770,10 +770,10 @@ where time <= '2022-06-02' and device != 1;
  Aggregate
    ->  Append
          ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
-               Filter: (device <> 1)
+               Segment Filter: (device <> 1)
          ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
-               Filter: (device <> 1)
                Scankey: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
+               Segment Filter: (device <> 1)
                Vectorized Filter: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
 
 select sum(humidity) from readings
@@ -790,9 +790,9 @@ where time <= '2022-06-02' and device <> 1;
  Aggregate
    ->  Append
          ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
-               Filter: (device <> 1)
+               Segment Filter: (device <> 1)
          ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
-               Filter: (device <> 1)
+               Segment Filter: (device <> 1)
                Vectorized Filter: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
 
 select sum(humidity) from readings
@@ -873,10 +873,10 @@ where time <= '2022-06-02' and device in (1, 4);
 --- QUERY PLAN ---
  Append
    ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
-         Filter: (device = ANY ('{1,4}'::integer[]))
+         Segment Filter: (device = ANY ('{1,4}'::integer[]))
    ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
-         Filter: (device = ANY ('{1,4}'::integer[]))
          Scankey: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
+         Segment Filter: (device = ANY ('{1,4}'::integer[]))
          Vectorized Filter: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
 
 select sum(humidity) from readings
@@ -892,9 +892,9 @@ where time <= '2022-06-02' and device in (1, 4);
 --- QUERY PLAN ---
  Append
    ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
-         Filter: (device = ANY ('{1,4}'::integer[]))
+         Segment Filter: (device = ANY ('{1,4}'::integer[]))
    ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
-         Filter: (device = ANY ('{1,4}'::integer[]))
+         Segment Filter: (device = ANY ('{1,4}'::integer[]))
          Vectorized Filter: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
 
 select sum(humidity) from readings
@@ -915,10 +915,10 @@ where time <= '2022-06-02' and device in (1, 4);
 --- QUERY PLAN ---
  Append
    ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
-         Filter: (device = ANY ('{1,4}'::integer[]))
+         Segment Filter: (device = ANY ('{1,4}'::integer[]))
    ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
-         Filter: (device = ANY ('{1,4}'::integer[]))
          Scankey: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
+         Segment Filter: (device = ANY ('{1,4}'::integer[]))
          Vectorized Filter: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
 
 select sum(humidity) from readings
@@ -986,10 +986,10 @@ where time <= '2022-06-02' and '1' = device::text;
 --- QUERY PLAN ---
  Append
    ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
-         Filter: ('1'::text = (device)::text)
+         Segment Filter: ('1'::text = (device)::text)
    ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
-         Filter: ('1'::text = (device)::text)
          Scankey: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
+         Segment Filter: ('1'::text = (device)::text)
          Vectorized Filter: ("time" <= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone)
 
 select sum(humidity) from readings

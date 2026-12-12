@@ -300,7 +300,7 @@ select time, device, sum(temp) from aggdata where device is not null group by ti
                            Grouping Policy: hashed with serialized key
                            ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
                                  Output: _hyper_1_1_chunk."time", _hyper_1_1_chunk.device, _hyper_1_1_chunk.temp
-                                 Filter: (_hyper_1_1_chunk.device IS NOT NULL)
+                                 Segment Filter: (_hyper_1_1_chunk.device IS NOT NULL)
                      ->  Partial HashAggregate
                            Output: _hyper_1_2_chunk."time", _hyper_1_2_chunk.device, PARTIAL sum(_hyper_1_2_chunk.temp)
                            Group Key: _hyper_1_2_chunk."time", _hyper_1_2_chunk.device
@@ -334,7 +334,7 @@ select time, device, sum(temp) from aggdata where device is not null group by ti
                            Grouping Policy: hashed with serialized key
                            ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk
                                  Output: _hyper_1_1_chunk."time", _hyper_1_1_chunk.device, _hyper_1_1_chunk.temp
-                                 Filter: (_hyper_1_1_chunk.device IS NOT NULL)
+                                 Segment Filter: (_hyper_1_1_chunk.device IS NOT NULL)
                      ->  Partial HashAggregate
                            Output: _hyper_1_2_chunk."time", _hyper_1_2_chunk.device, PARTIAL sum(_hyper_1_2_chunk.temp)
                            Group Key: _hyper_1_2_chunk."time", _hyper_1_2_chunk.device

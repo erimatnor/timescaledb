@@ -163,16 +163,6 @@ arrow_scan_begin(CustomScanState *state, EState *estate, int eflags)
 	{
 		arrow_slot_set_single_pass(state->ss.ss_ScanTupleSlot, true);
 	}
-
-	/*
-	 * After having initialized ExprState for processing regular and segmentby
-	 * quals separately, add the segmentby quals list to the original quals in
-	 * order for them to show up together in EXPLAINs.
-	 */
-	if (cstate->segmentby_quals != NIL)
-	{
-		state->ss.ps.plan->qual = list_concat(state->ss.ps.plan->qual, cstate->segmentby_quals);
-	}
 }
 
 static void
@@ -235,17 +225,18 @@ arrow_scan_explain(CustomScanState *state, List *ancestors, ExplainState *es)
 		ts_show_scan_qual(cstate->scankey_quals, "Scankey", &state->ss.ps, ancestors, es);
 	}
 
+	ts_show_scan_qual(cstate->segmentby_quals, "Segment Filter", &state->ss.ps, ancestors, es);
 	ts_show_scan_qual(cstate->vectorized_quals_orig,
 					  "Vectorized Filter",
 					  &state->ss.ps,
 					  ancestors,
 					  es);
 
-	if (!state->ss.ps.plan->qual && cstate->vectorized_quals_orig)
+	if (!state->ss.ps.plan->qual && (cstate->vectorized_quals_orig || cstate->segmentby_quals))
 	{
 		/*
 		 * The normal explain won't show this if there are no normal quals but
-		 * only the vectorized ones.
+		 * only the vectorized and segmentby ones.
 		 */
 		ts_show_instrumentation_count("Rows Removed by Filter", 1, &state->ss.ps, es);
 	}

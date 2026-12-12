@@ -106,6 +106,44 @@ $$, :'chunk'));
          Rows Removed by Filter: 16
  Array: cache misses=N, decompress count=N calls=N
 
+-- A qual on a segmentby column that does not become a scan key, such as
+-- one with a parameter of a generic plan, is a segment filter. The scan
+-- must not change the plan, so that the cached plan can run again.
+set plan_cache_mode = force_generic_plan;
+prepare segment_filter(int) as
+  select location, temp from :chunk where device = $1 order by time limit 3;
+explain (costs off) execute segment_filter(3);
+--- QUERY PLAN ---
+ Limit
+   ->  Sort
+         Sort Key: "time"
+         ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+               Segment Filter: (device = $1)
+
+execute segment_filter(3);
+ location | temp 
+----------+------
+        9 | 37.1
+        8 | 29.1
+        8 | 26.7
+
+execute segment_filter(4);
+ location | temp 
+----------+------
+        4 |  6.6
+        9 | 23.0
+        3 | 12.1
+
+explain (costs off) execute segment_filter(3);
+--- QUERY PLAN ---
+ Limit
+   ->  Sort
+         Sort Key: "time"
+         ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+               Segment Filter: (device = $1)
+
+deallocate segment_filter;
+reset plan_cache_mode;
 -- Save away all data from the chunk so that we can compare.
 create table saved as select * from :chunk;
 -- Check that we have matching rows in both.

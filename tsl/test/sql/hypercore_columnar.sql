@@ -42,6 +42,19 @@ select explain_analyze_anonymize(format($$
        select * from %s where device < 4 and location = 2 limit 5
 $$, :'chunk'));
 
+-- A qual on a segmentby column that does not become a scan key, such as
+-- one with a parameter of a generic plan, is a segment filter. The scan
+-- must not change the plan, so that the cached plan can run again.
+set plan_cache_mode = force_generic_plan;
+prepare segment_filter(int) as
+  select location, temp from :chunk where device = $1 order by time limit 3;
+explain (costs off) execute segment_filter(3);
+execute segment_filter(3);
+execute segment_filter(4);
+explain (costs off) execute segment_filter(3);
+deallocate segment_filter;
+reset plan_cache_mode;
+
 -- Save away all data from the chunk so that we can compare.
 create table saved as select * from :chunk;
 
