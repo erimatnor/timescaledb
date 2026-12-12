@@ -144,6 +144,7 @@ tts_arrow_init(TupleTableSlot *slot)
 		MakeSingleTupleTableSlot(slot->tts_tupleDescriptor, &TTSOpsBufferHeapTuple);
 	aslot->child_slot = aslot->noncompressed_slot;
 	aslot->valid_attrs = palloc0(sizeof(bool) * slot->tts_tupleDescriptor->natts);
+	aslot->valid_attrs_set = false;
 	aslot->segmentby_attrs = palloc0(sizeof(bool) * slot->tts_tupleDescriptor->natts);
 	aslot->readers = palloc0(sizeof(ArrowAttrReader) * slot->tts_tupleDescriptor->natts);
 	aslot->readers_set = false;
@@ -323,6 +324,7 @@ tts_arrow_clear(TupleTableSlot *slot)
 
 	/* Clear arrow slot fields */
 	memset(aslot->valid_attrs, 0, sizeof(bool) * slot->tts_tupleDescriptor->natts);
+	aslot->valid_attrs_set = false;
 	arrow_slot_release_cache_entry(aslot);
 	aslot->arrow_qual_result = NULL;
 	if (aslot->per_segment_mcxt != NULL)
@@ -415,6 +417,7 @@ tts_arrow_store_tuple(TupleTableSlot *slot, TupleTableSlot *child_slot, uint16 t
 	arrow_slot_release_cache_entry(aslot);
 	/* Clear valid attributes */
 	memset(aslot->valid_attrs, 0, sizeof(bool) * slot->tts_tupleDescriptor->natts);
+	aslot->valid_attrs_set = false;
 	if (aslot->per_segment_mcxt != NULL)
 	{
 		MemoryContextReset(aslot->per_segment_mcxt);
@@ -635,6 +638,7 @@ set_attr_value(TupleTableSlot *slot, const int16 attoff, uint32 nrows)
 	}
 
 	aslot->valid_attrs[attoff] = true;
+	aslot->valid_attrs_set = true;
 
 	return arrow_array;
 }
@@ -673,6 +677,7 @@ get_attr_value(TupleTableSlot *slot, const int16 attoff)
 	if (arrow_attr_reader_read(reader, index, &slot->tts_values[attoff], &slot->tts_isnull[attoff]))
 	{
 		aslot->valid_attrs[attoff] = true;
+		aslot->valid_attrs_set = true;
 	}
 	else
 	{

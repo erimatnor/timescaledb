@@ -98,6 +98,7 @@ typedef struct ArrowTupleTableSlot
 	int16 num_referenced_attoffs;
 	bool *segmentby_attrs;
 	bool *valid_attrs;		 /* Per-column validity up to "tts_nvalid" */
+	bool valid_attrs_set;	 /* Some entry of valid_attrs is set */
 	Bitmapset *index_attrs;	 /* Columns in index during index scan */
 	bool index_is_segment;	 /* Index entries reference whole segments (e.g., zonemap) */
 	int16 *attrs_offset_map; /* Offset number mappings between the
@@ -457,9 +458,10 @@ arrow_slot_set_attrs_from_readers(TupleTableSlot *slot)
 	 * The validity of the attributes after "tts_nvalid" is tracked per
 	 * attribute, so reset it unless all attributes are valid.
 	 */
-	if (nvalid < natts)
+	if (nvalid < natts && aslot->valid_attrs_set)
 	{
 		memset(aslot->valid_attrs, 0, sizeof(bool) * natts);
+		aslot->valid_attrs_set = false;
 	}
 }
 
@@ -508,6 +510,63 @@ ExecIncrOrDecrArrowTuple(TupleTableSlot *slot, int32 amount)
 	arrow_slot_set_attrs_from_readers(slot);
 
 	return slot;
+}
+
+/*
+ * Move a slot that holds a compressed row forward to the next row of its
+ * segment, and read the attributes at the given offsets of that row through
+ * the slot's readers into the given arrays, without setting them in the
+ * slot. This is a projection of the next row that skips materializing it in
+ * the slot.
+ *
+ * Return false, without moving the slot or writing any values, if the slot
+ * holds no compressed row, is at the last row of its segment, or a reader of
+ * the attributes is not set up or cannot read the next row. The caller then
+ * moves to the next row the regular way.
+ */
+static pg_attribute_always_inline bool
+arrow_slot_project_next(TupleTableSlot *slot, const int16 *attoffs, int nattrs, Datum *values,
+						bool *isnull)
+{
+	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
+	/* The 0-based index of the next row is the 1-based index of the current */
+	const uint32 index = aslot->tuple_index;
+
+	Assert(TTS_IS_ARROWTUPLE(slot));
+
+	if (!aslot->readers_set || TTS_EMPTY(slot) || aslot->tuple_index == InvalidTupleIndex ||
+		aslot->tuple_index >= aslot->total_row_count)
+	{
+		return false;
+	}
+
+	for (int i = 0; i < nattrs; i++)
+	{
+		if (index >= aslot->readers[attoffs[i]].nrows)
+		{
+			return false;
+		}
+	}
+
+	for (int i = 0; i < nattrs; i++)
+	{
+		bool PG_USED_FOR_ASSERTS_ONLY read =
+			arrow_attr_reader_read(&aslot->readers[attoffs[i]], index, &values[i], &isnull[i]);
+
+		Assert(read);
+	}
+
+	aslot->tuple_index++;
+	hypercore_tid_set_tuple_index(&slot->tts_tid, aslot->tuple_index);
+	slot->tts_nvalid = 0;
+
+	if (aslot->valid_attrs_set)
+	{
+		memset(aslot->valid_attrs, 0, sizeof(bool) * slot->tts_tupleDescriptor->natts);
+		aslot->valid_attrs_set = false;
+	}
+
+	return true;
 }
 
 static inline TupleTableSlot *
