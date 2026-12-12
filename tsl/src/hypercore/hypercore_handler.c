@@ -374,6 +374,7 @@ lazy_build_hypercore_info_cache(Relation rel, bool create_chunk_constraints,
 		colsettings->typid = attr->atttypid;
 		colsettings->is_segmentby = segmentby_pos > 0;
 		colsettings->is_orderby = orderby_pos > 0;
+		colsettings->orderby_pos = Max(orderby_pos, 0);
 
 		if (OidIsValid(hcinfo->compressed_relid))
 		{
@@ -1400,9 +1401,12 @@ hypercore_index_fetch_reset(IndexFetchTableData *scan)
 
 	/* There is no need to reset segindex since there is no change in indexes
 	 * used for the index scan when resetting the scan, but we need to reset
-	 * the tid since we are restarting an index scan. */
+	 * the tid since we are restarting an index scan.
+	 *
+	 * Keep the compressed tuple cache: its entries are only used for the
+	 * snapshot they were cached for, and a rescan, such as each search of a
+	 * SkipScan, often reads the same segments again. */
 	ItemPointerSetInvalid(&cscan->tid);
-	compressed_tuple_cache_clear(cscan);
 
 	cscan->compr_rel->rd_tableam->index_fetch_reset(cscan->compr_hscan);
 

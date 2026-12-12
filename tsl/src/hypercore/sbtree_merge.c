@@ -40,6 +40,13 @@
  * rows unless they are already sorted (as for orderby columns). Rowstore rows
  * are ordered by the value in their index entry, without a table fetch.
  *
+ * The rows of a segment are sorted on the first orderby column, so a run on
+ * that column reads its values in place from the decompressed array when the
+ * values have a fixed length and no NULLs. The scan keys then narrow the run
+ * by binary search, and opening the segment takes no work per row. This
+ * matters when a scan reads only a few rows of each segment, as each search
+ * of a SkipScan does.
+ *
  * Segments are read through an arrow slot that shares its cache of
  * decompressed segments with the table fetch of the index scan, so the fetch
  * of a row finds the indexed column decompressed. An open run pins its cache
@@ -122,6 +129,10 @@ typedef struct SBTreeRun
 	int nvalues;
 	int pos;					  /* Current row, as a position in values */
 	SBTreeRowValue *values;		  /* Sorted in ascending order */
+	const char *buffer;			  /* Values read in place, if not NULL */
+	int first_row;				  /* Row in buffer of the first value */
+	int step;					  /* Rows between consecutive values: 1 or -1 */
+	int16 typlen;				  /* Length of a value in buffer */
 	SBTreeRowValue single;		  /* Storage for a rowstore row */
 	bool isnull;				  /* All values of the run are NULL */
 	MemoryContext mcxt;			  /* Memory of a compressed segment's run */
@@ -182,6 +193,7 @@ struct SBTreeMerge
 	int16 typlen;
 	bool typbyval;
 	bool is_segmentby;
+	bool is_first_orderby;	  /* Segments are sorted on the column */
 	AttrNumber attno;		  /* Column in the table */
 	AttrNumber cattno;		  /* Column in the compressed relation */
 	AttrNumber count_cattno;  /* Count column in the compressed relation */
@@ -474,10 +486,36 @@ entry_passes_filters(const SBTreeMerge *merge, Datum min)
  * ------------------------------------------------------------------------
  */
 
+/* The value at a position of a run */
+static pg_attribute_always_inline Datum
+run_value_at(const SBTreeRun *run, int pos)
+{
+	if (run->buffer != NULL)
+	{
+		const int row = run->first_row + pos * run->step;
+
+		return fetch_att(&run->buffer[row * run->typlen], true, run->typlen);
+	}
+
+	return run->values[pos].value;
+}
+
+/* The row in the segment of a position of a run */
+static inline int
+run_row_at(const SBTreeRun *run, int pos)
+{
+	if (run->buffer != NULL)
+	{
+		return run->first_row + pos * run->step;
+	}
+
+	return run->values[pos].row;
+}
+
 static inline Datum
 run_value(const SBTreeRun *run)
 {
-	return run->values[run->pos].value;
+	return run_value_at(run, run->pos);
 }
 
 static inline bool
@@ -661,6 +699,7 @@ merge_init_rel(SBTreeMerge *merge, Relation heaprel)
 	merge->typlen = attr->attlen;
 	merge->typbyval = attr->attbyval;
 	merge->is_segmentby = column->is_segmentby;
+	merge->is_first_orderby = column->orderby_pos == 1;
 	merge->attno = attno;
 	merge->cattno = column->cattnum;
 	merge->count_cattno = hcinfo->count_cattno;
@@ -965,20 +1004,20 @@ collect_values(const SBTreeMerge *merge, const ArrowArray *arrow, int count, SBT
 }
 
 /*
- * Find the first of the values in [lo, hi), which are in ascending order,
- * for which the scan key's result is "result". The key must be false for
- * the values before it and true after it, or the other way around: a
+ * Find the first of the run's values in [lo, hi), which are in ascending
+ * order, for which the scan key's result is "result". The key must be false
+ * for the values before it and true after it, or the other way around: a
  * btree comparison is monotone on ordered values.
  */
 static int
-search_key_change(const SBTreeMerge *merge, int key, const SBTreeRowValue *values, int lo, int hi,
+search_key_change(const SBTreeMerge *merge, int key, const SBTreeRun *run, int lo, int hi,
 				  bool result)
 {
 	while (lo < hi)
 	{
 		const int mid = lo + (hi - lo) / 2;
 
-		if (row_passes_key(merge, key, values[mid].value) == result)
+		if (row_passes_key(merge, key, run_value_at(run, mid)) == result)
 		{
 			hi = mid;
 		}
@@ -992,17 +1031,16 @@ search_key_change(const SBTreeMerge *merge, int key, const SBTreeRowValue *value
 }
 
 /*
- * Narrow values in ascending order to those that pass the scan keys, which
- * are a contiguous range since each key is a btree comparison. Returns false
- * if a key cannot be searched for, which is an equality key that is not
- * evaluated with an inline comparison.
+ * Narrow the values of a run, in ascending order, to those that pass the
+ * scan keys, which are a contiguous range since each key is a btree
+ * comparison. Returns false if a key cannot be searched for, which is an
+ * equality key that is not evaluated with an inline comparison.
  */
 static bool
-search_passing_range(const SBTreeMerge *merge, const SBTreeRowValue *values, int nvalues, int *lo,
-					 int *hi)
+search_passing_range(const SBTreeMerge *merge, const SBTreeRun *run, int *lo, int *hi)
 {
 	int first = 0;
-	int end = nvalues;
+	int end = run->nvalues;
 
 	for (int i = 0; i < merge->nrow_keys && first < end; i++)
 	{
@@ -1013,12 +1051,12 @@ search_passing_range(const SBTreeMerge *merge, const SBTreeRowValue *values, int
 			case BTGreaterStrategyNumber:
 			case BTGreaterEqualStrategyNumber:
 				/* False and then true: find the first value that passes */
-				first = search_key_change(merge, i, values, first, end, true);
+				first = search_key_change(merge, i, run, first, end, true);
 				break;
 			case BTLessStrategyNumber:
 			case BTLessEqualStrategyNumber:
 				/* True and then false: find the first value that fails */
-				end = search_key_change(merge, i, values, first, end, false);
+				end = search_key_change(merge, i, run, first, end, false);
 				break;
 			case BTEqualStrategyNumber:
 			{
@@ -1035,7 +1073,7 @@ search_passing_range(const SBTreeMerge *merge, const SBTreeRowValue *values, int
 				{
 					const int mid = l + (h - l) / 2;
 
-					if (compare_values(merge, values[mid].value, key->sk_argument) >= 0)
+					if (compare_values(merge, run_value_at(run, mid), key->sk_argument) >= 0)
 					{
 						h = mid;
 					}
@@ -1052,7 +1090,7 @@ search_passing_range(const SBTreeMerge *merge, const SBTreeRowValue *values, int
 				{
 					const int mid = l + (h - l) / 2;
 
-					if (compare_values(merge, values[mid].value, key->sk_argument) > 0)
+					if (compare_values(merge, run_value_at(run, mid), key->sk_argument) > 0)
 					{
 						h = mid;
 					}
@@ -1072,6 +1110,79 @@ search_passing_range(const SBTreeMerge *merge, const SBTreeRowValue *values, int
 
 	*lo = first;
 	*hi = Max(first, end);
+	return true;
+}
+
+/*
+ * Set up a run that reads the values of a segment in place from the array of
+ * the indexed column, if the column is the first orderby column, which the
+ * segment's rows are sorted on, and its values have a fixed length and no
+ * NULLs. The run is narrowed to the rows that pass the scan keys by binary
+ * search. Returns false if the values cannot be read in place.
+ */
+static bool
+read_sorted_in_place(const SBTreeMerge *merge, const SBTreeEntry *entry, const ArrowArray *arrow,
+					 int count, SBTreeRun *run)
+{
+	if (!merge->is_first_orderby || !merge->typbyval || merge->typid == BOOLOID ||
+		arrow->null_count != 0 || arrow->length != count || count == 0)
+	{
+		return false;
+	}
+
+	switch (merge->typlen)
+	{
+#if SIZEOF_DATUM >= 8
+		case 8:
+#endif
+		case 4:
+		case 2:
+		case 1:
+			break;
+		default:
+			return false;
+	}
+
+	run->buffer = arrow->buffers[1];
+	run->typlen = merge->typlen;
+	run->nvalues = count;
+
+	/* The rows are sorted in ascending or descending order */
+	const Datum first = fetch_att(&run->buffer[0], true, run->typlen);
+	const Datum last = fetch_att(&run->buffer[(count - 1) * run->typlen], true, run->typlen);
+
+	if (compare_values(merge, first, last) <= 0)
+	{
+		run->first_row = 0;
+		run->step = 1;
+	}
+	else
+	{
+		run->first_row = count - 1;
+		run->step = -1;
+	}
+
+#ifdef USE_ASSERT_CHECKING
+	for (int i = 1; i < count; i++)
+	{
+		Assert(compare_values(merge, run_value_at(run, i - 1), run_value_at(run, i)) <= 0);
+	}
+#endif
+
+	if (merge->nrow_keys > 0 && !entry_rows_all_pass(merge, entry))
+	{
+		int lo;
+		int hi;
+
+		if (!search_passing_range(merge, run, &lo, &hi))
+		{
+			return false;
+		}
+
+		run->first_row += lo * run->step;
+		run->nvalues = hi - lo;
+	}
+
 	return true;
 }
 
@@ -1097,7 +1208,9 @@ open_segment(SBTreeMerge *merge, const SBTreeEntry *entry, Snapshot snapshot)
 	MemoryContext run_mcxt =
 		AllocSetContextCreate(merge->scan_mcxt, "Sparse btree segment", ALLOCSET_DEFAULT_SIZES);
 	MemoryContext oldmcxt = MemoryContextSwitchTo(run_mcxt);
-	SBTreeRowValue *values = palloc(sizeof(SBTreeRowValue) * Max(count, 1));
+	const size_t values_size = sizeof(SBTreeRowValue) * Max(count, 1);
+	SBTreeRowValue *values = NULL;
+	SBTreeRun direct = { 0 };
 	int nvalues = 0;
 
 	if (entry->maxnull)
@@ -1114,6 +1227,8 @@ open_segment(SBTreeMerge *merge, const SBTreeEntry *entry, Snapshot snapshot)
 		{
 			/* No array means that all values are NULL */
 			const uint64 *validity = arrow != NULL ? arrow->buffers[0] : NULL;
+
+			values = palloc(values_size);
 
 			for (int i = 0; i < count; i++)
 			{
@@ -1135,6 +1250,8 @@ open_segment(SBTreeMerge *merge, const SBTreeEntry *entry, Snapshot snapshot)
 
 			if (row_passes_keys(merge, value))
 			{
+				values = palloc(values_size);
+
 				for (int i = 0; i < count; i++)
 				{
 					values[nvalues].value = value;
@@ -1149,11 +1266,16 @@ open_segment(SBTreeMerge *merge, const SBTreeEntry *entry, Snapshot snapshot)
 		ArrowArray *arrow = read_segment_column(merge);
 
 		/* No array means that all values are NULL */
-		if (arrow != NULL)
+		if (arrow != NULL && read_sorted_in_place(merge, entry, arrow, count, &direct))
+		{
+			nvalues = direct.nvalues;
+		}
+		else if (arrow != NULL)
 		{
 			bool ascending;
 			bool descending;
 
+			values = palloc(values_size);
 			nvalues = collect_values(merge, arrow, count, values, &ascending, &descending);
 
 			/*
@@ -1178,7 +1300,9 @@ open_segment(SBTreeMerge *merge, const SBTreeEntry *entry, Snapshot snapshot)
 				int lo;
 				int hi;
 
-				if (ascending && search_passing_range(merge, values, nvalues, &lo, &hi))
+				const SBTreeRun view = { .values = values, .nvalues = nvalues };
+
+				if (ascending && search_passing_range(merge, &view, &lo, &hi))
 				{
 					/*
 					 * The values are in order, as they are for orderby
@@ -1242,6 +1366,10 @@ open_segment(SBTreeMerge *merge, const SBTreeEntry *entry, Snapshot snapshot)
 	run->isnull = entry->maxnull;
 	run->values = values;
 	run->nvalues = nvalues;
+	run->buffer = direct.buffer;
+	run->first_row = direct.first_row;
+	run->step = direct.step;
+	run->typlen = direct.typlen;
 	run->mcxt = run_mcxt;
 	run->entry = cache_entry;
 
@@ -1756,7 +1884,7 @@ merge_next_row(SBTreeMerge *merge, Snapshot snapshot, ItemPointer tid, Datum *va
 
 	if (run->compressed)
 	{
-		hypercore_tid_encode(tid, &run->tid, run->values[run->pos].row + 1);
+		hypercore_tid_encode(tid, &run->tid, run_row_at(run, run->pos) + 1);
 	}
 	else
 	{

@@ -54,6 +54,8 @@ typedef struct ColumnCompressionSettings
 	/* Attribute type */
 	Oid typid;
 	bool is_orderby;
+	/* Position of an orderby column in the orderby list, starting from 1 */
+	int16 orderby_pos;
 	bool is_segmentby;
 	bool is_dropped;
 } ColumnCompressionSettings;
