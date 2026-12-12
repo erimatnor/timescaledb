@@ -579,6 +579,7 @@ typedef struct HypercoreScanDescData
 	int64 returned_compressed_count;
 	int32 compressed_row_count;
 	HypercoreScanState hs_scan_state;
+	int num_keys; /* Scankeys of the scan, before translation */
 	bool reset;
 	bool skip_compressed; /* Skip compressed data when scanning */
 #if PG17_GE
@@ -868,6 +869,7 @@ hypercore_beginscan(Relation relation, Snapshot snapshot, int nkeys, ScanKey key
 	scan->rs_base.rs_rd = relation;
 	scan->rs_base.rs_snapshot = snapshot;
 	scan->rs_base.rs_nkeys = nkeys;
+	scan->num_keys = nkeys;
 	/* Allocate double the scan keys to account for some being transformed to
 	 * two min/max keys */
 	scan->rs_base.rs_key = nkeys > 0 ? palloc0(sizeof(ScanKeyData) * nkeys * 2) : NULL;
@@ -963,7 +965,19 @@ hypercore_rescan(TableScanDesc sscan, ScanKey key, bool set_params, bool allow_s
 		return;
 	}
 
-	initscan(scan, key, scan->rs_base.rs_nkeys);
+	/*
+	 * New scankeys have new values for the same keys, which are translated
+	 * as at the start of the scan. Without them, the scan keeps its keys.
+	 */
+	if (key != NULL)
+	{
+		initscan(scan, key, scan->num_keys);
+	}
+	else if (sscan->rs_flags & SO_TYPE_SEQSCAN)
+	{
+		pgstat_count_hypercore_scan(sscan->rs_rd);
+	}
+
 	scan->reset = true;
 
 	if (sscan->rs_flags & SO_HYPERCORE_SKIP_COMPRESSED)
@@ -975,9 +989,10 @@ hypercore_rescan(TableScanDesc sscan, ScanKey key, bool set_params, bool allow_s
 		scan->hs_scan_state = HYPERCORE_SCAN_START;
 	}
 
+	/* The compressed relation is scanned with the translated scankeys */
 	if (scan->cscan_desc)
 	{
-		table_rescan(scan->cscan_desc, key);
+		table_rescan(scan->cscan_desc, key != NULL ? scan->rs_base.rs_key : NULL);
 	}
 
 	Relation relation = scan->uscan_desc->rs_rd;

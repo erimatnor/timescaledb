@@ -47,6 +47,9 @@ typedef struct ArrowScanState
 	ScanKey scankeys;
 	int nscankeys;
 	List *scankey_quals;
+
+	ArrowScanRuntimeKeys runtime_keys;
+	bool keys_null; /* A scankey is NULL, so no row matches */
 	List *quals_orig;
 	List *vectorized_quals_orig;
 	List *segmentby_quals;
@@ -70,6 +73,15 @@ arrow_scan_fetch(void *fetch_state, ScanDirection direction, TupleTableSlot *slo
 	return getnextslot((TableScanDesc) fetch_state, direction, slot);
 }
 
+/*
+ * Evaluate the values of the scankeys that are not constants.
+ */
+static void
+arrow_scan_eval_runtime_keys(ArrowScanState *cstate)
+{
+	cstate->keys_null = !arrow_scan_runtime_keys_eval(&cstate->runtime_keys, cstate->scankeys);
+}
+
 static TupleTableSlot *
 arrow_scan_exec(CustomScanState *state)
 {
@@ -77,6 +89,16 @@ arrow_scan_exec(CustomScanState *state)
 	TableScanDesc scandesc = state->ss.ss_currentScanDesc;
 
 	TS_DEBUG_LOG("relation: %s", RelationGetRelationName(state->ss.ss_currentRelation));
+
+	if (scandesc == NULL)
+	{
+		arrow_scan_eval_runtime_keys(cstate);
+	}
+
+	if (cstate->keys_null)
+	{
+		return NULL;
+	}
 
 	if (scandesc == NULL)
 	{
@@ -141,9 +163,14 @@ arrow_scan_begin(CustomScanState *state, EState *estate, int eflags)
 	if (cstate->nscankeys > 0)
 	{
 		Scan *scan = (Scan *) state->ss.ps.plan;
+		List *values = NIL;
+
 		cstate->scankeys = create_scankeys_from_quals(state->ss.ss_currentRelation,
 													  scan->scanrelid,
-													  cstate->scankey_quals);
+													  cstate->scankey_quals,
+													  &values);
+
+		arrow_scan_runtime_keys_init(&cstate->runtime_keys, &state->ss.ps, values);
 	}
 
 	/*
@@ -198,12 +225,19 @@ arrow_scan_end(CustomScanState *state)
 static void
 arrow_scan_rescan(CustomScanState *state)
 {
+	ArrowScanState *cstate = (ArrowScanState *) state;
 	TableScanDesc scandesc = state->ss.ss_currentScanDesc;
+
+	/*
+	 * The values of the scankeys can change between scans, for instance when
+	 * they reference a Param, so evaluate them again.
+	 */
+	arrow_scan_eval_runtime_keys(cstate);
 
 	if (NULL != scandesc)
 	{
-		table_rescan(scandesc, /* scan desc */
-					 NULL);	   /* new scan keys */
+		table_rescan(scandesc,
+					 arrow_scan_has_runtime_keys(&cstate->runtime_keys) ? cstate->scankeys : NULL);
 	}
 
 	/* A rescan reads the same segments again, so cache all it can */
@@ -310,6 +344,7 @@ arrow_scan_initialize_dsm(CustomScanState *node, ParallelContext *pcxt, void *ar
 	ParallelTableScanDesc pscan = (ParallelTableScanDesc) arg;
 
 	table_parallelscan_initialize(node->ss.ss_currentRelation, pscan, estate->es_snapshot);
+	arrow_scan_eval_runtime_keys(cstate);
 	node->ss.ss_currentScanDesc = ts_table_beginscan_parallel(node->ss.ss_currentRelation,
 															  pscan,
 															  cstate->nscankeys,
@@ -330,6 +365,7 @@ arrow_scan_initialize_worker(CustomScanState *node, shm_toc *toc, void *arg)
 	ArrowScanState *cstate = (ArrowScanState *) node;
 	ParallelTableScanDesc pscan = (ParallelTableScanDesc) arg;
 
+	arrow_scan_eval_runtime_keys(cstate);
 	node->ss.ss_currentScanDesc = ts_table_beginscan_parallel(node->ss.ss_currentRelation,
 															  pscan,
 															  cstate->nscankeys,

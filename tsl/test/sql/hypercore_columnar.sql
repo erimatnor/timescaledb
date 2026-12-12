@@ -43,11 +43,11 @@ select explain_analyze_anonymize(format($$
 $$, :'chunk'));
 
 -- A qual on a segmentby column that does not become a scan key, such as
--- one with a parameter of a generic plan, is a segment filter. The scan
--- must not change the plan, so that the cached plan can run again.
+-- one on an expression of the column, is a segment filter. The scan must
+-- not change the plan, so that the cached plan can run again.
 set plan_cache_mode = force_generic_plan;
 prepare segment_filter(int) as
-  select location, temp from :chunk where device = $1 order by time limit 3;
+  select location, temp from :chunk where abs(device) = $1 order by time limit 3;
 explain (costs off) execute segment_filter(3);
 execute segment_filter(3);
 execute segment_filter(4);
@@ -57,6 +57,70 @@ reset plan_cache_mode;
 
 -- Save away all data from the chunk so that we can compare.
 create table saved as select * from :chunk;
+
+--
+-- Scan keys with values that the executor evaluates: parameters, stable
+-- expressions and the values of an outer query. The plan holds the
+-- expressions, so a cached plan gets new values in each execution, and a
+-- NULL value matches no rows.
+--
+set plan_cache_mode = force_generic_plan;
+set max_parallel_workers_per_gather = 0;
+prepare since(timestamptz, int) as
+  select count(*), min(time) from :chunk where time > $1 and device = $2;
+prepare stable_since as
+  select count(*), min(time) from :chunk
+  where time > current_setting('hypercore_test.since')::timestamptz;
+prepare lateral_since(timestamptz) as
+  select v.device, s.* from (values (3), (4), (null)) v(device)
+  cross join lateral (
+    select count(*), min(time) from :chunk c where c.device = v.device and c.time > $1
+  ) s order by 1;
+
+explain (costs off) execute since('2022-06-01 08:00', 3);
+execute since('2022-06-01 08:00', 3);
+execute since('2022-06-01 12:00', 4);
+execute since(null, 4);
+execute since('2022-06-01 08:00', null);
+select count(*), min(time) from saved where time > '2022-06-01 08:00' and device = 3;
+select count(*), min(time) from saved where time > '2022-06-01 12:00' and device = 4;
+
+set hypercore_test.since = '2022-06-01 08:00';
+explain (costs off) execute stable_since;
+execute stable_since;
+set hypercore_test.since = '2022-06-01 12:00';
+execute stable_since;
+select count(*), min(time) from saved where time > '2022-06-01 08:00';
+select count(*), min(time) from saved where time > '2022-06-01 12:00';
+
+explain (costs off) execute lateral_since('2022-06-01 08:00');
+execute lateral_since('2022-06-01 08:00');
+select v.device, s.* from (values (3), (4), (null)) v(device)
+cross join lateral (
+  select count(*), min(time) from saved c where c.device = v.device and c.time > '2022-06-01 08:00'
+) s order by 1;
+
+-- The same with ArrowIndexScan on a sparse btree on (device, time), which
+-- applies the qual on device exactly
+create index readings_device_time_keys_idx on readings (device, time);
+set enable_seqscan = false;
+set enable_indexscan = false;
+explain (costs off) execute since('2022-06-01 08:00', 3);
+execute since('2022-06-01 08:00', 3);
+execute since('2022-06-01 12:00', 4);
+execute since(null, 4);
+execute since('2022-06-01 08:00', null);
+explain (costs off) execute lateral_since('2022-06-01 08:00');
+execute lateral_since('2022-06-01 08:00');
+reset enable_seqscan;
+reset enable_indexscan;
+drop index readings_device_time_keys_idx;
+
+deallocate since;
+deallocate stable_since;
+deallocate lateral_since;
+reset max_parallel_workers_per_gather;
+reset plan_cache_mode;
 
 -- Check that we have matching rows in both.
 with
@@ -203,8 +267,8 @@ select
      select time, location, device, temp, humidity from readings where device = 3
    ) d) as missing_in_readings;
 
--- A parameter in a generic plan is not known to become an index scan key,
--- so the scan keeps the filter.
+-- A parameter in a generic plan becomes an index scan key too, so the scan
+-- does not filter the rows on it either.
 set plan_cache_mode = force_generic_plan;
 prepare device_humidity(int) as
   select humidity from readings where device = $1 order by humidity desc limit 5;

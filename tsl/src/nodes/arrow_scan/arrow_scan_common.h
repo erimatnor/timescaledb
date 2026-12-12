@@ -59,6 +59,12 @@ typedef struct QualProcessState
 	List *segmentby_quals;
 	List *nonsegmentby_quals;
 
+	/*
+	 * The value of each scankey qual: a Const, or an expression that the
+	 * executor evaluates when the scan starts, such as now() or a Param
+	 */
+	List *scankey_values;
+
 	/* Scankeys created from scankey_quals */
 	ScanKey scankeys;
 	unsigned int scankeys_capacity;
@@ -97,7 +103,32 @@ extern bool match_relvar(Expr *expr, Index relid);
 extern List *process_scan_key_quals(QualProcessState *qpi, const List *quals);
 extern void classify_quals(QualProcessState *qpi, const VectorQualInfo *vqinfo, List *quals,
 						   bool scankey_pushdown);
-extern ScanKey create_scankeys_from_quals(Relation rel, Index relid, const List *quals);
+extern ScanKey create_scankeys_from_quals(Relation rel, Index relid, const List *quals,
+										  List **values);
+extern bool arrow_scan_is_runtime_scankey_value(Expr *expr);
+
+/*
+ * The scankeys of a scan whose values the executor evaluates when the scan
+ * starts and on each rescan, such as now() or a Param. The plan holds the
+ * expressions instead of their values, so that a cached plan gets new values
+ * in each execution.
+ */
+typedef struct ArrowScanRuntimeKeys
+{
+	int nkeys;
+	ExprState **exprs; /* Per scankey, NULL for a non-NULL Const value */
+	ExprContext *econtext;
+} ArrowScanRuntimeKeys;
+
+extern void arrow_scan_runtime_keys_init(ArrowScanRuntimeKeys *rtkeys, PlanState *ps,
+										 const List *values);
+extern bool arrow_scan_runtime_keys_eval(ArrowScanRuntimeKeys *rtkeys, ScanKey keys);
+
+static inline bool
+arrow_scan_has_runtime_keys(const ArrowScanRuntimeKeys *rtkeys)
+{
+	return rtkeys->exprs != NULL;
+}
 extern bool *arrow_scan_build_vector_attrs(const ColumnCompressionSettings *columns,
 										   int numcolumns);
 

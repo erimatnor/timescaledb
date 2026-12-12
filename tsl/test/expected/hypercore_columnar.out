@@ -107,18 +107,18 @@ $$, :'chunk'));
  Array: cache misses=N, decompress count=N calls=N
 
 -- A qual on a segmentby column that does not become a scan key, such as
--- one with a parameter of a generic plan, is a segment filter. The scan
--- must not change the plan, so that the cached plan can run again.
+-- one on an expression of the column, is a segment filter. The scan must
+-- not change the plan, so that the cached plan can run again.
 set plan_cache_mode = force_generic_plan;
 prepare segment_filter(int) as
-  select location, temp from :chunk where device = $1 order by time limit 3;
+  select location, temp from :chunk where abs(device) = $1 order by time limit 3;
 explain (costs off) execute segment_filter(3);
 --- QUERY PLAN ---
  Limit
    ->  Sort
          Sort Key: "time"
          ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
-               Segment Filter: (device = $1)
+               Segment Filter: (abs(device) = $1)
 
 execute segment_filter(3);
  location | temp 
@@ -140,12 +140,189 @@ explain (costs off) execute segment_filter(3);
    ->  Sort
          Sort Key: "time"
          ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
-               Segment Filter: (device = $1)
+               Segment Filter: (abs(device) = $1)
 
 deallocate segment_filter;
 reset plan_cache_mode;
 -- Save away all data from the chunk so that we can compare.
 create table saved as select * from :chunk;
+--
+-- Scan keys with values that the executor evaluates: parameters, stable
+-- expressions and the values of an outer query. The plan holds the
+-- expressions, so a cached plan gets new values in each execution, and a
+-- NULL value matches no rows.
+--
+set plan_cache_mode = force_generic_plan;
+set max_parallel_workers_per_gather = 0;
+prepare since(timestamptz, int) as
+  select count(*), min(time) from :chunk where time > $1 and device = $2;
+prepare stable_since as
+  select count(*), min(time) from :chunk
+  where time > current_setting('hypercore_test.since')::timestamptz;
+prepare lateral_since(timestamptz) as
+  select v.device, s.* from (values (3), (4), (null)) v(device)
+  cross join lateral (
+    select count(*), min(time) from :chunk c where c.device = v.device and c.time > $1
+  ) s order by 1;
+explain (costs off) execute since('2022-06-01 08:00', 3);
+--- QUERY PLAN ---
+ Finalize Aggregate
+   ->  Custom Scan (VectorAgg)
+         ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+               Scankey: (("time" > $1) AND (device = $2))
+               Vectorized Filter: ("time" > $1)
+
+execute since('2022-06-01 08:00', 3);
+ count |             min              
+-------+------------------------------
+     2 | Wed Jun 01 08:20:00 2022 PDT
+
+execute since('2022-06-01 12:00', 4);
+ count |             min              
+-------+------------------------------
+     3 | Wed Jun 01 13:35:00 2022 PDT
+
+execute since(null, 4);
+ count | min 
+-------+-----
+     0 | 
+
+execute since('2022-06-01 08:00', null);
+ count | min 
+-------+-----
+     0 | 
+
+select count(*), min(time) from saved where time > '2022-06-01 08:00' and device = 3;
+ count |             min              
+-------+------------------------------
+     2 | Wed Jun 01 08:20:00 2022 PDT
+
+select count(*), min(time) from saved where time > '2022-06-01 12:00' and device = 4;
+ count |             min              
+-------+------------------------------
+     3 | Wed Jun 01 13:35:00 2022 PDT
+
+set hypercore_test.since = '2022-06-01 08:00';
+explain (costs off) execute stable_since;
+--- QUERY PLAN ---
+ Finalize Aggregate
+   ->  Custom Scan (VectorAgg)
+         ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+               Scankey: ("time" > (current_setting('hypercore_test.since'::text))::timestamp with time zone)
+               Vectorized Filter: ("time" > (current_setting('hypercore_test.since'::text))::timestamp with time zone)
+
+execute stable_since;
+ count |             min              
+-------+------------------------------
+   107 | Wed Jun 01 08:05:00 2022 PDT
+
+set hypercore_test.since = '2022-06-01 12:00';
+execute stable_since;
+ count |             min              
+-------+------------------------------
+    59 | Wed Jun 01 12:05:00 2022 PDT
+
+select count(*), min(time) from saved where time > '2022-06-01 08:00';
+ count |             min              
+-------+------------------------------
+   107 | Wed Jun 01 08:05:00 2022 PDT
+
+select count(*), min(time) from saved where time > '2022-06-01 12:00';
+ count |             min              
+-------+------------------------------
+    59 | Wed Jun 01 12:05:00 2022 PDT
+
+explain (costs off) execute lateral_since('2022-06-01 08:00');
+--- QUERY PLAN ---
+ Sort
+   Sort Key: "*VALUES*".column1
+   ->  Nested Loop
+         ->  Values Scan on "*VALUES*"
+         ->  Finalize Aggregate
+               ->  Custom Scan (VectorAgg)
+                     ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk c
+                           Scankey: (("time" > $1) AND (device = "*VALUES*".column1))
+                           Vectorized Filter: ("time" > $1)
+
+execute lateral_since('2022-06-01 08:00');
+ device | count |             min              
+--------+-------+------------------------------
+      3 |     2 | Wed Jun 01 08:20:00 2022 PDT
+      4 |     4 | Wed Jun 01 11:55:00 2022 PDT
+        |     0 | 
+
+select v.device, s.* from (values (3), (4), (null)) v(device)
+cross join lateral (
+  select count(*), min(time) from saved c where c.device = v.device and c.time > '2022-06-01 08:00'
+) s order by 1;
+ device | count |             min              
+--------+-------+------------------------------
+      3 |     2 | Wed Jun 01 08:20:00 2022 PDT
+      4 |     4 | Wed Jun 01 11:55:00 2022 PDT
+        |     0 | 
+
+-- The same with ArrowIndexScan on a sparse btree on (device, time), which
+-- applies the qual on device exactly
+create index readings_device_time_keys_idx on readings (device, time);
+set enable_seqscan = false;
+set enable_indexscan = false;
+explain (costs off) execute since('2022-06-01 08:00', 3);
+--- QUERY PLAN ---
+ Finalize Aggregate
+   ->  Custom Scan (VectorAgg)
+         ->  Custom Scan (ArrowIndexScan) on _hyper_1_1_chunk
+               Index: _hyper_1_1_chunk_readings_device_time_keys_idx
+               Pruning Cond: (device = $2)
+               Vectorized Filter: ("time" > $1)
+
+execute since('2022-06-01 08:00', 3);
+ count |             min              
+-------+------------------------------
+     2 | Wed Jun 01 08:20:00 2022 PDT
+
+execute since('2022-06-01 12:00', 4);
+ count |             min              
+-------+------------------------------
+     3 | Wed Jun 01 13:35:00 2022 PDT
+
+execute since(null, 4);
+ count | min 
+-------+-----
+     0 | 
+
+execute since('2022-06-01 08:00', null);
+ count | min 
+-------+-----
+     0 | 
+
+explain (costs off) execute lateral_since('2022-06-01 08:00');
+--- QUERY PLAN ---
+ Sort
+   Sort Key: "*VALUES*".column1
+   ->  Nested Loop
+         ->  Values Scan on "*VALUES*"
+         ->  Finalize Aggregate
+               ->  Custom Scan (VectorAgg)
+                     ->  Custom Scan (ArrowIndexScan) on _hyper_1_1_chunk c
+                           Index: _hyper_1_1_chunk_readings_device_time_keys_idx
+                           Pruning Cond: (device = "*VALUES*".column1)
+                           Vectorized Filter: ("time" > $1)
+
+execute lateral_since('2022-06-01 08:00');
+ device | count |             min              
+--------+-------+------------------------------
+      3 |     2 | Wed Jun 01 08:20:00 2022 PDT
+      4 |     4 | Wed Jun 01 11:55:00 2022 PDT
+        |     0 | 
+
+reset enable_seqscan;
+reset enable_indexscan;
+drop index readings_device_time_keys_idx;
+deallocate since;
+deallocate stable_since;
+deallocate lateral_since;
+reset max_parallel_workers_per_gather;
+reset plan_cache_mode;
 -- Check that we have matching rows in both.
 with
   lhs as (select * from :chunk),
@@ -500,8 +677,8 @@ select
 -------+-----------------+---------------------
    394 |               0 |                   0
 
--- A parameter in a generic plan is not known to become an index scan key,
--- so the scan keeps the filter.
+-- A parameter in a generic plan becomes an index scan key too, so the scan
+-- does not filter the rows on it either.
 set plan_cache_mode = force_generic_plan;
 prepare device_humidity(int) as
   select humidity from readings where device = $1 order by humidity desc limit 5;
@@ -515,27 +692,21 @@ explain (costs off) execute device_humidity(3);
                ->  Custom Scan (ArrowIndexScan) on _hyper_1_1_chunk
                      Index: _hyper_1_1_chunk_readings_device_time_idx
                      Pruning Cond: (device = $1)
-                     Segment Filter: (device = $1)
                ->  Custom Scan (ArrowIndexScan) on _hyper_1_2_chunk
                      Index: _hyper_1_2_chunk_readings_device_time_idx
                      Pruning Cond: (device = $1)
-                     Segment Filter: (device = $1)
                ->  Custom Scan (ArrowIndexScan) on _hyper_1_3_chunk
                      Index: _hyper_1_3_chunk_readings_device_time_idx
                      Pruning Cond: (device = $1)
-                     Segment Filter: (device = $1)
                ->  Custom Scan (ArrowIndexScan) on _hyper_1_4_chunk
                      Index: _hyper_1_4_chunk_readings_device_time_idx
                      Pruning Cond: (device = $1)
-                     Segment Filter: (device = $1)
                ->  Custom Scan (ArrowIndexScan) on _hyper_1_5_chunk
                      Index: _hyper_1_5_chunk_readings_device_time_idx
                      Pruning Cond: (device = $1)
-                     Segment Filter: (device = $1)
                ->  Custom Scan (ArrowIndexScan) on _hyper_1_6_chunk
                      Index: _hyper_1_6_chunk_readings_device_time_idx
                      Pruning Cond: (device = $1)
-                     Segment Filter: (device = $1)
 
 execute device_humidity(3);
      humidity     

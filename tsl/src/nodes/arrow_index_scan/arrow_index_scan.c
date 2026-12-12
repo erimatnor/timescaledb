@@ -108,6 +108,8 @@ typedef struct ArrowIndexScanState
 	Relation index_rel;
 	ScanKey scankeys;
 	int nscankeys;
+	ArrowScanRuntimeKeys runtime_keys;
+	bool keys_null; /* A scankey is NULL, so no row matches */
 	IndexScanDesc index_scandesc;
 
 	/* Parallel scan state, NULL if the scan is not parallel */
@@ -145,31 +147,39 @@ typedef struct ArrowIndexScanParallel
  */
 
 /*
- * Build ScanKeys for the index from the index qual exprs. The exprs are
- * constified first, so params and stable expressions are folded to constants.
- *
- * Returns the number of scankeys created (0 if a qual couldn't be
- * transformed, e.g., a non-constant argument).
+ * A scankey with the expression of its value, for sorting the scankeys in
+ * index column order.
  */
+typedef struct IndexScanKeyValue
+{
+	ScanKeyData key;
+	Expr *value;
+} IndexScanKeyValue;
+
 static int
 scankey_attno_cmp(const void *a, const void *b)
 {
-	const ScanKeyData *ka = a;
-	const ScanKeyData *kb = b;
+	const IndexScanKeyValue *ka = a;
+	const IndexScanKeyValue *kb = b;
 
-	return (ka->sk_attno > kb->sk_attno) - (ka->sk_attno < kb->sk_attno);
+	return (ka->key.sk_attno > kb->key.sk_attno) - (ka->key.sk_attno < kb->key.sk_attno);
 }
 
-static int
+/*
+ * Build the index scankeys from the index quals that compare an index column
+ * to a constant, or to a value that the executor evaluates when the scan
+ * starts (see arrow_scan_is_runtime_scankey_value()). Other index quals do
+ * not become scankeys, and the scan filters the rows on them instead.
+ */
+static void
 arrow_index_scan_build_scankeys(ArrowIndexScanState *cstate, const List *qual_exprs)
 {
-	Relation rel = cstate->css.ss.ss_currentRelation;
 	Relation index_rel = cstate->index_rel;
 	const int2vector *indkeys = &index_rel->rd_index->indkey;
+	IndexScanKeyValue *keyvalues = palloc0(list_length(qual_exprs) * sizeof(IndexScanKeyValue));
+	List *values = NIL;
 	ListCell *lc;
 	int nkeys = 0;
-
-	cstate->scankeys = palloc0(list_length(qual_exprs) * sizeof(ScanKeyData));
 
 	foreach (lc, qual_exprs)
 	{
@@ -187,12 +197,12 @@ arrow_index_scan_build_scankeys(ArrowIndexScanState *cstate, const List *qual_ex
 		Expr *arg = NULL;
 		Oid opno = opexpr->opno;
 
-		if (IsA(leftop, Var) && IsA(rightop, Const))
+		if (IsA(leftop, Var) && arrow_scan_is_runtime_scankey_value(rightop))
 		{
 			var = (Var *) leftop;
 			arg = rightop;
 		}
-		else if (IsA(rightop, Var) && IsA(leftop, Const))
+		else if (IsA(rightop, Var) && arrow_scan_is_runtime_scankey_value(leftop))
 		{
 			var = (Var *) rightop;
 			arg = leftop;
@@ -215,7 +225,7 @@ arrow_index_scan_build_scankeys(ArrowIndexScanState *cstate, const List *qual_ex
 			}
 		}
 
-		if (index_attno == 0)
+		if (index_attno == 0 || !OidIsValid(opno))
 		{
 			continue;
 		}
@@ -228,24 +238,43 @@ arrow_index_scan_build_scankeys(ArrowIndexScanState *cstate, const List *qual_ex
 			continue;
 		}
 
-		ScanKeyEntryInitialize(&cstate->scankeys[nkeys++],
+		/* A constant value is set here, and others when the scan starts */
+		Datum value = 0;
+
+		if (IsA(arg, Const))
+		{
+			value = castNode(Const, arg)->constvalue;
+		}
+
+		ScanKeyEntryInitialize(&keyvalues[nkeys].key,
 							   0,
 							   index_attno,
 							   strategy,
-							   ((Const *) arg)->consttype,
+							   exprType((Node *) arg),
 							   opexpr->inputcollid,
 							   opexpr->opfuncid,
-							   ((Const *) arg)->constvalue);
-		(void) rel;
+							   value);
+		keyvalues[nkeys].value = arg;
+		nkeys++;
 	}
 
 	/*
 	 * A btree index requires its scan keys in the order of the index
 	 * columns, but the quals come in the order of the query.
 	 */
-	qsort(cstate->scankeys, nkeys, sizeof(ScanKeyData), scankey_attno_cmp);
+	qsort(keyvalues, nkeys, sizeof(IndexScanKeyValue), scankey_attno_cmp);
 
-	return nkeys;
+	cstate->scankeys = palloc0(Max(nkeys, 1) * sizeof(ScanKeyData));
+
+	for (int i = 0; i < nkeys; i++)
+	{
+		cstate->scankeys[i] = keyvalues[i].key;
+		values = lappend(values, keyvalues[i].value);
+	}
+
+	cstate->nscankeys = nkeys;
+	arrow_scan_runtime_keys_init(&cstate->runtime_keys, &cstate->css.ss.ps, values);
+	pfree(keyvalues);
 }
 
 /*
@@ -362,6 +391,16 @@ arrow_index_scan_exec(CustomScanState *node)
 
 	if (cstate->index_scandesc == NULL)
 	{
+		cstate->keys_null = !arrow_scan_runtime_keys_eval(&cstate->runtime_keys, cstate->scankeys);
+	}
+
+	if (cstate->keys_null)
+	{
+		return NULL;
+	}
+
+	if (cstate->index_scandesc == NULL)
+	{
 		cstate->index_scandesc = index_beginscan_compat(node->ss.ss_currentRelation,
 														cstate->index_rel,
 														estate->es_snapshot,
@@ -417,23 +456,8 @@ arrow_index_scan_begin(CustomScanState *node, EState *estate, int eflags)
 	/* Initialize the shared qual-execution state */
 	arrow_scan_quals_init(&cstate->aqstate, &node->ss, cstate->vectorized_quals_orig);
 
-	/* Build the index scankeys from the (constified) index quals */
-	PlannerGlobal glob = {
-		.boundParams = estate->es_param_list_info,
-	};
-	PlannerInfo root = {
-		.glob = &glob,
-	};
-	ListCell *lc;
-	List *indexquals_constified = NIL;
-
-	foreach (lc, cstate->indexqual_exprs)
-	{
-		Node *constified = estimate_expression_value(&root, (Node *) lfirst(lc));
-		indexquals_constified = lappend(indexquals_constified, constified);
-	}
-
-	cstate->nscankeys = arrow_index_scan_build_scankeys(cstate, indexquals_constified);
+	/* Build the index scankeys from the index quals */
+	arrow_index_scan_build_scankeys(cstate, cstate->indexqual_exprs);
 }
 
 static void
@@ -466,29 +490,10 @@ arrow_index_scan_rescan(CustomScanState *node)
 	}
 
 	/*
-	 * Rebuild the index scankeys: they may contain folded params whose
-	 * values changed since the scan started (e.g., on the inner side of a
-	 * nested loop).
+	 * The values of the scankeys can change between scans, for instance when
+	 * they reference a Param, so evaluate them again.
 	 */
-	if (cstate->nscankeys > 0)
-	{
-		PlannerGlobal glob = {
-			.boundParams = node->ss.ps.state->es_param_list_info,
-		};
-		PlannerInfo root = {
-			.glob = &glob,
-		};
-		ListCell *lc;
-		List *indexquals_constified = NIL;
-
-		foreach (lc, cstate->indexqual_exprs)
-		{
-			Node *constified = estimate_expression_value(&root, (Node *) lfirst(lc));
-			indexquals_constified = lappend(indexquals_constified, constified);
-		}
-
-		cstate->nscankeys = arrow_index_scan_build_scankeys(cstate, indexquals_constified);
-	}
+	cstate->keys_null = !arrow_scan_runtime_keys_eval(&cstate->runtime_keys, cstate->scankeys);
 
 	if (cstate->index_scandesc != NULL)
 	{
@@ -668,10 +673,15 @@ arrow_index_scan_plan_create(PlannerInfo *root, RelOptInfo *rel, CustomPath *bes
 	qpi.segmentby_quals = list_difference(qpi.segmentby_quals, aipath->exact_qual_exprs);
 
 	plan->scan.plan.qual = qpi.nonsegmentby_quals;
-	plan->custom_exprs = list_make3(qpi.vectorized_quals, qpi.segmentby_quals, NIL);
-	plan->custom_private = list_make3(makeInteger((int) aipath->indexoid),
-									  aipath->indexqual_exprs,
-									  makeInteger((int) aipath->indexdir));
+	/*
+	 * The index quals are expressions that the executor evaluates, so they
+	 * go in the expressions of the plan, which the planner fixes up like
+	 * other expressions of the plan.
+	 */
+	plan->custom_exprs =
+		list_make3(qpi.vectorized_quals, qpi.segmentby_quals, aipath->indexqual_exprs);
+	plan->custom_private =
+		list_make2(makeInteger((int) aipath->indexoid), makeInteger((int) aipath->indexdir));
 
 	RelationClose(relation);
 
@@ -688,9 +698,9 @@ arrow_index_scan_state_create(CustomScan *cscan)
 	cstate->css.slotOps = &TTSOpsArrowTuple;
 	cstate->vectorized_quals_orig = linitial(cscan->custom_exprs);
 	cstate->segmentby_quals = lsecond(cscan->custom_exprs);
+	cstate->indexqual_exprs = lthird(cscan->custom_exprs);
 	cstate->indexoid = (Oid) intVal(linitial(cscan->custom_private));
-	cstate->indexqual_exprs = (List *) lsecond(cscan->custom_private);
-	cstate->indexdir = (ScanDirection) intVal(lthird(cscan->custom_private));
+	cstate->indexdir = (ScanDirection) intVal(lsecond(cscan->custom_private));
 
 	/*
 	 * The segmentby quals are initialized in arrow_index_scan_begin() since
@@ -909,9 +919,10 @@ match_restriction_to_zonemap(RestrictInfo *rinfo, IndexOptInfo *index, int ncolu
  * on the prefix columns. The prefix columns are segmentby columns, whose
  * entries hold the value of the segment, or of the row for a rowstore row, so
  * the btree applies the keys exactly. The qual must become such a scan key
- * for sure: it must compare the column to a non-NULL constant, which
- * arrow_index_scan_build_scankeys() always turns into a scan key, with the
- * collation of the index column. A qual on a column that is not a segmentby
+ * for sure: it must compare the column to a value that does not depend on
+ * the row, which arrow_index_scan_build_scankeys() always turns into a scan
+ * key, with the collation of the index column. A NULL value matches no rows,
+ * and the scan then returns none. A qual on a column that is not a segmentby
  * column is not dropped either, since the planner only drops quals from the
  * segmentby quals.
  */
@@ -934,17 +945,14 @@ is_exact_prefix_qual(RelOptInfo *rel, IndexOptInfo *index, Expr *clause)
 	Expr *leftop = linitial(opexpr->args);
 	Expr *rightop = lsecond(opexpr->args);
 	Var *var;
-	Const *arg;
 
-	if (IsA(leftop, Var) && IsA(rightop, Const))
+	if (IsA(leftop, Var) && arrow_scan_is_runtime_scankey_value(rightop))
 	{
 		var = (Var *) leftop;
-		arg = (Const *) rightop;
 	}
-	else if (IsA(rightop, Var) && IsA(leftop, Const))
+	else if (IsA(rightop, Var) && arrow_scan_is_runtime_scankey_value(leftop))
 	{
 		var = (Var *) rightop;
-		arg = (Const *) leftop;
 
 		if (!OidIsValid(get_commutator(opexpr->opno)))
 		{
@@ -956,7 +964,7 @@ is_exact_prefix_qual(RelOptInfo *rel, IndexOptInfo *index, Expr *clause)
 		return false;
 	}
 
-	if (arg->constisnull || (Index) var->varno != rel->relid)
+	if ((Index) var->varno != rel->relid)
 	{
 		return false;
 	}

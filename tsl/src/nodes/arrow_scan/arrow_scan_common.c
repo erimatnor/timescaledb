@@ -23,6 +23,7 @@
 #include <executor/executor.h>
 #include <executor/tuptable.h>
 #include <nodes/nodeFuncs.h>
+#include <optimizer/clauses.h>
 #include <optimizer/cost.h>
 #include <optimizer/optimizer.h>
 #include <optimizer/paths.h>
@@ -107,6 +108,21 @@ process_segmentby_quals(QualProcessState *qpc, List *quals)
 			qpc->nonsegmentby_quals = lappend(qpc->nonsegmentby_quals, qual);
 		}
 	}
+}
+
+/*
+ * Check whether an expression can be the value of a scankey that the
+ * executor evaluates when the scan starts: it must have the same value for
+ * all rows of the scan, so it cannot reference the relation or be volatile.
+ *
+ * The value is not computed at plan time, so a cached plan evaluates it
+ * again in each execution. Subplans are left to the quals.
+ */
+bool
+arrow_scan_is_runtime_scankey_value(Expr *expr)
+{
+	return !contain_var_clause((Node *) expr) && !contain_volatile_functions((Node *) expr) &&
+		   !contain_subplans((Node *) expr);
 }
 
 /*
@@ -205,6 +221,11 @@ process_opexpr(QualProcessState *qpi, OpExpr *opexpr)
 		scanvalue = c->constvalue;
 		argfound = true;
 	}
+	else if (arrow_scan_is_runtime_scankey_value(expr))
+	{
+		/* The executor sets the value when the scan starts */
+		argfound = true;
+	}
 
 	HypercoreInfo *hcinfo = RelationGetHypercoreInfo(qpi->rel);
 	const ColumnCompressionSettings *ccs =
@@ -244,6 +265,7 @@ process_opexpr(QualProcessState *qpi, OpExpr *opexpr)
 			}
 
 			qpi->scankey_quals = lappend(qpi->scankey_quals, opexpr);
+			qpi->scankey_values = lappend(qpi->scankey_values, expr);
 
 			return !ccs->is_segmentby;
 		}
@@ -366,8 +388,13 @@ classify_quals(QualProcessState *qpi, const VectorQualInfo *vqinfo, List *quals,
 	process_segmentby_quals(qpi, qpi->nonvectorized_quals);
 }
 
+/*
+ * Create the scankeys of the given scankey quals, and return the value of
+ * each in values: the keys whose value is not a Const get it from the
+ * executor.
+ */
 ScanKey
-create_scankeys_from_quals(Relation rel, Index relid, const List *quals)
+create_scankeys_from_quals(Relation rel, Index relid, const List *quals, List **values)
 {
 	unsigned capacity = list_length(quals);
 	QualProcessState qpi = {
@@ -378,8 +405,91 @@ create_scankeys_from_quals(Relation rel, Index relid, const List *quals)
 	};
 
 	process_scan_key_quals(&qpi, quals);
+	Ensure(qpi.nscankeys == capacity, "unexpected number of scankeys");
+	*values = qpi.scankey_values;
 
 	return qpi.scankeys;
+}
+
+/*
+ * Set up the evaluation of the scankey values that are not constants, given
+ * the value of each scankey in order. A NULL constant is evaluated too, so
+ * that the scan sees it.
+ */
+void
+arrow_scan_runtime_keys_init(ArrowScanRuntimeKeys *rtkeys, PlanState *ps, const List *values)
+{
+	ListCell *lc;
+
+	memset(rtkeys, 0, sizeof(*rtkeys));
+	rtkeys->nkeys = list_length(values);
+
+	foreach (lc, values)
+	{
+		Expr *value = lfirst(lc);
+
+		if (IsA(value, Const) && !castNode(Const, value)->constisnull)
+		{
+			continue;
+		}
+
+		if (rtkeys->exprs == NULL)
+		{
+			rtkeys->exprs = palloc0(sizeof(ExprState *) * rtkeys->nkeys);
+			rtkeys->econtext = CreateExprContext(ps->state);
+		}
+
+		rtkeys->exprs[foreach_current_index(lc)] = ExecInitExpr(value, ps);
+	}
+}
+
+/*
+ * Evaluate the scankey values that are not constants into the scankeys.
+ * The values stay valid until the next evaluation.
+ *
+ * Returns false if a value is NULL: the operators of the scankeys are
+ * strict, so no row matches and the scan returns nothing.
+ */
+bool
+arrow_scan_runtime_keys_eval(ArrowScanRuntimeKeys *rtkeys, ScanKey keys)
+{
+	ExprContext *econtext = rtkeys->econtext;
+	bool all_valid = true;
+
+	if (rtkeys->exprs == NULL)
+	{
+		return true;
+	}
+
+	ResetExprContext(econtext);
+
+	MemoryContext oldcxt = MemoryContextSwitchTo(econtext->ecxt_per_tuple_memory);
+
+	for (int i = 0; i < rtkeys->nkeys; i++)
+	{
+		ExprState *keystate = rtkeys->exprs[i];
+		bool isnull;
+
+		if (keystate == NULL)
+		{
+			continue;
+		}
+
+		const Datum value = ExecEvalExpr(keystate, econtext, &isnull);
+
+		if (isnull)
+		{
+			all_valid = false;
+		}
+		else
+		{
+			keys[i].sk_argument = value;
+		}
+	}
+
+	MemoryContextSwitchTo(oldcxt);
+
+	return all_valid;
 }
 
 static inline bool
