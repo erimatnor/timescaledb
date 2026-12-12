@@ -223,6 +223,7 @@ CrossModuleFunctions tsl_cm_functions = {
 
 	.preprocess_query_tsl = tsl_preprocess_query,
 	.merge_chunks = chunk_merge_chunks,
+	.compress_hypercore_chunk = chunk_compress_hypercore_chunk,
 	.split_chunk = chunk_split_chunk,
 	.detach_chunk = chunk_detach,
 	.attach_chunk = chunk_attach,

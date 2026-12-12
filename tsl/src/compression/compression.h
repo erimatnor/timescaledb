@@ -144,9 +144,19 @@ typedef struct PerCompressedColumn
 	int16 decompressed_column_offset;
 } PerCompressedColumn;
 
+typedef struct BulkWriter BulkWriter;
+
+/*
+ * Optional replacement for the heap insert of a compressed tuple, e.g., to
+ * write it through a heap rewrite instead of the buffer manager.
+ */
+typedef void (*BulkWriterInsertFunc)(BulkWriter *writer, HeapTuple tuple);
+
 typedef struct BulkWriter
 {
 	Relation out_rel;
+	BulkWriterInsertFunc insert_func;
+	void *insert_arg;
 	CatalogIndexState indexstate;
 	EState *estate;
 	CommandId mycid;
@@ -509,6 +519,17 @@ extern void compress_chunk_populate_sort_info_for_column(const CompressionSettin
 														 Oid *collation, bool *nulls_first);
 extern Tuplesortstate *compression_create_tuplesort_state(CompressionSettings *settings,
 														  Relation rel, bool random_access);
+
+/* Sort key selection for compression_create_tuplesort_state_keys() */
+#define COMPRESSION_SORT_SEGMENTBY 0x1
+#define COMPRESSION_SORT_ORDERBY 0x2
+
+extern int compression_get_sort_keys(const CompressionSettings *settings, Oid relid, int which,
+									 AttrNumber **sort_keys, Oid **sort_operators,
+									 Oid **sort_collations, bool **nulls_first);
+extern Tuplesortstate *compression_create_tuplesort_state_keys(CompressionSettings *settings,
+															   Relation rel, int which,
+															   bool random_access);
 extern void row_compressor_init(RowCompressor *row_compressor, const CompressionSettings *settings,
 								const TupleDesc noncompressed_tupdesc,
 								const TupleDesc compressed_tupdesc);

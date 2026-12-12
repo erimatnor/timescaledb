@@ -235,6 +235,7 @@ ORDER BY pronamespace::regnamespace::text COLLATE "C", p.oid::regprocedure::text
  chunk_compression_stats(regclass)
  chunks_detailed_size(regclass)
  compress_chunk(regclass,boolean,boolean,boolean)
+ compress_hypercore_chunk(regclass,boolean)
  convert_to_columnstore(regclass,boolean,boolean,boolean)
  convert_to_rowstore(regclass,boolean)
  create_hypertable(regclass,_timescaledb_internal.dimension_info,boolean,boolean,boolean)

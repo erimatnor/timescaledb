@@ -12,6 +12,7 @@
 extern Datum chunk_freeze_chunk(PG_FUNCTION_ARGS);
 extern Datum chunk_unfreeze_chunk(PG_FUNCTION_ARGS);
 extern Datum chunk_merge_chunks(PG_FUNCTION_ARGS);
+extern Datum chunk_compress_hypercore_chunk(PG_FUNCTION_ARGS);
 extern Datum chunk_split_chunk(PG_FUNCTION_ARGS);
 extern void update_relstats(Relation catrel, Oid relid, BlockNumber num_pages, double ntuples);
 extern void compute_rel_vacuum_cutoffs(Relation rel, struct VacuumCutoffs *cutoffs);

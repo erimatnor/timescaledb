@@ -26,7 +26,9 @@
 #include <storage/bufmgr.h>
 #include <storage/itemptr.h>
 #include <storage/lmgr.h>
+#include <storage/lock.h>
 #include <storage/lockdefs.h>
+#include <storage/proc.h>
 #include <utils/acl.h>
 #include <utils/elog.h>
 #include <utils/guc.h>
@@ -42,6 +44,7 @@
 #include "chunk_index.h"
 #include "compression/api.h"
 #include "debug_point.h"
+#include "hypercore/hypercore_rewrite.h"
 #include "hypercube.h"
 #include "hypertable_cache.h"
 #include "import/commands/cluster.h"
@@ -64,6 +67,7 @@ typedef struct RelationMergeInfo
 	bool iscompressed_rel;
 	bool isunordered;
 	bool rebuild_compressed;
+	bool rowstore_empty; /* Hypercore rewrite left no rows in the rowstore */
 	ItemPointerData chunk_rewrite_tid;
 	List *ind_oids_old;
 	List *ind_oids_new;
@@ -130,7 +134,7 @@ compute_rel_vacuum_cutoffs(Relation rel, struct VacuumCutoffs *cutoffs)
 
 static void
 merge_chunks_finish(Oid new_relid, RelationMergeInfo *relinfos, int nrelids,
-					const RelationMergeStats *stats)
+					const RelationMergeStats *stats, bool hypercore_rewrite)
 {
 	RelationMergeInfo *result_minfo = NULL;
 
@@ -211,7 +215,25 @@ merge_chunks_finish(Oid new_relid, RelationMergeInfo *relinfos, int nrelids,
 		return;
 	}
 
-	if (ts_chunk_is_compressed(result_minfo->chunk))
+	if (hypercore_rewrite)
+	{
+		/* The rewrite compressed everything that all snapshots see. The
+		 * chunk is partial only if some rows had to stay in the rowstore. */
+		if (result_minfo->rowstore_empty)
+		{
+			ts_chunk_clear_status(result_minfo->chunk, CHUNK_STATUS_COMPRESSED_PARTIAL);
+		}
+		else
+		{
+			ts_chunk_set_partial(result_minfo->chunk);
+		}
+
+		if (!result_minfo->isunordered && ts_chunk_is_unordered(result_minfo->chunk))
+		{
+			ts_chunk_clear_status(result_minfo->chunk, CHUNK_STATUS_COMPRESSED_UNORDERED);
+		}
+	}
+	else if (ts_chunk_is_compressed(result_minfo->chunk))
 	{
 		ts_chunk_set_partial(result_minfo->chunk);
 	}
@@ -856,6 +878,190 @@ merge_relinfos(RelationMergeInfo *relinfos, int nrelids, int mergeindex, LOCKMOD
 	return new_relid;
 }
 
+static void
+close_relinfos(RelationMergeInfo *relinfos, int nrelids)
+{
+	for (int i = 0; i < nrelids; i++)
+	{
+		if (relinfos[i].rel)
+		{
+			table_close(relinfos[i].rel, NoLock);
+			relinfos[i].rel = NULL;
+		}
+	}
+}
+
+/*
+ * Create the new heap that replaces the result relation of a merge.
+ */
+static Relation
+make_new_merge_heap(RelationMergeInfo *result_minfo, LOCKMODE old_heap_lockmode, List **rellocks,
+					MemoryContext merge_mcxt)
+{
+	Relation result_rel = result_minfo->rel;
+	Oid new_relid = make_new_heap(RelationGetRelid(result_rel),
+								  result_rel->rd_rel->reltablespace,
+								  result_rel->rd_rel->relam,
+								  result_minfo->relpersistence,
+								  old_heap_lockmode);
+	Relation new_rel = table_open(new_relid, AccessExclusiveLock);
+
+	*rellocks = append_rellock(*rellocks, new_rel, AccessExclusiveLock, merge_mcxt);
+
+	return new_rel;
+}
+
+/*
+ * Merge Hypercore chunks by rewriting them into a new rowstore and a new
+ * compressed relation.
+ *
+ * Unlike merge_relinfos(), which copies the rowstore and the compressed
+ * relation separately, this compresses everything that all snapshots see
+ * into new frozen batches and keeps the remaining tuples with their
+ * visibility information. The merged chunk is thus (re)compressed as a side
+ * effect. With a single chunk, this is a compressing rewrite of that chunk.
+ */
+static void
+merge_hypercore_relinfos(RelationMergeInfo *relinfos, RelationMergeInfo *crelinfos, int nrelids,
+						 int mergeindex, LOCKMODE old_heap_lockmode, List **rellocks,
+						 RelationMergeStats *stats, RelationMergeStats *cstats,
+						 MemoryContext merge_mcxt, bool concurrently, Oid *new_relid,
+						 Oid *new_crelid)
+{
+	RelationMergeInfo *result_minfo = &relinfos[mergeindex];
+	RelationMergeInfo *cresult_minfo = &crelinfos[mergeindex];
+	struct VacuumCutoffs cutoffs = result_minfo->cutoffs;
+	HypercoreRewriteStats rwstats;
+
+	MemSet(stats, 0, sizeof(RelationMergeStats));
+	MemSet(cstats, 0, sizeof(RelationMergeStats));
+
+	/*
+	 * All sources are classified against the same horizon. The oldest
+	 * OldestXmin is safe for all of them, and the freeze limit must not go
+	 * backwards for any of them.
+	 */
+	for (int i = 0; i < nrelids; i++)
+	{
+		const RelationMergeInfo *minfos[] = { &relinfos[i], &crelinfos[i] };
+
+		for (size_t j = 0; j < lengthof(minfos); j++)
+		{
+			const struct VacuumCutoffs *c = &minfos[j]->cutoffs;
+
+			if (minfos[j]->rel == NULL)
+			{
+				continue;
+			}
+
+			if (TransactionIdPrecedes(c->OldestXmin, cutoffs.OldestXmin))
+			{
+				cutoffs.OldestXmin = c->OldestXmin;
+			}
+
+			if (TransactionIdPrecedes(cutoffs.FreezeLimit, c->FreezeLimit))
+			{
+				cutoffs.FreezeLimit = c->FreezeLimit;
+			}
+
+			if (MultiXactIdPrecedes(cutoffs.MultiXactCutoff, c->MultiXactCutoff))
+			{
+				cutoffs.MultiXactCutoff = c->MultiXactCutoff;
+			}
+		}
+	}
+
+	result_minfo->cutoffs = cutoffs;
+	cresult_minfo->cutoffs = cutoffs;
+
+	Relation new_rel = make_new_merge_heap(result_minfo, old_heap_lockmode, rellocks, merge_mcxt);
+	Relation new_crel = make_new_merge_heap(cresult_minfo, old_heap_lockmode, rellocks, merge_mcxt);
+	const CompressionSettings *settings = ts_compression_settings_get(result_minfo->relid);
+
+	Ensure(settings != NULL, "missing compression settings for Hypercore chunk");
+
+	HypercoreRewrite *rw =
+		hypercore_rewrite_begin(result_minfo->rel, new_rel, new_crel, settings, &cutoffs);
+
+	for (int i = 0; i < nrelids; i++)
+	{
+		hypercore_rewrite_add(rw,
+							  relinfos[i].rel,
+							  crelinfos[i].rel,
+							  relinfos[i].chunk && ts_chunk_is_unordered(relinfos[i].chunk));
+
+		/*
+		 * Record the rewrite so that the new heaps can be cleaned up if the
+		 * second transaction fails. See merge_relinfos().
+		 */
+		if (concurrently)
+		{
+			ts_chunk_rewrite_add(relinfos[i].relid, RelationGetRelid(new_rel));
+
+			if (crelinfos[i].rel)
+			{
+				ts_chunk_rewrite_add(crelinfos[i].relid, RelationGetRelid(new_crel));
+			}
+		}
+	}
+
+	hypercore_rewrite_finish(rw, &rwstats);
+
+	elog(DEBUG1,
+		 "rewrote \"%s\": %.0f rows compressed into %.0f batches (%.0f batches recompressed, "
+		 "%.0f copied), "
+		 "%.0f rows and %.0f batches kept, %.0f dead, %.0f recently dead",
+		 RelationGetRelationName(result_minfo->rel),
+		 rwstats.rows_compressed,
+		 rwstats.batches_compressed,
+		 rwstats.batches_recompressed,
+		 rwstats.batches_copied,
+		 rwstats.rows_kept,
+		 rwstats.batches_kept,
+		 rwstats.tuples_dead,
+		 rwstats.tuples_recently_dead);
+
+	/* Indexes are rebuilt by the heap swap since Hypercore indexes cover
+	 * both the rowstore and the compressed relation. */
+	result_minfo->ind_oids_new = NIL;
+	cresult_minfo->ind_oids_new = NIL;
+	result_minfo->rowstore_empty = (rwstats.rows_kept == 0);
+	/* The rewrite sorts the compressed rows of each segment it recompresses,
+	 * and copies only segments of ordered chunks, so batches do not overlap
+	 * unless some batches were kept as is. */
+	result_minfo->isunordered =
+		(rwstats.batches_kept > 0 && rwstats.batches_compressed + rwstats.batches_copied > 0);
+
+	stats->relid = result_minfo->relid;
+	stats->chunk_id = result_minfo->chunk->fd.id;
+	stats->reltuples = rwstats.rows_kept + rwstats.rows_compressed;
+	stats->num_pages = RelationGetNumberOfBlocks(new_rel);
+
+	for (int i = 0; i < nrelids; i++)
+	{
+		stats->ccs.uncompressed_heap_size += relinfos[i].ccs.uncompressed_heap_size;
+		stats->ccs.uncompressed_toast_size += relinfos[i].ccs.uncompressed_toast_size;
+		stats->ccs.uncompressed_index_size += relinfos[i].ccs.uncompressed_index_size;
+	}
+
+	cstats->relid = cresult_minfo->relid;
+	cstats->chunk_id = INVALID_CHUNK_ID;
+	cstats->reltuples = rwstats.batches_kept + rwstats.batches_compressed + rwstats.batches_copied;
+	cstats->num_pages = RelationGetNumberOfBlocks(new_crel);
+	stats->ccs.compressed_heap_size = (int64) cstats->num_pages * BLCKSZ;
+	stats->ccs.numrows_post_compression = (int64) cstats->reltuples;
+	stats->ccs.numrows_pre_compression = (int64) rwstats.rows_compressed;
+	stats->ccs.numrows_frozen_immediately = (int64) rwstats.rows_compressed;
+
+	*new_relid = RelationGetRelid(new_rel);
+	*new_crelid = RelationGetRelid(new_crel);
+
+	close_relinfos(relinfos, nrelids);
+	close_relinfos(crelinfos, nrelids);
+	table_close(new_rel, NoLock);
+	table_close(new_crel, NoLock);
+}
+
 /*
  * Relock a relation being concurrently merged.
  *
@@ -895,9 +1101,116 @@ relock_rel(const Relation hyper_rel, RelationMergeInfo *rmi, LOCKMODE lockmode)
 	rmi->rel = NULL;
 }
 
+static bool
+is_relation_locktag(const LOCKTAG *tag, const Oid *relids, int nrelids)
+{
+	if (tag->locktag_type != LOCKTAG_RELATION || tag->locktag_field1 != MyDatabaseId)
+	{
+		return false;
+	}
+
+	for (int i = 0; i < nrelids; i++)
+	{
+		if (tag->locktag_field2 == relids[i])
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/*
+ * Check if another backend holds a lock on one of the relations while
+ * waiting for a stronger lock on one of them.
+ *
+ * Such a backend is typically a DML statement that locked the chunk with
+ * AccessShareLock during planning and now waits for RowExclusiveLock behind
+ * our ExclusiveLock. Upgrading our lock to AccessExclusiveLock would then
+ * deadlock.
+ */
+static bool
+relations_have_upgrading_locker(const Oid *relids, int nrelids)
+{
+	LockData *lockdata = GetLockStatusData();
+
+	for (int i = 0; i < lockdata->nelements; i++)
+	{
+		const LockInstanceData *waiter = &lockdata->locks[i];
+
+		if (waiter->waitLockMode == NoLock || waiter->pid == MyProcPid ||
+			!is_relation_locktag(&waiter->locktag, relids, nrelids))
+		{
+			continue;
+		}
+
+		for (int j = 0; j < lockdata->nelements; j++)
+		{
+			const LockInstanceData *holder = &lockdata->locks[j];
+
+			if (holder->pid == waiter->pid && holder->holdMask != 0 &&
+				is_relation_locktag(&holder->locktag, relids, nrelids))
+			{
+				return true;
+			}
+		}
+	}
+
+	return false;
+}
+
+/*
+ * Upgrade the locks on the rewritten relations to AccessExclusiveLock
+ * without deadlocking with writers that wait for our ExclusiveLock.
+ *
+ * A writer that already holds a weaker lock on a relation and waits for a
+ * stronger one cannot make progress until we release our ExclusiveLock, so
+ * waiting for it would deadlock. Give up the rewrite instead, since the
+ * writer should win over a maintenance operation. Writers that arrive after
+ * we queue for the lock wait behind us and do not form a cycle.
+ */
+static void
+lock_rels_for_swap(RelationMergeInfo *relinfos, RelationMergeInfo *crelinfos, int nrelids)
+{
+	Oid *relids = palloc(sizeof(Oid) * nrelids * 2);
+	int n = 0;
+
+	for (int i = 0; i < nrelids; i++)
+	{
+		relids[n++] = relinfos[i].relid;
+
+		if (OidIsValid(crelinfos[i].relid))
+		{
+			relids[n++] = crelinfos[i].relid;
+		}
+	}
+
+	for (int i = 0; i < n; i++)
+	{
+		if (ConditionalLockRelationOid(relids[i], AccessExclusiveLock))
+		{
+			continue;
+		}
+
+		if (relations_have_upgrading_locker(relids, n))
+		{
+			ereport(ERROR,
+					(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+					 errmsg("could not swap in the rewritten chunk \"%s\"",
+							get_rel_name(relinfos[0].relid)),
+					 errdetail("Another transaction is waiting to modify the chunk."),
+					 errhint("Retry when the chunk is not modified concurrently.")));
+		}
+
+		LockRelationOid(relids[i], AccessExclusiveLock);
+	}
+
+	pfree(relids);
+}
+
 static void
 lock_merged_rels(Oid hyper_relid, RelationMergeInfo *relinfos, RelationMergeInfo *crelinfos,
-				 int nrelids, LOCKMODE lockmode)
+				 int nrelids, LOCKMODE lockmode, bool avoid_upgrade_deadlock)
 {
 	Relation hyper_rel = try_relation_open(hyper_relid, ShareUpdateExclusiveLock);
 
@@ -915,6 +1228,12 @@ lock_merged_rels(Oid hyper_relid, RelationMergeInfo *relinfos, RelationMergeInfo
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("hypertable was removed concurrently")));
+	}
+
+	if (avoid_upgrade_deadlock)
+	{
+		Assert(lockmode == AccessExclusiveLock);
+		lock_rels_for_swap(relinfos, crelinfos, nrelids);
 	}
 
 	for (int i = 0; i < nrelids; i++)
@@ -1031,11 +1350,77 @@ relock_new_rels(Oid new_relid, Oid new_crelid, LOCKMODE lockmode)
  * two relations so whatever data was compressed or not compressed prior to
  * the merge will remain in the same state after the merge.
  */
+typedef enum ChunkRewriteOp
+{
+	CHUNK_REWRITE_MERGE,
+	CHUNK_REWRITE_COMPRESS,
+} ChunkRewriteOp;
+
+static const char *const chunk_rewrite_op_names[] = {
+	[CHUNK_REWRITE_MERGE] = "merge_chunks",
+	[CHUNK_REWRITE_COMPRESS] = "compress_hypercore_chunk",
+};
+
+static void chunk_rewrite_chunks(FunctionCallInfo fcinfo, ArrayType *chunks_array,
+								 bool concurrently, ChunkRewriteOp op);
+
 Datum
 chunk_merge_chunks(PG_FUNCTION_ARGS)
 {
 	ArrayType *chunks_array = PG_ARGISNULL(0) ? NULL : PG_GETARG_ARRAYTYPE_P(0);
 	bool concurrently = (PG_NARGS() > 1 && !PG_ARGISNULL(1)) ? PG_GETARG_BOOL(1) : false;
+
+	chunk_rewrite_chunks(fcinfo, chunks_array, concurrently, CHUNK_REWRITE_MERGE);
+
+	PG_RETURN_VOID();
+}
+
+/*
+ * Compress a Hypercore chunk by rewriting it.
+ *
+ * This is a "merge" of a single chunk that compresses all rows visible to
+ * every snapshot into frozen batches. It uses the concurrent merge protocol:
+ * writers are blocked by an ExclusiveLock during the rewrite while readers
+ * continue, and an AccessExclusiveLock is only taken in a second transaction
+ * to swap in the new relations.
+ */
+Datum
+chunk_compress_hypercore_chunk(PG_FUNCTION_ARGS)
+{
+	Oid relid = PG_ARGISNULL(0) ? InvalidOid : PG_GETARG_OID(0);
+	bool concurrently = PG_ARGISNULL(1) ? false : PG_GETARG_BOOL(1);
+	Datum relid_datum = ObjectIdGetDatum(relid);
+
+	if (!OidIsValid(relid))
+	{
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("invalid chunk")));
+	}
+
+	if (concurrently)
+	{
+		hypercore_compress_concurrently(fcinfo, relid);
+		PG_RETURN_VOID();
+	}
+
+	ArrayType *chunks_array =
+		construct_array(&relid_datum, 1, REGCLASSOID, sizeof(Oid), true, TYPALIGN_INT);
+
+	chunk_rewrite_chunks(fcinfo, chunks_array, true, CHUNK_REWRITE_COMPRESS);
+
+	PG_RETURN_VOID();
+}
+
+/*
+ * Rewrite one or more chunks into one chunk.
+ *
+ * Used for merging chunks and for compressing a Hypercore chunk, which is a
+ * merge of a single chunk that always uses the Hypercore rewrite.
+ */
+static void
+chunk_rewrite_chunks(FunctionCallInfo fcinfo, ArrayType *chunks_array, bool concurrently,
+					 ChunkRewriteOp op)
+{
+	const char *opname = chunk_rewrite_op_names[op];
 	Datum *relids;
 	bool *nulls;
 	int nrelids;
@@ -1051,14 +1436,14 @@ chunk_merge_chunks(PG_FUNCTION_ARGS)
 	List *rellocks = NIL;
 	LOCKMODE lockmode = concurrently ? ExclusiveLock : AccessExclusiveLock;
 
-	PreventCommandIfReadOnly("merge_chunks");
+	PreventCommandIfReadOnly(opname);
 
 	if (concurrently)
 	{
 		bool nonatomic = fcinfo->context && IsA(fcinfo->context, CallContext) &&
 						 !castNode(CallContext, fcinfo->context)->atomic;
 
-		PreventInTransactionBlock(nonatomic, "merge_chunks");
+		PreventInTransactionBlock(nonatomic, opname);
 	}
 
 	if (chunks_array == NULL)
@@ -1076,7 +1461,7 @@ chunk_merge_chunks(PG_FUNCTION_ARGS)
 					  &nulls,
 					  &nrelids);
 
-	if (nrelids < 2)
+	if (op == CHUNK_REWRITE_MERGE && nrelids < 2)
 	{
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -1167,7 +1552,9 @@ chunk_merge_chunks(PG_FUNCTION_ARGS)
 				{
 					ereport(ERROR,
 							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-							 errmsg("can only merge hypertable chunks")));
+							 op == CHUNK_REWRITE_MERGE ?
+								 errmsg("can only merge hypertable chunks") :
+								 errmsg("\"%s\" is not a chunk", get_rel_name(relid))));
 				}
 				else
 				{
@@ -1203,19 +1590,35 @@ chunk_merge_chunks(PG_FUNCTION_ARGS)
 					 errhint("Untier the chunk before merging.")));
 		}
 
-		ChunkRewriteDeleteResult rewrite_result = ts_chunk_rewrite_delete(relid, true);
+		/*
+		 * Clean up after a failed earlier rewrite of the chunk and its
+		 * compressed relation, if any.
+		 */
+		Oid rewrite_relids[] = {
+			relid,
+			ts_chunk_is_compressed(chunk) ? ts_relation_get_compressed_relid(chunk->fd.relid) :
+											InvalidOid,
+		};
 
-		switch (rewrite_result)
+		for (size_t r = 0; r < lengthof(rewrite_relids); r++)
 		{
-			case ChunkRewriteOngoing:
-				ereport(ERROR,
-						(errcode(ERRCODE_OBJECT_IN_USE),
-						 errmsg("chunk is being merged by another process")));
-				break;
-			case ChunkRewriteEntryDeleted:
-			case ChunkRewriteEntryDeletedAndTableDropped:
-			case ChunkRewriteEntryDoesNotExist:
-				break;
+			if (!OidIsValid(rewrite_relids[r]))
+			{
+				continue;
+			}
+
+			switch (ts_chunk_rewrite_delete(rewrite_relids[r], true))
+			{
+				case ChunkRewriteOngoing:
+					ereport(ERROR,
+							(errcode(ERRCODE_OBJECT_IN_USE),
+							 errmsg("chunk is being rewritten by another process")));
+					break;
+				case ChunkRewriteEntryDeleted:
+				case ChunkRewriteEntryDeletedAndTableDropped:
+				case ChunkRewriteEntryDoesNotExist:
+					break;
+			}
 		}
 
 		/* Chunk already locked so we can get the relation directly from the cache */
@@ -1243,7 +1646,7 @@ chunk_merge_chunks(PG_FUNCTION_ARGS)
 		 * Check for active uses of the relation in the current transaction,
 		 * including open scans and pending AFTER trigger events.
 		 */
-		CheckTableNotInUse(rel, "merge_chunks");
+		CheckTableNotInUse(rel, opname);
 
 		if (!merge_chunks_multidim_allowed())
 		{
@@ -1359,6 +1762,15 @@ chunk_merge_chunks(PG_FUNCTION_ARGS)
 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 					 errmsg("access method \"%s\" is not supported for merge",
 							get_am_name(amoid))));
+		}
+
+		if (op == CHUNK_REWRITE_COMPRESS && !ts_is_hypercore_am(amoid))
+		{
+			ereport(ERROR,
+					(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+					 errmsg("chunk \"%s\" is not using hypercore", get_rel_name(relid)),
+					 errhint("Convert the chunk with ALTER TABLE ... SET ACCESS METHOD "
+							 "hypercore.")));
 		}
 
 		relinfo->relid = relid;
@@ -1569,8 +1981,50 @@ chunk_merge_chunks(PG_FUNCTION_ARGS)
 	 * separately for the non-compressed and compressed relations.
 	 */
 	RelationMergeStats merge_stats, cmerge_stats;
+	Oid new_relid = InvalidOid;
+	Oid new_crelid = InvalidOid;
+	bool hypercore_rewrite = true;
 
-	Oid new_relid = merge_relinfos(relinfos,
+	/*
+	 * Hypercore chunks are rewritten together with their compressed
+	 * relations, which (re)compresses the merged data. This requires that
+	 * all chunks use Hypercore.
+	 */
+	for (int i = 0; i < nrelids; i++)
+	{
+		if (!ts_is_hypercore_am(relinfos[i].rel->rd_rel->relam) || crelinfos[i].rel == NULL)
+		{
+			hypercore_rewrite = false;
+			break;
+		}
+	}
+
+	if (op == CHUNK_REWRITE_COMPRESS && !hypercore_rewrite)
+	{
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("chunk \"%s\" has no compressed relation",
+						get_rel_name(relinfos[0].relid))));
+	}
+
+	if (hypercore_rewrite)
+	{
+		merge_hypercore_relinfos(relinfos,
+								 crelinfos,
+								 nrelids,
+								 mergeindex,
+								 lockmode,
+								 &rellocks,
+								 &merge_stats,
+								 &cmerge_stats,
+								 merge_cxt,
+								 concurrently,
+								 &new_relid,
+								 &new_crelid);
+	}
+	else
+	{
+		new_relid = merge_relinfos(relinfos,
 								   nrelids,
 								   mergeindex,
 								   lockmode,
@@ -1578,7 +2032,7 @@ chunk_merge_chunks(PG_FUNCTION_ARGS)
 								   &merge_stats,
 								   merge_cxt,
 								   concurrently);
-	Oid new_crelid = merge_relinfos(crelinfos,
+		new_crelid = merge_relinfos(crelinfos,
 									nrelids,
 									mergeindex,
 									lockmode,
@@ -1586,6 +2040,7 @@ chunk_merge_chunks(PG_FUNCTION_ARGS)
 									&cmerge_stats,
 									merge_cxt,
 									concurrently);
+	}
 
 	/*
 	 * From here on we only need the relinfos arrays.
@@ -1642,7 +2097,12 @@ chunk_merge_chunks(PG_FUNCTION_ARGS)
 		 * on all merge relations.
 		 */
 		PushActiveSnapshot(GetTransactionSnapshot());
-		lock_merged_rels(hypertable_relid, relinfos, crelinfos, nrelids, AccessExclusiveLock);
+		lock_merged_rels(hypertable_relid,
+						 relinfos,
+						 crelinfos,
+						 nrelids,
+						 AccessExclusiveLock,
+						 op == CHUNK_REWRITE_COMPRESS);
 		relock_new_rels(new_relid, new_crelid, AccessExclusiveLock);
 	}
 	else
@@ -1688,18 +2148,31 @@ chunk_merge_chunks(PG_FUNCTION_ARGS)
 		}
 	}
 
-	merge_chunks_finish(new_relid, relinfos, nrelids, &merge_stats);
-
-	if (OidIsValid(new_crelid))
+	if (hypercore_rewrite)
 	{
-		merge_chunks_finish(new_crelid, crelinfos, nrelids, &cmerge_stats);
+		/*
+		 * Swap the compressed relation first, since rebuilding the Hypercore
+		 * indexes during the rowstore swap reads the compressed relation.
+		 */
+		merge_chunks_finish(new_crelid, crelinfos, nrelids, &cmerge_stats, true);
+		CommandCounterIncrement();
+		merge_chunks_finish(new_relid, relinfos, nrelids, &merge_stats, true);
+	}
+	else
+	{
+		merge_chunks_finish(new_relid, relinfos, nrelids, &merge_stats, false);
+
+		if (OidIsValid(new_crelid))
+		{
+			merge_chunks_finish(new_crelid, crelinfos, nrelids, &cmerge_stats, false);
+		}
 	}
 
 	/*
 	 * Step 5: Update the dimensional metadata and constraints for the chunk
-	 * we are keeping.
+	 * we are keeping. A single chunk keeps its constraints.
 	 */
-	if (merged_cube)
+	if (merged_cube && nrelids > 1)
 	{
 		RelationMergeInfo *result_minfo = &relinfos[mergeindex];
 		Assert(result_minfo->chunk);
@@ -1730,6 +2203,4 @@ chunk_merge_chunks(PG_FUNCTION_ARGS)
 
 	DEBUG_ERROR_INJECTION("merge_chunks_fail");
 	DEBUG_WAITPOINT("merge_chunks_before_exit");
-
-	PG_RETURN_VOID();
 }

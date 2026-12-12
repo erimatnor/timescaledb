@@ -78,6 +78,7 @@ if(CMAKE_BUILD_TYPE MATCHES Debug)
     attach_chunk_isolation.spec
     hypercore_tuple_lock.spec
     hypercore_concurrent_vacuum.spec
+    hypercore_rewrite.spec
     hypercore_unique.spec)
 
 endif(CMAKE_BUILD_TYPE MATCHES Debug)

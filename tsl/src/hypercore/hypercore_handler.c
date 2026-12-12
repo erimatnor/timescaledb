@@ -59,6 +59,7 @@
 
 #include <math.h>
 
+#include "../chunk.h"
 #include "arrow_array.h"
 #include "arrow_cache.h"
 #include "arrow_tts.h"
@@ -71,6 +72,7 @@
 #include "extension.h"
 #include "guc.h"
 #include "hypercore_handler.h"
+#include "hypercore_rewrite.h"
 #include "relstats.h"
 #include "sbtree.h"
 #include "trigger.h"
@@ -2636,160 +2638,35 @@ hypercore_relation_copy_data(Relation rel, const RelFileLocator *newrlocator)
 	FEATURE_NOT_SUPPORTED;
 }
 
-static void
-on_compression_progress(RowCompressor *rowcompress, uint64 ntuples)
-{
-	pgstat_progress_update_param(PROGRESS_CLUSTER_HEAP_TUPLES_WRITTEN, ntuples);
-}
-
 /*
- * Rewrite a relation and compress at the same time.
- *
- * Note that all tuples are frozen when compressed to make sure they are
- * visible to concurrent transactions after the rewrite. This isn't MVCC
- * compliant and does not work for isolation levels of repeatable read or
- * higher. Ideally, we should check visibility of each original tuple that we
- * roll up into a compressed tuple and transfer visibility information (XID)
- * based on that, just like done in heap when it is using a rewrite state.
- */
-static Oid
-compress_and_swap_heap(Relation rel, Tuplesortstate *tuplesort, TransactionId *xid_cutoff,
-					   MultiXactId *multi_cutoff)
-{
-	Oid old_compressed_relid = RelationGetHypercoreInfo(rel)->compressed_relid;
-	const CompressionSettings *settings = ts_compression_settings_get(RelationGetRelid(rel));
-	Relation old_compressed_rel = hypercore_open_compressed(rel, AccessExclusiveLock);
-	Oid accessMethod = old_compressed_rel->rd_rel->relam;
-	Oid tableSpace = old_compressed_rel->rd_rel->reltablespace;
-	char relpersistence = old_compressed_rel->rd_rel->relpersistence;
-	Oid new_compressed_relid = make_new_heap(old_compressed_relid,
-											 tableSpace,
-											 accessMethod,
-											 relpersistence,
-											 AccessExclusiveLock);
-	Relation new_compressed_rel = table_open(new_compressed_relid, AccessExclusiveLock);
-	RowCompressor row_compressor;
-	BulkWriter writer;
-	double reltuples;
-	int32 relpages;
-
-	/* Initialize the compressor. */
-	Assert(settings->fd.relid == RelationGetRelid(rel));
-	row_compressor_init(&row_compressor,
-						settings,
-						RelationGetDescr(rel),
-						RelationGetDescr(new_compressed_rel));
-
-	writer = bulk_writer_build(new_compressed_rel, HEAP_INSERT_FROZEN);
-	row_compressor.on_flush = on_compression_progress;
-	row_compressor_append_sorted_rows(&row_compressor, tuplesort, old_compressed_rel, &writer);
-	reltuples = row_compressor.num_compressed_rows;
-	relpages = RelationGetNumberOfBlocks(new_compressed_rel);
-	row_compressor_close(&row_compressor);
-	bulk_writer_close(&writer);
-
-	table_close(new_compressed_rel, NoLock);
-	table_close(old_compressed_rel, NoLock);
-
-	/*
-	 * Update stats for the compressed relation.
-	 *
-	 * We have an AccessExclusivelock from above so no tuple lock is needed
-	 * during update of the pg_class catalog table.
-	 */
-	Relation relRelation = table_open(RelationRelationId, RowExclusiveLock);
-	HeapTuple reltup = SearchSysCacheCopy1(RELOID, ObjectIdGetDatum(new_compressed_relid));
-	if (!HeapTupleIsValid(reltup))
-	{
-		elog(ERROR, "cache lookup failed for relation %u", new_compressed_relid);
-	}
-	Form_pg_class relform = (Form_pg_class) GETSTRUCT(reltup);
-
-	relform->relpages = relpages;
-	relform->reltuples = reltuples;
-
-	CatalogTupleUpdate(relRelation, &reltup->t_self, reltup);
-
-	/* Clean up. */
-	heap_freetuple(reltup);
-	table_close(relRelation, RowExclusiveLock);
-
-	/* Make the update visible */
-	CommandCounterIncrement();
-
-	/* Finish the heap swap for the compressed relation. Note that it is not
-	 * possible to swap toast content since new tuples were generated via
-	 * compression. */
-	finish_heap_swap(old_compressed_relid,
-					 new_compressed_relid,
-					 false /* is_system_catalog */,
-					 false /* swap_toast_by_content */,
-					 false,
-					 true,
-#if PG19_GE
-					 true /* reindex */,
-#endif
-					 *xid_cutoff,
-					 *multi_cutoff,
-					 relpersistence);
-
-	return new_compressed_relid;
-}
-
-/*
- * Rewrite/compress the relation for CLUSTER or VACUUM FULL.
+ * Rewrite/compress the relation for VACUUM FULL.
  *
  * The copy_for_cluster() callback is called during a CLUSTER or VACUUM FULL,
- * and performs a heap swap/rewrite. The code is based on the heap's
- * copy_for_cluster(), with changes to handle two heaps and compressed tuples.
+ * and performs a heap swap/rewrite. For Hypercore, two heap swaps are
+ * performed: one on the rowstore (user-visible) relation, which is managed by
+ * PostgreSQL and passed on to this callback, and one on the compressed
+ * relation that is implemented within the callback.
  *
- * For Hypercore, two heap swaps are performed: one on the non-compressed
- * (user-visible) relation, which is managed by PostgreSQL and passed on to
- * this callback, and one on the compressed relation that is implemented
- * within the callback.
- *
- * The Hypercore implementation of copy_for_cluster() is similar to the one
- * for Heap. However, instead of "rewriting" tuples into the new heap (while
- * at the same time handling freezing and visibility), Hypercore will
- * compress all the data and write it to a new compressed relation. Since the
- * compression is based on the previous compression implementation, visibility
- * of recently deleted tuples and freezing of tuples is not correctly handled,
- * at least not for higher isolation levels than read committed. Changes to
- * handle higher isolation levels should be considered in a future update of
- * this code.
- *
- * Some things missing includes the handling of recently dead tuples that need
- * to be transferred to the new heap since they might still be visible to some
- * ongoing transactions. PostgreSQL's heap implementation handles this via the
- * heap rewrite module. It should also be possible to write frozen compressed
- * tuples if all rows it compresses are also frozen.
+ * The rewrite compresses every tuple that all snapshots see into frozen
+ * batches and copies all other tuples with their visibility information, so
+ * the result is MVCC-safe. See hypercore_rewrite.c.
  */
 static void
 #if PG19_GE
-hypercore_relation_copy_for_cluster(Relation OldHypercore, Relation NewCompression,
-									Relation OldIndex, bool use_sort, TransactionId OldestXmin,
-									Snapshot snapshot, TransactionId *xid_cutoff,
-									MultiXactId *multi_cutoff, double *num_tuples,
-									double *tups_vacuumed, double *tups_recently_dead)
+hypercore_relation_copy_for_cluster(Relation OldHypercore, Relation NewRowstore, Relation OldIndex,
+									bool use_sort, TransactionId OldestXmin, Snapshot snapshot,
+									TransactionId *xid_cutoff, MultiXactId *multi_cutoff,
+									double *num_tuples, double *tups_vacuumed,
+									double *tups_recently_dead)
 #else
-hypercore_relation_copy_for_cluster(Relation OldHypercore, Relation NewCompression,
-									Relation OldIndex, bool use_sort, TransactionId OldestXmin,
+hypercore_relation_copy_for_cluster(Relation OldHypercore, Relation NewRowstore, Relation OldIndex,
+									bool use_sort, TransactionId OldestXmin,
 									TransactionId *xid_cutoff, MultiXactId *multi_cutoff,
 									double *num_tuples, double *tups_vacuumed,
 									double *tups_recently_dead)
 #endif
 {
-	HypercoreScanDesc cscan;
-	HeapScanDesc chscan;
-	HeapScanDesc uhscan;
-	Tuplesortstate *tuplesort;
-	TableScanDesc tscan;
-	TupleTableSlot *slot;
-	ArrowTupleTableSlot *aslot;
-	BufferHeapTupleTableSlot *hslot;
-	BlockNumber prev_cblock = InvalidBlockNumber;
-	BlockNumber startblock;
-	BlockNumber nblocks;
+	HypercoreRewriteStats stats;
 
 #if PG19_GE
 	/* A snapshot is passed only for REPACK CONCURRENTLY */
@@ -2807,8 +2684,6 @@ hypercore_relation_copy_for_cluster(Relation OldHypercore, Relation NewCompressi
 		return;
 	}
 
-	check_guc_setting_compatible_with_scan();
-
 	/* Error out if this is a CLUSTER. It would be possible to CLUSTER only
 	 * the non-compressed relation, but utility of this is questionable as
 	 * most of the data should be compressed (and ordered) anyway. */
@@ -2821,177 +2696,76 @@ hypercore_relation_copy_for_cluster(Relation OldHypercore, Relation NewCompressi
 	}
 
 	CompressionSettings *settings = ts_compression_settings_get(RelationGetRelid(OldHypercore));
-	tuplesort = compression_create_tuplesort_state(settings, OldHypercore, false);
+	Relation old_crel = hypercore_open_compressed(OldHypercore, AccessExclusiveLock);
+	Oid old_crelid = RelationGetRelid(old_crel);
+	char relpersistence = old_crel->rd_rel->relpersistence;
+	Oid new_crelid = make_new_heap(old_crelid,
+								   old_crel->rd_rel->reltablespace,
+								   old_crel->rd_rel->relam,
+								   relpersistence,
+								   AccessExclusiveLock);
+	Relation new_crel = table_open(new_crelid, AccessExclusiveLock);
+	struct VacuumCutoffs cutoffs = {
+		.OldestXmin = OldestXmin,
+		.FreezeLimit = *xid_cutoff,
+		.MultiXactCutoff = *multi_cutoff,
+	};
 
-	/* In scan-and-sort mode and also VACUUM FULL, set phase */
 	pgstat_progress_update_param(PROGRESS_CLUSTER_PHASE, PROGRESS_CLUSTER_PHASE_SEQ_SCAN_HEAP);
 
-	/* This will scan via the Hypercore callbacks, getting tuples from both
-	 * compressed and non-compressed relations */
-	tscan = table_beginscan_compat(OldHypercore, SnapshotAny, 0, (ScanKey) NULL, 0);
-	cscan = (HypercoreScanDesc) tscan;
-	chscan = (HeapScanDesc) cscan->cscan_desc;
-	uhscan = (HeapScanDesc) cscan->uscan_desc;
-	slot = table_slot_create(OldHypercore, NULL);
-	startblock = chscan->rs_startblock + uhscan->rs_startblock;
-	nblocks = chscan->rs_nblocks + uhscan->rs_nblocks;
+	HypercoreRewrite *rw =
+		hypercore_rewrite_begin(OldHypercore, NewRowstore, new_crel, settings, &cutoffs);
+	/* An unordered chunk stays unordered since its status is not changed */
+	hypercore_rewrite_add(rw, OldHypercore, old_crel, false);
 
-	/* Set total heap blocks */
-	pgstat_progress_update_param(PROGRESS_CLUSTER_TOTAL_HEAP_BLKS, nblocks);
+	pgstat_progress_update_param(PROGRESS_CLUSTER_PHASE, PROGRESS_CLUSTER_PHASE_WRITE_NEW_HEAP);
+	hypercore_rewrite_finish(rw, &stats);
 
-	aslot = (ArrowTupleTableSlot *) slot;
-
-	for (;;)
+	/* The chunk is partially compressed only if rows had to stay in the
+	 * rowstore */
+	if (stats.rows_kept == 0)
 	{
-		HeapTuple tuple;
-		Buffer buf;
-		bool isdead;
-		BlockNumber cblock;
+		Chunk *chunk = ts_chunk_get_by_relid(RelationGetRelid(OldHypercore), false);
 
-		CHECK_FOR_INTERRUPTS();
-
-		if (!table_scan_getnextslot(tscan, ForwardScanDirection, slot))
+		if (chunk && ts_chunk_is_partial(chunk))
 		{
-			/*
-			 * If the last pages of the scan were empty, we would go to
-			 * the next phase while heap_blks_scanned != heap_blks_total.
-			 * Instead, to ensure that heap_blks_scanned is equivalent to
-			 * total_heap_blks after the table scan phase, this parameter
-			 * is manually updated to the correct value when the table
-			 * scan finishes.
-			 */
-			pgstat_progress_update_param(PROGRESS_CLUSTER_HEAP_BLKS_SCANNED, nblocks);
-			break;
+			ts_chunk_clear_status(chunk, CHUNK_STATUS_COMPRESSED_PARTIAL);
 		}
-		/*
-		 * In scan-and-sort mode and also VACUUM FULL, set heap blocks
-		 * scanned
-		 *
-		 * Note that heapScan may start at an offset and wrap around, i.e.
-		 * rs_startblock may be >0, and rs_cblock may end with a number
-		 * below rs_startblock. To prevent showing this wraparound to the
-		 * user, we offset rs_cblock by rs_startblock (modulo rs_nblocks).
-		 */
-		cblock = chscan->rs_cblock + uhscan->rs_cblock;
-
-		if (prev_cblock != cblock)
-		{
-			pgstat_progress_update_param(PROGRESS_CLUSTER_HEAP_BLKS_SCANNED,
-										 ((cblock + nblocks - startblock) % nblocks) + 1);
-			prev_cblock = cblock;
-		}
-		/* Get the actual tuple from the child slot (either compressed or
-		 * non-compressed). The tuple has all the visibility information. */
-		tuple = ExecFetchSlotHeapTuple(aslot->child_slot, false, NULL);
-		hslot = (BufferHeapTupleTableSlot *) aslot->child_slot;
-
-		buf = hslot->buffer;
-
-		LockBuffer(buf, BUFFER_LOCK_SHARE);
-
-		switch (HeapTupleSatisfiesVacuum(tuple, OldestXmin, buf))
-		{
-			case HEAPTUPLE_DEAD:
-				/* Definitely dead */
-				isdead = true;
-				break;
-			case HEAPTUPLE_RECENTLY_DEAD:
-				/* Note: This case is treated as "dead" in Hypercore,
-				 * although some of these tuples might still be visible to
-				 * some transactions. For strict correctness, recently dead
-				 * tuples should be transferred to the new heap if they are
-				 * still visible to some transactions (e.g. under repeatable
-				 * read). However, this is tricky since multiple rows with
-				 * potentially different visibility is rolled up into one
-				 * compressed row with singular visibility. */
-				isdead = true;
-				break;
-			case HEAPTUPLE_LIVE:
-				/* Live or recently dead, must copy it */
-				isdead = false;
-				break;
-			case HEAPTUPLE_INSERT_IN_PROGRESS:
-
-				/*
-				 * Since we hold exclusive lock on the relation, normally the
-				 * only way to see this is if it was inserted earlier in our
-				 * own transaction.  However, it can happen in system
-				 * catalogs, since we tend to release write lock before commit
-				 * there. Still, system catalogs don't use Hypercore.
-				 */
-				if (!TransactionIdIsCurrentTransactionId(HeapTupleHeaderGetXmin(tuple->t_data)))
-				{
-					elog(WARNING,
-						 "concurrent insert in progress within table \"%s\"",
-						 RelationGetRelationName(OldHypercore));
-				}
-				/* treat as live */
-				isdead = false;
-				break;
-			case HEAPTUPLE_DELETE_IN_PROGRESS:
-
-				/*
-				 * Similar situation to INSERT_IN_PROGRESS case.
-				 */
-				if (!TransactionIdIsCurrentTransactionId(
-						HeapTupleHeaderGetUpdateXid(tuple->t_data)))
-				{
-					elog(WARNING,
-						 "concurrent delete in progress within table \"%s\"",
-						 RelationGetRelationName(OldHypercore));
-				}
-				/* Note: This case is treated as "dead" in Hypercore,
-				 * although this is "recently dead" in heap */
-				isdead = true;
-				break;
-			default:
-				elog(ERROR, "unexpected HeapTupleSatisfiesVacuum result");
-				isdead = false; /* keep compiler quiet */
-				break;
-		}
-
-		LockBuffer(buf, BUFFER_LOCK_UNLOCK);
-
-		if (isdead)
-		{
-			*tups_vacuumed += 1;
-
-			/* Skip whole segment if a dead compressed tuple */
-			if (arrow_slot_is_compressed(slot))
-			{
-				arrow_slot_mark_consumed(slot);
-			}
-			continue;
-		}
-
-		while (!arrow_slot_is_last(slot))
-		{
-			*num_tuples += 1;
-			tuplesort_puttupleslot(tuplesort, slot);
-			ExecStoreNextArrowTuple(slot);
-		}
-
-		*num_tuples += 1;
-		tuplesort_puttupleslot(tuplesort, slot);
-
-		/* Report increase in number of tuples scanned */
-		pgstat_progress_update_param(PROGRESS_CLUSTER_HEAP_TUPLES_SCANNED, *num_tuples);
 	}
 
-	table_endscan(tscan);
-	ExecDropSingleTupleTableSlot(slot);
+	*num_tuples = stats.rows_kept + stats.rows_compressed;
+	*tups_vacuumed = stats.tuples_dead;
+	*tups_recently_dead = stats.tuples_recently_dead;
 
-	/* Report that we are now sorting tuples */
-	pgstat_progress_update_param(PROGRESS_CLUSTER_PHASE, PROGRESS_CLUSTER_PHASE_SORT_TUPLES);
+	/* Update stats for the new compressed relation. We hold an
+	 * AccessExclusiveLock on it, so no tuple lock is needed. */
+	Relation relRelation = table_open(RelationRelationId, RowExclusiveLock);
+	update_relstats(relRelation,
+					new_crelid,
+					RelationGetNumberOfBlocks(new_crel),
+					stats.batches_kept + stats.batches_compressed + stats.batches_copied);
+	table_close(relRelation, RowExclusiveLock);
 
-	/* Sort and recreate compressed relation */
-	tuplesort_performsort(tuplesort);
+	table_close(new_crel, NoLock);
+	table_close(old_crel, NoLock);
 
-	/* Report that we are now writing new heap */
-	pgstat_progress_update_param(PROGRESS_CLUSTER_PHASE, PROGRESS_CLUSTER_PHASE_WRITE_NEW_HEAP);
+	/* Make the update visible */
+	CommandCounterIncrement();
 
-	compress_and_swap_heap(OldHypercore, tuplesort, xid_cutoff, multi_cutoff);
-	tuplesort_end(tuplesort);
+	/* Swap the compressed relation. Toast content cannot be swapped since
+	 * new tuples were generated via compression. */
+	finish_heap_swap(old_crelid,
+					 new_crelid,
+					 false /* is_system_catalog */,
+					 false /* swap_toast_by_content */,
+					 false,
+					 true,
+#if PG19_GE
+					 true /* reindex */,
+#endif
+					 *xid_cutoff,
+					 *multi_cutoff,
+					 relpersistence);
 }
 
 /*

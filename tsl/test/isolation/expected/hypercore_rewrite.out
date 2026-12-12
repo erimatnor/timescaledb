@@ -1,0 +1,357 @@
+Parsed test spec with 6 sessions
+
+starting permutation: s1_begin s2_delete s2_insert s2_update s3_compress s3_layout s1_read s1_commit s1_read s3_compress s3_layout
+step s1_begin: 
+    start transaction isolation level repeatable read;
+    select count(*) > 0 from pg_class;
+
+?column?
+--------
+t       
+
+step s2_delete: delete from readings where device = 1 and time < '2024-01-01 12:00';
+step s2_insert: 
+    insert into readings
+    select t, 5, 500 from generate_series('2024-01-01 00:00:30'::timestamptz, '2024-01-01 01:00', '1 minute') t;
+
+step s2_update: update readings set value = value + 1 where device = 2;
+step s3_compress: call compress_hypercore_chunk(getchunk());
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status                      
+-------------+---------------+----------------------------
+         1200|           1980|COMPRESSED,UNORDERED,PARTIAL
+
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5
+      from readings;
+
+count|    sum|dev1|dev5
+-----+-------+----+----
+ 5760|1609920|1440|   0
+
+step s1_commit: commit;
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5
+      from readings;
+
+count|    sum|dev1|dev5
+-----+-------+----+----
+ 5100|1548120| 720|  60
+
+step s3_compress: call compress_hypercore_chunk(getchunk());
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status    
+-------------+---------------+----------
+            0|           3180|COMPRESSED
+
+
+starting permutation: s1_begin s2_delete s2_insert s3_vacuum_full s3_layout s1_read s1_commit s1_read s3_vacuum_full s3_layout
+step s1_begin: 
+    start transaction isolation level repeatable read;
+    select count(*) > 0 from pg_class;
+
+?column?
+--------
+t       
+
+step s2_delete: delete from readings where device = 1 and time < '2024-01-01 12:00';
+step s2_insert: 
+    insert into readings
+    select t, 5, 500 from generate_series('2024-01-01 00:00:30'::timestamptz, '2024-01-01 01:00', '1 minute') t;
+
+step s3_vacuum_full: vacuum full readings;
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status            
+-------------+---------------+------------------
+          240|           2940|COMPRESSED,PARTIAL
+
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5
+      from readings;
+
+count|    sum|dev1|dev5
+-----+-------+----+----
+ 5760|1609920|1440|   0
+
+step s1_commit: commit;
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5
+      from readings;
+
+count|    sum|dev1|dev5
+-----+-------+----+----
+ 5100|1546680| 720|  60
+
+step s3_vacuum_full: vacuum full readings;
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status    
+-------------+---------------+----------
+            0|           3180|COMPRESSED
+
+
+starting permutation: s1_begin s1_read s2_delete s3_compress s1_read s1_commit s3_layout s1_read
+step s1_begin: 
+    start transaction isolation level repeatable read;
+    select count(*) > 0 from pg_class;
+
+?column?
+--------
+t       
+
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5
+      from readings;
+
+count|    sum|dev1|dev5
+-----+-------+----+----
+ 5760|1609920|1440|   0
+
+step s2_delete: delete from readings where device = 1 and time < '2024-01-01 12:00';
+step s3_compress: call compress_hypercore_chunk(getchunk()); <waiting ...>
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5
+      from readings;
+
+count|    sum|dev1|dev5
+-----+-------+----+----
+ 5760|1609920|1440|   0
+
+step s1_commit: commit;
+step s3_compress: <... completed>
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status                      
+-------------+---------------+----------------------------
+          240|           2880|COMPRESSED,UNORDERED,PARTIAL
+
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5
+      from readings;
+
+count|    sum|dev1|dev5
+-----+-------+----+----
+ 5040|1516680| 720|   0
+
+
+starting permutation: wp_before_rewrite_on s3_compress s2_insert s1_read wp_before_rewrite_off s3_layout s1_read
+step wp_before_rewrite_on: select debug_waitpoint_enable('merge_chunks_before_rewrite');
+debug_waitpoint_enable
+----------------------
+                      
+
+step s3_compress: call compress_hypercore_chunk(getchunk()); <waiting ...>
+step s2_insert: 
+    insert into readings
+    select t, 5, 500 from generate_series('2024-01-01 00:00:30'::timestamptz, '2024-01-01 01:00', '1 minute') t;
+ <waiting ...>
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5
+      from readings;
+
+count|    sum|dev1|dev5
+-----+-------+----+----
+ 5760|1609920|1440|   0
+
+step wp_before_rewrite_off: select debug_waitpoint_release('merge_chunks_before_rewrite');
+debug_waitpoint_release
+-----------------------
+                       
+
+step s3_compress: <... completed>
+step s2_insert: <... completed>
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status            
+-------------+---------------+------------------
+            0|           3900|COMPRESSED,PARTIAL
+
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5
+      from readings;
+
+count|    sum|dev1|dev5
+-----+-------+----+----
+ 5820|1639920|1440|  60
+
+
+starting permutation: wp_before_rewrite_on s3_compress s2_delete wp_before_rewrite_off s3_layout s1_read s3_compress s3_layout s3_rewrites s1_read
+step wp_before_rewrite_on: select debug_waitpoint_enable('merge_chunks_before_rewrite');
+debug_waitpoint_enable
+----------------------
+                      
+
+step s3_compress: call compress_hypercore_chunk(getchunk()); <waiting ...>
+step s2_delete: delete from readings where device = 1 and time < '2024-01-01 12:00'; <waiting ...>
+step wp_before_rewrite_off: select debug_waitpoint_release('merge_chunks_before_rewrite');
+debug_waitpoint_release
+-----------------------
+                       
+
+step s3_compress: <... completed>
+ERROR:  could not swap in the rewritten chunk "_hyper_X_X_chunk"
+step s2_delete: <... completed>
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status            
+-------------+---------------+------------------
+          240|           2880|COMPRESSED,PARTIAL
+
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5
+      from readings;
+
+count|    sum|dev1|dev5
+-----+-------+----+----
+ 5040|1516680| 720|   0
+
+step s3_compress: call compress_hypercore_chunk(getchunk());
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status    
+-------------+---------------+----------
+            0|           3120|COMPRESSED
+
+step s3_rewrites: select count(*) from _timescaledb_catalog.chunk_rewrite;
+count
+-----
+    0
+
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5
+      from readings;
+
+count|    sum|dev1|dev5
+-----+-------+----+----
+ 5040|1516680| 720|   0
+
+
+starting permutation: wp_before_rewrite_on s3_compress s2_update wp_before_rewrite_off s3_layout s1_read s3_compress s3_layout s3_rewrites s1_read
+step wp_before_rewrite_on: select debug_waitpoint_enable('merge_chunks_before_rewrite');
+debug_waitpoint_enable
+----------------------
+                      
+
+step s3_compress: call compress_hypercore_chunk(getchunk()); <waiting ...>
+step s2_update: update readings set value = value + 1 where device = 2; <waiting ...>
+step wp_before_rewrite_off: select debug_waitpoint_release('merge_chunks_before_rewrite');
+debug_waitpoint_release
+-----------------------
+                       
+
+step s3_compress: <... completed>
+ERROR:  could not swap in the rewritten chunk "_hyper_X_X_chunk"
+step s2_update: <... completed>
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status            
+-------------+---------------+------------------
+          960|           2880|COMPRESSED,PARTIAL
+
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5
+      from readings;
+
+count|    sum|dev1|dev5
+-----+-------+----+----
+ 5760|1611360|1440|   0
+
+step s3_compress: call compress_hypercore_chunk(getchunk());
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status    
+-------------+---------------+----------
+            0|           3840|COMPRESSED
+
+step s3_rewrites: select count(*) from _timescaledb_catalog.chunk_rewrite;
+count
+-----
+    0
+
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5
+      from readings;
+
+count|    sum|dev1|dev5
+-----+-------+----+----
+ 5760|1611360|1440|   0
+
+
+starting permutation: wp_before_swap_on s3_compress s1_read wp_before_swap_off s3_layout
+step wp_before_swap_on: select debug_waitpoint_enable('merge_chunks_before_heap_swap');
+debug_waitpoint_enable
+----------------------
+                      
+
+step s3_compress: call compress_hypercore_chunk(getchunk()); <waiting ...>
+step s1_read: 
+    select count(*), sum(value), count(*) filter (where device = 1) as dev1,
+           count(*) filter (where device = 5) as dev5
+      from readings;
+ <waiting ...>
+step wp_before_swap_off: select debug_waitpoint_release('merge_chunks_before_heap_swap');
+debug_waitpoint_release
+-----------------------
+                       
+
+step s3_compress: <... completed>
+step s1_read: <... completed>
+count|    sum|dev1|dev5
+-----+-------+----+----
+ 5760|1609920|1440|   0
+
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status    
+-------------+---------------+----------
+            0|           3840|COMPRESSED
+
+
+starting permutation: wp_before_rewrite_on s3_compress s4_compress wp_before_rewrite_off s3_layout
+step wp_before_rewrite_on: select debug_waitpoint_enable('merge_chunks_before_rewrite');
+debug_waitpoint_enable
+----------------------
+                      
+
+step s3_compress: call compress_hypercore_chunk(getchunk()); <waiting ...>
+step s4_compress: call compress_hypercore_chunk(getchunk()); <waiting ...>
+step wp_before_rewrite_off: select debug_waitpoint_release('merge_chunks_before_rewrite');
+debug_waitpoint_release
+-----------------------
+                       
+
+step s3_compress: <... completed>
+step s4_compress: <... completed>
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status    
+-------------+---------------+----------
+            0|           3840|COMPRESSED
+
+
+starting permutation: s2_insert s5_begin s5_declare s5_fetch s3_compress s5_count_rest s5_commit s3_layout
+step s2_insert: 
+    insert into readings
+    select t, 5, 500 from generate_series('2024-01-01 00:00:30'::timestamptz, '2024-01-01 01:00', '1 minute') t;
+
+step s5_begin: begin;
+step s5_declare: declare c cursor for select device from readings order by device, time;
+step s5_fetch: fetch forward 2 from c;
+device
+------
+     1
+     1
+
+step s3_compress: call compress_hypercore_chunk(getchunk()); <waiting ...>
+step s5_count_rest: move forward all from c;
+step s5_commit: commit;
+step s3_compress: <... completed>
+step s3_layout: select * from chunk_layout();
+rowstore_rows|compressed_rows|status    
+-------------+---------------+----------
+            0|           3900|COMPRESSED
+

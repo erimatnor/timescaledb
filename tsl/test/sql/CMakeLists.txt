@@ -212,6 +212,7 @@ if(CMAKE_BUILD_TYPE MATCHES Debug)
     hypercore_update.sql
     hypercore_vacuum.sql
     hypercore_vacuum_full.sql
+    hypercore_rewrite.sql
     hypercore_format.sql
     hypercore_sbtree.sql
     hypercore_sbtree_text.sql
@@ -323,6 +324,10 @@ set(SOLO_TESTS
     cagg_policy_incremental
     explain_wal
     hypercore
+    # Compression by rewrite only compresses rows that are older than every
+    # snapshot, so concurrent tests change what gets compressed.
+    hypercore_rewrite
+    hypercore_vacuum_full
     move
     reorder
     split_chunk

@@ -111,6 +111,7 @@ CROSSMODULE_WRAPPER(zonemap_handler);
 CROSSMODULE_WRAPPER(sbtree_handler);
 CROSSMODULE_WRAPPER(is_compressed_tid);
 CROSSMODULE_WRAPPER(merge_chunks);
+CROSSMODULE_WRAPPER(compress_hypercore_chunk);
 CROSSMODULE_WRAPPER(split_chunk);
 
 CROSSMODULE_WRAPPER(detach_chunk);
@@ -668,6 +669,7 @@ TSDLLEXPORT CrossModuleFunctions ts_cm_functions_default = {
 
 	.preprocess_query_tsl = preprocess_query_tsl_default_fn_community,
 	.merge_chunks = error_no_default_fn_pg_community,
+	.compress_hypercore_chunk = error_no_default_fn_pg_community,
 	.split_chunk = error_no_default_fn_pg_community,
 
 	.detach_chunk = error_no_default_fn_pg_community,

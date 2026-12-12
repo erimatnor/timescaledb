@@ -220,6 +220,7 @@ typedef struct CrossModuleFunctions
 
 	void (*preprocess_query_tsl)(Query *parse, int *cursor_opts);
 	PGFunction merge_chunks;
+	PGFunction compress_hypercore_chunk;
 	PGFunction split_chunk;
 
 	PGFunction detach_chunk;

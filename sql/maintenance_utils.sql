@@ -86,6 +86,14 @@ CREATE OR REPLACE PROCEDURE @extschema@.merge_chunks_concurrently(
     chunks REGCLASS[]
 ) LANGUAGE C AS '@MODULE_PATHNAME@', 'ts_merge_chunks_concurrently';
 
+-- Compress a Hypercore chunk by rewriting it. Rows that every snapshot
+-- sees are compressed and all other rows stay in the rowstore, so the
+-- compression is MVCC-safe. Writers are blocked while the chunk is
+-- rewritten, readers only while the new relations are swapped in.
+CREATE OR REPLACE PROCEDURE @extschema@.compress_hypercore_chunk(
+    chunk REGCLASS, concurrently BOOLEAN = false
+) LANGUAGE C AS '@MODULE_PATHNAME@', 'ts_compress_hypercore_chunk';
+
 CREATE OR REPLACE PROCEDURE @extschema@.split_chunk(
     chunk REGCLASS,
     split_at "any" = NULL

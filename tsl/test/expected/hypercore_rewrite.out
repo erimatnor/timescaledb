@@ -1,0 +1,379 @@
+-- This file and its contents are licensed under the Timescale License.
+-- Please see the included NOTICE for copyright information and
+-- LICENSE-TIMESCALE for a copy of the license.
+-- Tests for compressing Hypercore chunks by rewriting them
+-- (compress_hypercore_chunk, VACUUM FULL, and merge_chunks).
+\ir include/setup_hypercore.sql
+-- This file and its contents are licensed under the Timescale License.
+-- Please see the included NOTICE for copyright information and
+-- LICENSE-TIMESCALE for a copy of the license.
+\set hypertable readings
+\ir hypercore_helpers.sql
+-- This file and its contents are licensed under the Timescale License.
+-- Please see the included NOTICE for copyright information and
+-- LICENSE-TIMESCALE for a copy of the license.
+-- Function to run an explain analyze with and do replacements on the
+-- emitted plan. This is intended to be used when the structure of the
+-- plan is important, but not the specific chunks scanned nor the
+-- number of heap fetches, rows, loops, etc.
+create function anonymize(ln text) returns text language plpgsql as
+$$
+begin
+    ln := regexp_replace(ln, '_hyper_\d+_\d+_chunk', '_hyper_I_N_chunk', 1, 0);
+    ln := regexp_replace(ln, 'Heap Fetches: \d+', 'Heap Fetches: N');
+    ln := regexp_replace(ln, 'Workers Launched: \d+', 'Workers Launched: N');
+    ln := regexp_replace(ln, 'actual rows=[0-9.]+ loops=\d+', 'actual rows=N loops=N');
+
+    if trim(both from ln) like 'Array: %' then
+       ln := regexp_replace(ln, 'hits=\d+', 'hits=N');
+       ln := regexp_replace(ln, 'misses=\d+', 'misses=N');
+       ln := regexp_replace(ln, 'count=\d+', 'count=N');
+       ln := regexp_replace(ln, 'calls=\d+', 'calls=N');
+    end if;
+    return ln;
+end
+$$;
+create function explain_analyze_anonymize(text) returns setof text
+language plpgsql as
+$$
+declare
+    ln text;
+begin
+    for ln in
+        execute format('explain (analyze, buffers off, costs off, summary off, timing off, decompress_cache_stats) %s', $1)
+    loop
+        -- Group keys are shown for plans in PG15 but not others, so
+        -- we remove these lines to avoid having to have
+        -- version-sensible tests.
+	if trim(both from ln) like 'Group Key:%' then
+	   continue;
+	end if;
+        return next anonymize(ln);
+    end loop;
+end;
+$$;
+create function explain_anonymize(text) returns setof text
+language plpgsql as
+$$
+declare
+    ln text;
+begin
+    for ln in
+        execute format('explain (costs off, summary off, timing off) %s', $1)
+    loop
+        return next anonymize(ln);
+    end loop;
+end;
+$$;
+create table :hypertable(
+       metric_id serial,
+       created_at timestamptz not null unique,
+       location_id smallint,	--segmentby attribute with index
+       owner_id bigint,		--segmentby attribute without index
+       device_id bigint,	--non-segmentby attribute
+       temp float8,
+       humidity float4
+);
+create index hypertable_location_id_idx on :hypertable (location_id);
+create index hypertable_device_id_idx on :hypertable (device_id);
+select create_hypertable(:'hypertable', by_range('created_at'));
+ create_hypertable 
+-------------------
+ (1,t)
+
+-- Disable incremental sort to make tests stable
+set enable_incremental_sort = false;
+select setseed(1);
+ setseed 
+---------
+ 
+
+-- Insert rows into the tables.
+--
+-- The timestamps for the original rows will have timestamps every 10
+-- seconds. Any other timestamps are inserted as part of the test.
+insert into :hypertable (created_at, location_id, device_id, owner_id, temp, humidity)
+select t, ceil(random()*10), ceil(random()*30), ceil(random() * 5), random()*40, random()*100
+from generate_series('2022-06-01'::timestamptz, '2022-07-01', '5m') t;
+alter table :hypertable set (
+	  timescaledb.compress,
+	  timescaledb.compress_orderby = 'created_at',
+	  timescaledb.compress_segmentby = 'location_id, owner_id'
+);
+-- Get some test chunks as global variables (first and last chunk here)
+select format('%I.%I', chunk_schema, chunk_name)::regclass as chunk1
+  from timescaledb_information.chunks
+ where format('%I.%I', hypertable_schema, hypertable_name)::regclass = :'hypertable'::regclass
+ order by chunk1 asc
+ limit 1 \gset
+select format('%I.%I', chunk_schema, chunk_name)::regclass as chunk2
+  from timescaledb_information.chunks
+ where format('%I.%I', hypertable_schema, hypertable_name)::regclass = :'hypertable'::regclass
+ order by chunk2 asc
+ limit 1 offset 1 \gset
+-- Show where the rows of a chunk are: in the rowstore or in compressed
+-- batches. Also show the number of batches and the chunk status.
+create function chunk_layout(chunk regclass)
+returns table (rowstore_rows bigint, compressed_rows bigint, batches bigint, status text)
+language plpgsql as $$
+declare
+    crel regclass;
+begin
+    select compress_relid into crel
+      from _timescaledb_catalog.compression_settings where relid = chunk;
+    return query execute format(
+       $q$
+       select count(*) filter (where not _timescaledb_debug.is_compressed_tid(ctid)),
+              count(*) filter (where _timescaledb_debug.is_compressed_tid(ctid)),
+              (select count(*) from %s),
+              (select array_to_string(_timescaledb_functions.chunk_status_text(ch.status), ',')
+                 from _timescaledb_catalog.chunk ch where ch.relid = %L::regclass)
+         from %s
+       $q$, crel, chunk, chunk);
+end;
+$$;
+create view summary as
+select location_id, count(*), sum(temp)::numeric(20,4) as temp, sum(humidity)::numeric(20,4) as humidity
+from :hypertable group by location_id order by location_id;
+alter table :chunk1 set access method hypercore;
+alter table :chunk2 set access method hypercore;
+select * into orig from summary;
+-- All rows are compressed after conversion
+select * from chunk_layout(:'chunk1');
+ rowstore_rows | compressed_rows | batches |   status   
+---------------+-----------------+---------+------------
+             0 |             204 |      48 | COMPRESSED
+
+-- Insert into, update and delete from the chunk. This adds rows to the
+-- rowstore and decompresses some segments.
+insert into :hypertable (created_at, location_id, device_id, owner_id, temp, humidity)
+select t, 11, 1, 1, 1.0, 1.0
+from generate_series('2022-06-01 00:00:01'::timestamptz, '2022-06-01 12:00', '10m') t;
+update :hypertable set temp = temp + 1 where location_id = 1 and created_at < '2022-06-02';
+delete from :hypertable where location_id = 2 and created_at < '2022-06-02';
+select * into before from summary;
+select * from chunk_layout(:'chunk1');
+ rowstore_rows | compressed_rows | batches |       status       
+---------------+-----------------+---------+--------------------
+            91 |             164 |      38 | COMPRESSED,PARTIAL
+
+-- Compression must be run outside a transaction block
+\set ON_ERROR_STOP 0
+begin;
+call compress_hypercore_chunk(:'chunk1');
+ERROR:  compress_hypercore_chunk cannot run inside a transaction block
+rollback;
+-- Concurrent mode is not supported yet
+call compress_hypercore_chunk(:'chunk1', concurrently => true);
+ERROR:  concurrent compression of hypercore chunks is not supported yet
+-- Not a Hypercore chunk
+create table plain(time timestamptz not null, value int);
+select create_hypertable('plain', 'time');
+ create_hypertable  
+--------------------
+ (2,public,plain,t)
+
+insert into plain values ('2022-06-01', 1);
+select ch as plain_chunk from show_chunks('plain') ch \gset
+call compress_hypercore_chunk(:'plain_chunk');
+ERROR:  chunk "_hyper_2_7_chunk" is not using hypercore
+-- Not a chunk
+call compress_hypercore_chunk('plain');
+ERROR:  "plain" is not a chunk
+call compress_hypercore_chunk(NULL);
+ERROR:  invalid chunk
+\set ON_ERROR_STOP 1
+call compress_hypercore_chunk(:'chunk1');
+-- Everything is compressed again, and the chunk is no longer partial
+select * from chunk_layout(:'chunk1');
+ rowstore_rows | compressed_rows | batches |   status   
+---------------+-----------------+---------+------------
+             0 |             255 |      44 | COMPRESSED
+
+-- The data is unchanged
+select * from before b full join summary s using (location_id)
+where b is distinct from s;
+ location_id | count | temp | humidity | count | temp | humidity 
+-------------+-------+------+----------+-------+------+----------
+
+-- Indexes are rebuilt and usable
+set enable_seqscan = false;
+explain (costs off)
+select count(*) from :chunk1 where location_id = 11;
+--- QUERY PLAN ---
+ Aggregate
+   ->  Index Scan using _hyper_1_1_chunk_hypertable_location_id_idx on _hyper_1_1_chunk
+         Index Cond: (location_id = 11)
+
+select count(*) from :chunk1 where location_id = 11;
+ count 
+-------
+    72
+
+select count(*) from :chunk1 where created_at = '2022-06-01 00:00:01';
+ count 
+-------
+     1
+
+reset enable_seqscan;
+-- Unique constraint still works
+\set ON_ERROR_STOP 0
+insert into :hypertable (created_at, location_id, device_id, owner_id, temp, humidity)
+values ('2022-06-01 00:00:01', 1, 1, 1, 1.0, 1.0);
+ERROR:  duplicate key value violates unique constraint "1_readings_created_at_key"
+\set ON_ERROR_STOP 1
+-- Running it again copies all batches unchanged, since no segment has
+-- rows to compress. To tell copied batches from recompressed ones, limit
+-- new batches to one row: recompressed batches are split.
+set timescaledb.compression_batch_size_limit = 1;
+call compress_hypercore_chunk(:'chunk1');
+select * from chunk_layout(:'chunk1');
+ rowstore_rows | compressed_rows | batches |   status   
+---------------+-----------------+---------+------------
+             0 |             255 |      44 | COMPRESSED
+
+select * from before b full join summary s using (location_id)
+where b is distinct from s;
+ location_id | count | temp | humidity | count | temp | humidity 
+-------------+-------+------+----------+-------+------+----------
+
+-- New rows in one segment recompress only that segment. The segment has
+-- two segmentby columns, and only the batches matching both values are
+-- recompressed.
+select compress_relid as cchunk1 from _timescaledb_catalog.compression_settings
+where relid = :'chunk1'::regclass \gset
+select count(*) as segment_rows from :chunk1 where location_id = 1 and owner_id = 1;
+ segment_rows 
+--------------
+            3
+
+insert into :hypertable (created_at, location_id, device_id, owner_id, temp, humidity)
+values ('2022-06-01 00:00:02', 1, 1, 1, 2.0, 2.0);
+select * into before1b from summary;
+call compress_hypercore_chunk(:'chunk1');
+select * from chunk_layout(:'chunk1');
+ rowstore_rows | compressed_rows | batches |   status   
+---------------+-----------------+---------+------------
+             0 |             256 |      47 | COMPRESSED
+
+select * from before1b b full join summary s using (location_id)
+where b is distinct from s;
+ location_id | count | temp | humidity | count | temp | humidity 
+-------------+-------+------+----------+-------+------+----------
+
+select location_id = 1 and owner_id = 1 as new_rows, count(*) as batches,
+       sum(_ts_meta_count) as rows
+from :cchunk1 group by 1 order by 1;
+ new_rows | batches | rows 
+----------+---------+------
+ f        |      43 |  252
+ t        |       4 |    4
+
+-- All batches of an unordered chunk are recompressed, so the chunk is
+-- ordered afterwards
+\c :TEST_DBNAME :ROLE_SUPERUSER
+update _timescaledb_catalog.chunk set status = status | 2
+where relid = :'chunk1'::regclass;
+\c :TEST_DBNAME :ROLE_DEFAULT_PERM_USER
+select * from chunk_layout(:'chunk1');
+ rowstore_rows | compressed_rows | batches |        status        
+---------------+-----------------+---------+----------------------
+             0 |             256 |      47 | COMPRESSED,UNORDERED
+
+set timescaledb.compression_batch_size_limit = 1;
+call compress_hypercore_chunk(:'chunk1');
+select * from chunk_layout(:'chunk1');
+ rowstore_rows | compressed_rows | batches |   status   
+---------------+-----------------+---------+------------
+             0 |             256 |     256 | COMPRESSED
+
+select * from before1b b full join summary s using (location_id)
+where b is distinct from s;
+ location_id | count | temp | humidity | count | temp | humidity 
+-------------+-------+------+----------+-------+------+----------
+
+-- Recompress everything again with normal batch sizes
+\c :TEST_DBNAME :ROLE_SUPERUSER
+update _timescaledb_catalog.chunk set status = status | 2
+where relid = :'chunk1'::regclass;
+\c :TEST_DBNAME :ROLE_DEFAULT_PERM_USER
+call compress_hypercore_chunk(:'chunk1');
+select * from chunk_layout(:'chunk1');
+ rowstore_rows | compressed_rows | batches |   status   
+---------------+-----------------+---------+------------
+             0 |             256 |      44 | COMPRESSED
+
+-- Rows that are not yet visible to every snapshot stay in the
+-- rowstore. This is tested in the hypercore_rewrite isolation test.
+select * into before2 from summary;
+-- VACUUM FULL uses the same rewrite
+update :hypertable set temp = temp + 1 where location_id = 4 and created_at < '2022-06-02';
+select * into before3 from summary;
+select * from chunk_layout(:'chunk1');
+ rowstore_rows | compressed_rows | batches |       status       
+---------------+-----------------+---------+--------------------
+             7 |             249 |      41 | COMPRESSED,PARTIAL
+
+vacuum full :chunk1;
+select * from chunk_layout(:'chunk1');
+ rowstore_rows | compressed_rows | batches |   status   
+---------------+-----------------+---------+------------
+             0 |             256 |      44 | COMPRESSED
+
+select * from before3 b full join summary s using (location_id)
+where b is distinct from s;
+ location_id | count | temp | humidity | count | temp | humidity 
+-------------+-------+------+----------+-------+------+----------
+
+-- Merging two Hypercore chunks compresses the merged chunk
+insert into :hypertable (created_at, location_id, device_id, owner_id, temp, humidity)
+select t, 13, 1, 1, 3.0, 3.0
+from generate_series('2022-06-08 00:00:03'::timestamptz, '2022-06-08 12:00', '10m') t;
+select * into before4 from summary;
+select * from chunk_layout(:'chunk2');
+ rowstore_rows | compressed_rows | batches |       status       
+---------------+-----------------+---------+--------------------
+           564 |            1517 |      38 | COMPRESSED,PARTIAL
+
+call merge_chunks(:'chunk1', :'chunk2');
+select count(*) from show_chunks(:'hypertable');
+ count 
+-------
+     5
+
+select * from chunk_layout(:'chunk1');
+ rowstore_rows | compressed_rows | batches |   status   
+---------------+-----------------+---------+------------
+             0 |            2337 |      52 | COMPRESSED
+
+select * from before4 b full join summary s using (location_id)
+where b is distinct from s;
+ location_id | count | temp | humidity | count | temp | humidity 
+-------------+-------+------+----------+-------+------+----------
+
+-- Compression settings with a column that is not in the rowstore
+-- layout of an older chunk (dropped column)
+drop view summary;
+alter table :hypertable drop column humidity;
+create view summary as
+select location_id, count(*), sum(temp)::numeric(20,4) as temp
+from :hypertable group by location_id order by location_id;
+select * into before5 from summary;
+insert into :hypertable (created_at, location_id, device_id, owner_id, temp)
+values ('2022-06-01 00:00:04', 14, 1, 1, 4.0);
+call compress_hypercore_chunk(:'chunk1');
+select * from chunk_layout(:'chunk1');
+ rowstore_rows | compressed_rows | batches |   status   
+---------------+-----------------+---------+------------
+             0 |            2338 |      53 | COMPRESSED
+
+select * from summary where location_id = 14;
+ location_id | count |  temp  
+-------------+-------+--------
+          14 |     1 | 4.0000
+
+select * from before5 b full join summary s using (location_id)
+where b is distinct from s and location_id <> 14;
+ location_id | count | temp | count | temp 
+-------------+-------+------+-------+------
+

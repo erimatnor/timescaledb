@@ -699,38 +699,77 @@ compress_chunk(Oid in_table, Oid out_table, int insert_options, int caller_refcn
 Tuplesortstate *
 compression_create_tuplesort_state(CompressionSettings *settings, Relation rel, bool random_access)
 {
-	TupleDesc tupdesc = RelationGetDescr(rel);
-	int num_segmentby = ts_array_length(settings->fd.segmentby);
-	int num_orderby = ts_array_length(settings->fd.orderby);
-	int n_keys = num_segmentby + num_orderby;
-	AttrNumber *sort_keys = palloc(sizeof(*sort_keys) * n_keys);
-	Oid *sort_operators = palloc(sizeof(*sort_operators) * n_keys);
-	Oid *sort_collations = palloc(sizeof(*sort_collations) * n_keys);
-	bool *nulls_first = palloc(sizeof(*nulls_first) * n_keys);
-	int n;
+	return compression_create_tuplesort_state_keys(settings,
+												   rel,
+												   COMPRESSION_SORT_SEGMENTBY |
+													   COMPRESSION_SORT_ORDERBY,
+												   random_access);
+}
 
-	for (n = 0; n < n_keys; n++)
+/*
+ * Get the sort information for the segmentby columns, the orderby columns, or
+ * both, in that order. Returns the number of keys.
+ */
+int
+compression_get_sort_keys(const CompressionSettings *settings, Oid relid, int which,
+						  AttrNumber **sort_keys, Oid **sort_operators, Oid **sort_collations,
+						  bool **nulls_first)
+{
+	int num_segmentby =
+		(which & COMPRESSION_SORT_SEGMENTBY) ? ts_array_length(settings->fd.segmentby) : 0;
+	int num_orderby =
+		(which & COMPRESSION_SORT_ORDERBY) ? ts_array_length(settings->fd.orderby) : 0;
+	int n_keys = num_segmentby + num_orderby;
+
+	*sort_keys = palloc(sizeof(**sort_keys) * Max(n_keys, 1));
+	*sort_operators = palloc(sizeof(**sort_operators) * Max(n_keys, 1));
+	*sort_collations = palloc(sizeof(**sort_collations) * Max(n_keys, 1));
+	*nulls_first = palloc(sizeof(**nulls_first) * Max(n_keys, 1));
+
+	for (int n = 0; n < n_keys; n++)
 	{
 		const char *attname;
-		int position;
+
 		if (n < num_segmentby)
 		{
-			position = n + 1;
-			attname = ts_array_get_element_text(settings->fd.segmentby, position);
+			attname = ts_array_get_element_text(settings->fd.segmentby, n + 1);
 		}
 		else
 		{
-			position = n - num_segmentby + 1;
-			attname = ts_array_get_element_text(settings->fd.orderby, position);
+			attname = ts_array_get_element_text(settings->fd.orderby, n - num_segmentby + 1);
 		}
+
 		compress_chunk_populate_sort_info_for_column(settings,
-													 RelationGetRelid(rel),
+													 relid,
 													 attname,
-													 &sort_keys[n],
-													 &sort_operators[n],
-													 &sort_collations[n],
-													 &nulls_first[n]);
+													 &(*sort_keys)[n],
+													 &(*sort_operators)[n],
+													 &(*sort_collations)[n],
+													 &(*nulls_first)[n]);
 	}
+
+	return n_keys;
+}
+
+/*
+ * Create a tuplesort on the segmentby columns, the orderby columns, or both.
+ */
+Tuplesortstate *
+compression_create_tuplesort_state_keys(CompressionSettings *settings, Relation rel, int which,
+										bool random_access)
+{
+	TupleDesc tupdesc = RelationGetDescr(rel);
+	AttrNumber *sort_keys;
+	Oid *sort_operators;
+	Oid *sort_collations;
+	bool *nulls_first;
+	int n_keys = compression_get_sort_keys(settings,
+										   RelationGetRelid(rel),
+										   which,
+										   &sort_keys,
+										   &sort_operators,
+										   &sort_collations,
+										   &nulls_first);
 
 	/* Make a copy of the tuple descriptor so that it is allocated on the same
 	 * memory context as the tuple sort instead of pointing into the relcache
@@ -2205,22 +2244,29 @@ row_compressor_flush(RowCompressor *row_compressor, BulkWriter *writer, bool cha
 										false /* tenants_unknown */);
 	}
 
-	Assert(writer->bistate != NULL);
-	if (writer->use_custom_toaster)
+	if (writer->insert_func != NULL)
 	{
-		compression_heap_insert(writer, compressed_tuple);
+		writer->insert_func(writer, compressed_tuple);
 	}
 	else
 	{
-		heap_insert(writer->out_rel,
-					compressed_tuple,
-					writer->mycid,
-					writer->insert_options,
-					writer->bistate);
-	}
-	if (writer->indexstate->ri_NumIndices > 0)
-	{
-		ts_catalog_index_insert(writer->indexstate, compressed_tuple);
+		Assert(writer->bistate != NULL);
+		if (writer->use_custom_toaster)
+		{
+			compression_heap_insert(writer, compressed_tuple);
+		}
+		else
+		{
+			heap_insert(writer->out_rel,
+						compressed_tuple,
+						writer->mycid,
+						writer->insert_options,
+						writer->bistate);
+		}
+		if (writer->indexstate->ri_NumIndices > 0)
+		{
+			ts_catalog_index_insert(writer->indexstate, compressed_tuple);
+		}
 	}
 
 	row_compressor->flushed_tid = compressed_tuple->t_self;
