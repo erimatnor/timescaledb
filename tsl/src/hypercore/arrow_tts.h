@@ -26,6 +26,7 @@
 #include "compression/arrow_c_data_interface.h"
 #include "debug_assert.h"
 #include "nodes/columnar_scan/compressed_batch.h"
+#include "nodes/columnar_scan/detoaster.h"
 
 #include <limits.h>
 
@@ -73,6 +74,7 @@ typedef struct ArrowTupleTableSlot
 	ArrowColumnCache arrow_cache;			  /* The slot's own cache */
 	ArrowColumnCache *acache;				  /* The cache in use: own or shared */
 	ArrowColumnCacheEntry *arrow_cache_entry; /* Pinned entry of the current tuple */
+	Detoaster detoaster;					  /* Keeps the TOAST index scan open between segments */
 	bool *referenced_attrs;
 	bool *segmentby_attrs;
 	bool *valid_attrs;		 /* Per-column validity up to "tts_nvalid" */
@@ -124,6 +126,9 @@ extern const int16 *arrow_slot_get_attribute_offset_map_slow(TupleTableSlot *slo
 
 extern TupleTableSlot *ExecStoreArrowTuple(TupleTableSlot *slot, uint16 tuple_index);
 extern void arrow_slot_set_arrow_cache(TupleTableSlot *slot, ArrowColumnCache *acache);
+extern bool arrow_slot_exec_segmentby_qual(TupleTableSlot *slot, ExprState *qual,
+										   ExprContext *econtext);
+extern void arrow_slot_set_single_pass(TupleTableSlot *slot, bool single_pass);
 
 #define TTS_IS_ARROWTUPLE(slot) ((slot)->tts_ops == &TTSOpsArrowTuple)
 

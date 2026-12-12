@@ -409,7 +409,7 @@ $$, :'hypertable'));
          Index Cond: ((location_id >= 5) AND (location_id <= 10))
    ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=N loops=N)
          Scankey: ((location_id >= 5) AND (location_id <= 10))
- Array: cache misses=N, decompress count=N calls=N
+ Array: cache misses=N evictions=44, decompress count=N calls=N
 
 select explain_analyze_anonymize(format($$
     select created_at, location_id, temp from %s where location_id between 5 and 10
@@ -418,7 +418,7 @@ $$, :'chunk1'));
 ---------------------------------------------------------------------
  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=N loops=N)
    Scankey: ((location_id >= 5) AND (location_id <= 10))
- Array: cache misses=N, decompress count=N calls=N
+ Array: cache misses=N evictions=22, decompress count=N calls=N
 
 -- These should generate decompressions as above, but for all columns.
 select explain_analyze_anonymize(format($$

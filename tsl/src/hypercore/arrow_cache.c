@@ -6,6 +6,7 @@
 #include <postgres.h>
 #include "guc.h"
 #include <access/attnum.h>
+#include <access/detoast.h>
 #include <access/tupdesc.h>
 #include <catalog/pg_attribute.h>
 #include <nodes/bitmapset.h>
@@ -15,6 +16,7 @@
 #include <utils/hsearch.h>
 #include <utils/memutils.h>
 #include <utils/palloc.h>
+#include <utils/rel.h>
 #include <utils/syscache.h>
 
 #include "arrow_array.h"
@@ -218,8 +220,8 @@ release_decoding(ArrowColumnDecoding *decoding)
  * decompresses in bulk, or finishes the chunked decoding.
  */
 static void
-decompress_one_attr(const ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *entry,
-					AttrNumber attno, AttrNumber cattno, uint32 nrows)
+decompress_one_attr(ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *entry, AttrNumber attno,
+					AttrNumber cattno, uint32 nrows)
 {
 	ArrowColumnCache *acache = aslot->acache;
 	const TupleDesc tupdesc = aslot->base.base.tts_tupleDescriptor;
@@ -270,6 +272,42 @@ decompress_one_attr(const ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *ent
 			ArrowChunkedDecoder *decoder = NULL;
 			void *compressed = NULL;
 
+			/*
+			 * Compressed data is almost always stored out of line. Fetch it
+			 * with the slot's detoaster, which keeps the TOAST index scan
+			 * open between segments, instead of starting a new index scan
+			 * for every value. The decompression functions reset their
+			 * temporary context, so the copy is in the cache's context and
+			 * freed once the value is decompressed.
+			 */
+			struct varlena *detoasted = NULL;
+
+			if (VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(value)))
+			{
+				struct varatt_external toast_pointer;
+
+				/* The slot might have moved on to another relation */
+				VARATT_EXTERNAL_GET_POINTER(toast_pointer, DatumGetPointer(value));
+
+				if (aslot->detoaster.toastrel != NULL &&
+					RelationGetRelid(aslot->detoaster.toastrel) != toast_pointer.va_toastrelid)
+				{
+					detoaster_close(&aslot->detoaster);
+				}
+
+				/*
+				 * The index scan of the TOAST table allocates and frees in
+				 * the current context, which can be a bump context.
+				 */
+				MemoryContext oldmcxt =
+					MemoryContextSwitchTo(arrow_cache_decompression_mcxt(acache));
+				detoasted = detoaster_detoast_attr_copy((struct varlena *) DatumGetPointer(value),
+														&aslot->detoaster,
+														acache->mcxt);
+				MemoryContextSwitchTo(oldmcxt);
+				value = PointerGetDatum(detoasted);
+			}
+
 			if (nrows != UINT32_MAX)
 			{
 				decoder = arrow_chunked_decoder_begin(value,
@@ -299,6 +337,12 @@ decompress_one_attr(const ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *ent
 										  attr->atttypid,
 										  acache->mcxt,
 										  arrow_cache_decompression_mcxt(acache));
+			}
+
+			/* The chunked decoder reads a copy of its own */
+			if (detoasted != NULL)
+			{
+				pfree(detoasted);
 			}
 
 			DECOMPRESS_CACHE_STATS_INCREMENT(decompressions);

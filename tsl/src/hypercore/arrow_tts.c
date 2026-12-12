@@ -17,6 +17,7 @@
 #include <utils/typcache.h>
 
 #include "compat/compat.h"
+#include "guc.h"
 
 #include "arrow_array.h"
 #include "arrow_cache.h"
@@ -139,6 +140,11 @@ tts_arrow_init(TupleTableSlot *slot)
 	ItemPointerSetInvalid(&slot->tts_tid);
 
 	arrow_column_cache_init(&aslot->arrow_cache, slot->tts_mcxt);
+	/*
+	 * The detoaster keeps its scan in the cache's context: the slot's
+	 * context can be a bump context, which cannot free.
+	 */
+	detoaster_init(&aslot->detoaster, aslot->arrow_cache.mcxt);
 
 	Assert(TTS_EMPTY(slot));
 	Assert(TTS_EMPTY(aslot->noncompressed_slot));
@@ -170,6 +176,7 @@ tts_arrow_release(TupleTableSlot *slot)
 		aslot->acache = &aslot->arrow_cache;
 	}
 
+	detoaster_close(&aslot->detoaster);
 	arrow_column_cache_release(&aslot->arrow_cache);
 
 	ExecDropSingleTupleTableSlot(aslot->noncompressed_slot);
@@ -653,6 +660,56 @@ tts_arrow_getsomeattrs(TupleTableSlot *slot, int natts)
 	}
 
 	slot->tts_nvalid = natts;
+}
+
+/*
+ * Evaluate a qual that only references segmentby columns.
+ *
+ * Evaluating the qual deforms the slot up to the last attribute that it
+ * references, which would decompress all the compressed columns before it
+ * for the current row. Instead, set only the segmentby attributes, with
+ * placeholders for the others, which the qual never reads. The placeholders
+ * are not marked valid, so a later read of those attributes sets them
+ * properly.
+ */
+bool
+arrow_slot_exec_segmentby_qual(TupleTableSlot *slot, ExprState *qual, ExprContext *econtext)
+{
+	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
+	const int natts = slot->tts_tupleDescriptor->natts;
+	const int nvalid = slot->tts_nvalid;
+	bool result;
+
+	Assert(TTS_IS_ARROWTUPLE(slot));
+
+	if (aslot->tuple_index == InvalidTupleIndex)
+	{
+		return ExecQual(qual, econtext);
+	}
+
+	for (int attoff = nvalid; attoff < natts; attoff++)
+	{
+		if (aslot->valid_attrs[attoff])
+		{
+			continue;
+		}
+
+		if (aslot->segmentby_attrs[attoff])
+		{
+			set_attr_value(slot, attoff, 1);
+		}
+		else
+		{
+			slot->tts_values[attoff] = (Datum) 0;
+			slot->tts_isnull[attoff] = true;
+		}
+	}
+
+	slot->tts_nvalid = natts;
+	result = ExecQual(qual, econtext);
+	slot->tts_nvalid = nvalid;
+
+	return result;
 }
 
 /*
@@ -1284,6 +1341,28 @@ arrow_slot_set_arrow_cache(TupleTableSlot *slot, ArrowColumnCache *acache)
 	}
 
 	aslot->acache = acache;
+}
+
+/*
+ * Size the slot's own cache for reading segments in a single pass, or for
+ * coming back to them, as on a rescan. A shared cache keeps its size, since
+ * its other users can come back to the segments.
+ */
+void
+arrow_slot_set_single_pass(TupleTableSlot *slot, bool single_pass)
+{
+	Assert(TTS_IS_ARROWTUPLE(slot));
+
+	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
+	const size_t maxsize = ts_guc_hypercore_arrow_cache_max_entries;
+
+	if (aslot->acache != &aslot->arrow_cache)
+	{
+		return;
+	}
+
+	aslot->arrow_cache.maxsize =
+		single_pass ? Min(maxsize, ARROW_CACHE_SINGLE_PASS_ENTRIES) : maxsize;
 }
 
 const TupleTableSlotOps TTSOpsArrowTuple = {

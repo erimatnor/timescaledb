@@ -55,6 +55,15 @@
 #define ARROW_CACHE_FRONT_SIZE 512
 
 /*
+ * Size of the cache of a slot that reads the segments of a relation in a
+ * single pass, such as a sequential scan, which never comes back to a
+ * segment it has left. A small cache recycles the memory of the decompressed
+ * data instead of filling a large one with segments that are never read
+ * again, which costs page faults on fresh memory for every segment.
+ */
+#define ARROW_CACHE_SINGLE_PASS_ENTRIES 8
+
+/*
  * A cache of decompressed segments, keyed by compressed TID.
  *
  * Every arrow slot has a cache of its own. Slots that read the same relation

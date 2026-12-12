@@ -453,7 +453,7 @@ ExecSegmentbyQual(ExprState *qual, ExprContext *econtext)
 	}
 
 	Assert(!arrow_slot_is_consumed(slot));
-	return ExecQual(qual, econtext);
+	return arrow_slot_exec_segmentby_qual(slot, qual, econtext);
 }
 
 /*

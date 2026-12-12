@@ -139,6 +139,15 @@ arrow_scan_begin(CustomScanState *state, EState *estate, int eflags)
 		ExecInitQual(cstate->segmentby_quals, (PlanState *) state);
 
 	/*
+	 * The scan reads each segment once, so its slot only needs a small cache
+	 * until a rescan reads the segments again.
+	 */
+	if (TTS_IS_ARROWTUPLE(state->ss.ss_ScanTupleSlot))
+	{
+		arrow_slot_set_single_pass(state->ss.ss_ScanTupleSlot, true);
+	}
+
+	/*
 	 * After having initialized ExprState for processing regular and segmentby
 	 * quals separately, add the segmentby quals list to the original quals in
 	 * order for them to show up together in EXPLAINs.
@@ -188,6 +197,12 @@ arrow_scan_rescan(CustomScanState *state)
 	{
 		table_rescan(scandesc, /* scan desc */
 					 NULL);	   /* new scan keys */
+	}
+
+	/* A rescan reads the same segments again, so cache all it can */
+	if (TTS_IS_ARROWTUPLE(state->ss.ss_ScanTupleSlot))
+	{
+		arrow_slot_set_single_pass(state->ss.ss_ScanTupleSlot, false);
 	}
 
 	ExecScanReScan((ScanState *) state);

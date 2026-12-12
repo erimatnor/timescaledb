@@ -135,7 +135,7 @@ $$, :'chunk'));
          ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=N loops=N)
                Vectorized Filter: (humidity > '110'::double precision)
                Rows Removed by Filter: 204
- Array: cache misses=N, decompress count=N calls=N
+ Array: cache misses=N evictions=22, decompress count=N calls=N
 
 select count(*) from :chunk where humidity > 110;
  count 
@@ -154,7 +154,7 @@ $$, :'chunk'));
          ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=N loops=N)
                Vectorized Filter: (humidity > '50'::double precision)
                Rows Removed by Filter: 17
- Array: cache misses=N, decompress count=N calls=N
+ Array: cache misses=N evictions=22, decompress count=N calls=N
 
 select lhs.count, rhs.count
 from (select count(*) from :chunk where humidity > 50) lhs,
@@ -183,7 +183,7 @@ $$, :'chunk'));
    ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=N loops=N)
          Filter: (temp > '50'::numeric)
          Rows Removed by Filter: 204
- Array: cache misses=N, decompress count=N calls=N
+ Array: cache misses=N evictions=22, decompress count=N calls=N
 
 select count(*) from :chunk where temp > 50;
  count 
@@ -200,7 +200,7 @@ $$, :'chunk'));
    ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=N loops=N)
          Filter: (temp > '20'::numeric)
          Rows Removed by Filter: 98
- Array: cache misses=N, decompress count=N calls=N
+ Array: cache misses=N evictions=22, decompress count=N calls=N
 
 select lhs.count, rhs.count
 from (select count(*) from :chunk where temp > 20) lhs,
@@ -228,7 +228,7 @@ select count(*) from :chunk where humidity > 40 and temp > 20;
          Filter: (temp > '20'::numeric)
          Rows Removed by Filter: 132
          Vectorized Filter: (humidity > '40'::double precision)
- Array: cache misses=30, decompress count=60 calls=165
+ Array: cache misses=30 evictions=22, decompress count=60 calls=165
 
 select count(*) from :chunk where humidity > 40 and temp > 20;
  count 

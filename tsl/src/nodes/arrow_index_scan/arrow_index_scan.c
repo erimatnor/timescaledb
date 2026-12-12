@@ -253,6 +253,15 @@ arrow_index_scan_begin(CustomScanState *node, EState *estate, int eflags)
 	/* Open the index relation */
 	cstate->index_rel = index_open(cstate->indexoid, AccessShareLock);
 
+	/*
+	 * The scan reads each segment once, so its slot only needs a small cache
+	 * until a rescan reads the segments again.
+	 */
+	if (TTS_IS_ARROWTUPLE(node->ss.ss_ScanTupleSlot))
+	{
+		arrow_slot_set_single_pass(node->ss.ss_ScanTupleSlot, true);
+	}
+
 	/* Initialize the shared qual-execution state */
 	arrow_scan_quals_init(&cstate->aqstate, &node->ss, cstate->vectorized_quals_orig);
 
@@ -297,6 +306,12 @@ static void
 arrow_index_scan_rescan(CustomScanState *node)
 {
 	ArrowIndexScanState *cstate = (ArrowIndexScanState *) node;
+
+	/* A rescan reads the same segments again, so cache all it can */
+	if (TTS_IS_ARROWTUPLE(node->ss.ss_ScanTupleSlot))
+	{
+		arrow_slot_set_single_pass(node->ss.ss_ScanTupleSlot, false);
+	}
 
 	/*
 	 * Rebuild the index scankeys: they may contain folded params whose
