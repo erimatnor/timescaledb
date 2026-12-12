@@ -26,17 +26,25 @@
 #include <postgres.h>
 
 #include <access/genam.h>
+#include <access/parallel.h>
 #include <access/relscan.h>
+#include <access/table.h>
 #include <access/tableam.h>
 #include <executor/executor.h>
 #include <nodes/extensible.h>
 #include <nodes/makefuncs.h>
 #include <nodes/nodeFuncs.h>
+#include <optimizer/cost.h>
 #include <optimizer/optimizer.h>
 #include <optimizer/pathnode.h>
 #include <optimizer/paths.h>
 #include <optimizer/restrictinfo.h>
+#include <port/atomics.h>
+#include <storage/bufmgr.h>
+#include <storage/shm_toc.h>
+#include <storage/smgr.h>
 #include <utils/lsyscache.h>
+#include <utils/rel.h>
 #include <utils/typcache.h>
 
 #include "arrow_index_scan.h"
@@ -87,7 +95,35 @@ typedef struct ArrowIndexScanState
 	ScanKey scankeys;
 	int nscankeys;
 	IndexScanDesc index_scandesc;
+
+	/* Parallel scan state, NULL if the scan is not parallel */
+	struct ArrowIndexScanParallel *pstate;
+	BlockNumber compressed_nblocks; /* Sizes for the parallel state */
+	BlockNumber rowstore_nblocks;
 } ArrowIndexScanState;
+
+/*
+ * Shared state of a parallel ArrowIndexScan.
+ *
+ * Neither the sparse btree nor the zonemap supports parallel scans, so every
+ * participant scans the whole index, which is cheap since it has an entry
+ * per segment or rowstore row. The expensive part is fetching and processing
+ * the segments and rows, which the participants divide between them: a
+ * participant claims a TID before fetching it, and skips TIDs that another
+ * participant has claimed. A scan of the index in segment mode returns each
+ * TID once, so a claim is a test-and-set of a bit for the TID's tuple slot,
+ * in the compressed relation for segments and in the rowstore for rows.
+ *
+ * The bitmap covers the blocks of the relations when the scan started.
+ * Tuples in later blocks are invisible to the scan's snapshot, which was
+ * taken before, so they are skipped.
+ */
+typedef struct ArrowIndexScanParallel
+{
+	BlockNumber compressed_nblocks;
+	BlockNumber rowstore_nblocks;
+	pg_atomic_uint32 claimed[FLEXIBLE_ARRAY_MEMBER];
+} ArrowIndexScanParallel;
 
 /* ------------------------------------------------------------------------
  * Exec
@@ -183,6 +219,50 @@ arrow_index_scan_build_scankeys(ArrowIndexScanState *cstate, const List *qual_ex
 	return nkeys;
 }
 
+/*
+ * Claim a TID for this participant. Returns false if another participant
+ * claimed it, or if it is outside the relations as they were when the scan
+ * started.
+ */
+static bool
+arrow_index_scan_claim(ArrowIndexScanParallel *pstate, ItemPointer tid)
+{
+	ItemPointerData ctid;
+	uint64 bit;
+
+	if (is_compressed_tid(tid))
+	{
+		hypercore_tid_decode(&ctid, tid);
+
+		if (ItemPointerGetBlockNumber(&ctid) >= pstate->compressed_nblocks)
+		{
+			return false;
+		}
+
+		bit = (uint64) ItemPointerGetBlockNumber(&ctid) * MaxHeapTuplesPerPage;
+	}
+	else
+	{
+		ctid = *tid;
+
+		if (ItemPointerGetBlockNumber(&ctid) >= pstate->rowstore_nblocks)
+		{
+			return false;
+		}
+
+		bit = ((uint64) pstate->compressed_nblocks + ItemPointerGetBlockNumber(&ctid)) *
+			  MaxHeapTuplesPerPage;
+	}
+
+	Assert(ItemPointerGetOffsetNumber(&ctid) >= FirstOffsetNumber &&
+		   ItemPointerGetOffsetNumber(&ctid) <= MaxHeapTuplesPerPage);
+	bit += ItemPointerGetOffsetNumber(&ctid) - FirstOffsetNumber;
+
+	const uint32 mask = (uint32) 1 << (bit % 32);
+
+	return (pg_atomic_fetch_or_u32(&pstate->claimed[bit / 32], mask) & mask) == 0;
+}
+
 static bool
 arrow_index_scan_fetch(void *fetch_state, ScanDirection direction, TupleTableSlot *slot)
 {
@@ -204,8 +284,38 @@ arrow_index_scan_fetch(void *fetch_state, ScanDirection direction, TupleTableSlo
 	 * continuation state (xs_heap_continue) may be stale since the
 	 * slot was consumed outside of it, so force a fresh TID fetch.
 	 */
-	cstate->index_scandesc->xs_heap_continue = false;
-	return index_getnext_slot(cstate->index_scandesc, direction, slot);
+	IndexScanDesc scan = cstate->index_scandesc;
+
+	scan->xs_heap_continue = false;
+
+	if (cstate->pstate == NULL)
+	{
+		return index_getnext_slot(scan, direction, slot);
+	}
+
+	/* As index_getnext_slot(), but only fetch the TIDs this participant claims */
+	for (;;)
+	{
+		if (!scan->xs_heap_continue)
+		{
+			ItemPointer tid = index_getnext_tid(scan, direction);
+
+			if (tid == NULL)
+			{
+				return false;
+			}
+
+			if (!arrow_index_scan_claim(cstate->pstate, tid))
+			{
+				continue;
+			}
+		}
+
+		if (index_fetch_heap(scan, slot))
+		{
+			return true;
+		}
+	}
 }
 
 static TupleTableSlot *
@@ -387,6 +497,82 @@ arrow_index_scan_explain(CustomScanState *node, List *ancestors, ExplainState *e
 }
 
 /* ------------------------------------------------------------------------
+ * Parallel scan support
+ * ------------------------------------------------------------------------
+ */
+
+static Size
+arrow_index_scan_parallel_size(BlockNumber compressed_nblocks, BlockNumber rowstore_nblocks)
+{
+	const uint64 nbits = ((uint64) compressed_nblocks + rowstore_nblocks) * MaxHeapTuplesPerPage;
+
+	return add_size(offsetof(ArrowIndexScanParallel, claimed),
+					mul_size(sizeof(pg_atomic_uint32), (nbits + 31) / 32));
+}
+
+static Size
+arrow_index_scan_estimate_dsm(CustomScanState *node, ParallelContext *pcxt)
+{
+	ArrowIndexScanState *cstate = (ArrowIndexScanState *) node;
+	Relation rel = node->ss.ss_currentRelation;
+	Relation crel = table_open(RelationGetHypercoreInfo(rel)->compressed_relid, AccessShareLock);
+
+	/* The rowstore is the main fork of the relation */
+	cstate->rowstore_nblocks = smgrnblocks(RelationGetSmgr(rel), MAIN_FORKNUM);
+	cstate->compressed_nblocks = RelationGetNumberOfBlocks(crel);
+	table_close(crel, AccessShareLock);
+
+	return arrow_index_scan_parallel_size(cstate->compressed_nblocks, cstate->rowstore_nblocks);
+}
+
+static void
+arrow_index_scan_parallel_reset(ArrowIndexScanParallel *pstate, bool init)
+{
+	const Size nwords =
+		(arrow_index_scan_parallel_size(pstate->compressed_nblocks, pstate->rowstore_nblocks) -
+		 offsetof(ArrowIndexScanParallel, claimed)) /
+		sizeof(pg_atomic_uint32);
+
+	for (Size i = 0; i < nwords; i++)
+	{
+		if (init)
+		{
+			pg_atomic_init_u32(&pstate->claimed[i], 0);
+		}
+		else
+		{
+			pg_atomic_write_u32(&pstate->claimed[i], 0);
+		}
+	}
+}
+
+static void
+arrow_index_scan_initialize_dsm(CustomScanState *node, ParallelContext *pcxt, void *coordinate)
+{
+	ArrowIndexScanState *cstate = (ArrowIndexScanState *) node;
+	ArrowIndexScanParallel *pstate = coordinate;
+
+	pstate->compressed_nblocks = cstate->compressed_nblocks;
+	pstate->rowstore_nblocks = cstate->rowstore_nblocks;
+	arrow_index_scan_parallel_reset(pstate, true);
+	cstate->pstate = pstate;
+}
+
+static void
+arrow_index_scan_reinitialize_dsm(CustomScanState *node, ParallelContext *pcxt, void *coordinate)
+{
+	arrow_index_scan_parallel_reset(coordinate, false);
+}
+
+static void
+arrow_index_scan_initialize_worker(CustomScanState *node, shm_toc *toc, void *coordinate)
+{
+	ArrowIndexScanState *cstate = (ArrowIndexScanState *) node;
+
+	cstate->pstate = coordinate;
+}
+
+/* ------------------------------------------------------------------------
  * Plan
  * ------------------------------------------------------------------------
  */
@@ -481,6 +667,10 @@ static struct CustomExecMethods arrow_index_scan_exec_methods = {
 	.ExecCustomScan = arrow_index_scan_exec,
 	.EndCustomScan = arrow_index_scan_end,
 	.ReScanCustomScan = arrow_index_scan_rescan,
+	.EstimateDSMCustomScan = arrow_index_scan_estimate_dsm,
+	.InitializeDSMCustomScan = arrow_index_scan_initialize_dsm,
+	.ReInitializeDSMCustomScan = arrow_index_scan_reinitialize_dsm,
+	.InitializeWorkerCustomScan = arrow_index_scan_initialize_worker,
 	.ExplainCustomScan = arrow_index_scan_explain,
 };
 
@@ -538,14 +728,37 @@ cost_arrow_index_scan(ArrowIndexScanPath *aipath, PlannerInfo *root, RelOptInfo 
 		index_cost = 2.0 + 0.1 * log(num_entries + 1);
 	}
 
+	/*
+	 * In a parallel scan, every participant scans the index, but the
+	 * participants divide the segments and rows between them.
+	 */
+	double divisor = 1.0;
+
+	if (path->parallel_workers > 0)
+	{
+		divisor = path->parallel_workers;
+
+		if (parallel_leader_participation)
+		{
+			const double leader_contribution = 1.0 - (0.3 * path->parallel_workers);
+
+			if (leader_contribution > 0)
+			{
+				divisor += leader_contribution;
+			}
+		}
+	}
+
 	path->startup_cost = 0;
-	path->total_cost = index_cost + (rows * cpu_tuple_cost * 0.1) + (rows / 500.0) * 2.0;
+	path->total_cost =
+		index_cost + ((rows * cpu_tuple_cost * 0.1) + (rows / 500.0) * 2.0) / divisor;
 
 	/*
 	 * The cost is for the rows the index selects, but the output is
 	 * further reduced by the segment filter and the other quals.
 	 */
 	path->rows = path->param_info ? rows : clamp_row_est(Min(rows, rel->rows));
+	path->rows = clamp_row_est(path->rows / divisor);
 }
 
 /*
@@ -620,6 +833,41 @@ match_restriction_to_zonemap(RestrictInfo *rinfo, IndexOptInfo *index)
 	return false;
 }
 
+static Path *
+arrow_index_scan_path_create(PlannerInfo *root, RelOptInfo *rel, IndexOptInfo *index,
+							 List *indexquals, int parallel_workers)
+{
+	ArrowIndexScanPath *aipath =
+		(ArrowIndexScanPath *) newNode(sizeof(ArrowIndexScanPath), T_CustomPath);
+	Path *cpath = &aipath->custom_path.path;
+	ListCell *lc;
+
+	cpath->pathtype = T_CustomScan;
+	cpath->parent = rel;
+	cpath->pathtarget = rel->reltarget;
+	cpath->param_info = NULL;
+	cpath->parallel_aware = parallel_workers > 0;
+	cpath->parallel_safe = rel->consider_parallel;
+	cpath->parallel_workers = parallel_workers;
+	cpath->pathkeys = NIL;
+
+	aipath->custom_path.flags = CUSTOMPATH_SUPPORT_PROJECTION;
+	aipath->custom_path.methods = &arrow_index_scan_path_methods;
+	aipath->indexoid = index->indexoid;
+	aipath->indexquals = indexquals;
+	aipath->indexqual_exprs = NIL;
+
+	foreach (lc, indexquals)
+	{
+		RestrictInfo *rinfo = lfirst(lc);
+		aipath->indexqual_exprs = lappend(aipath->indexqual_exprs, rinfo->clause);
+	}
+
+	cost_arrow_index_scan(aipath, root, rel);
+
+	return cpath;
+}
+
 /*
  * Generate ArrowIndexScan paths for zonemap indexes on the relation: match
  * the relation's restriction clauses to each zonemap index and create a path
@@ -686,34 +934,22 @@ arrow_index_scan_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Hypertable
 			continue;
 		}
 
-		ArrowIndexScanPath *aipath =
-			(ArrowIndexScanPath *) newNode(sizeof(ArrowIndexScanPath), T_CustomPath);
-		Path *cpath = &aipath->custom_path.path;
+		add_path(rel, arrow_index_scan_path_create(root, rel, index, indexquals, 0));
 
-		cpath->pathtype = T_CustomScan;
-		cpath->parent = rel;
-		cpath->pathtarget = rel->reltarget;
-		cpath->param_info = NULL;
-		cpath->parallel_aware = false;
-		cpath->parallel_safe = rel->consider_parallel;
-		cpath->parallel_workers = 0;
-		cpath->pathkeys = NIL;
-
-		aipath->custom_path.flags = CUSTOMPATH_SUPPORT_PROJECTION;
-		aipath->custom_path.methods = &arrow_index_scan_path_methods;
-		aipath->indexoid = index->indexoid;
-		aipath->indexquals = indexquals;
-		aipath->indexqual_exprs = NIL;
-
-		foreach (lc2, indexquals)
+		if (rel->consider_parallel && rel->lateral_relids == NULL)
 		{
-			RestrictInfo *rinfo = lfirst(lc2);
-			aipath->indexqual_exprs = lappend(aipath->indexqual_exprs, rinfo->clause);
+			const int parallel_workers = arrow_scan_parallel_workers(rel);
+
+			if (parallel_workers > 0)
+			{
+				add_partial_path(rel,
+								 arrow_index_scan_path_create(root,
+															  rel,
+															  index,
+															  indexquals,
+															  parallel_workers));
+			}
 		}
-
-		cost_arrow_index_scan(aipath, root, rel);
-
-		add_path(rel, cpath);
 	}
 }
 

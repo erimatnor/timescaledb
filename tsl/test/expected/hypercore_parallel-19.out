@@ -451,3 +451,66 @@ select * from orig_chunk join comp_chunk using (device_id) where orig_chunk.coun
  device_id | count | count 
 -----------+-------+-------
 
+-- Parallel ArrowIndexScan. Neither sparse index supports parallel
+-- scans, so every participant scans the index and claims the segments
+-- and rowstore rows that it fetches. Add rowstore rows to all chunks
+-- to check that they are divided between the participants as well.
+create index hypertable_created_at_sbt on :hypertable using sparse_btree (created_at);
+insert into :hypertable (created_at, location_id, device_id, owner_id, temp, humidity)
+select created_at + interval '1 microsecond', location_id, device_id, owner_id, temp + 1, humidity
+from :hypertable where device_id = 2;
+analyze :hypertable;
+select min(created_at) + interval '1 day' as range_start,
+       max(created_at) - interval '1 day' as range_end
+from :hypertable \gset
+set max_parallel_workers_per_gather=0;
+select device_id, count(*), round(sum(temp)::numeric, 6) as sum into index_serial from :hypertable
+where created_at between :'range_start' and :'range_end' group by device_id;
+set max_parallel_workers_per_gather=2;
+set min_parallel_table_scan_size=0;
+select explain_anonymize(format($$
+       select device_id, count(*), sum(temp) from %s
+       where created_at between %L and %L group by device_id
+$$, :'hypertable', :'range_start', :'range_end'));
+                                                                                          explain_anonymize                                                                                           
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Finalize HashAggregate
+   Group Key: readings.device_id
+   ->  Gather
+         Workers Planned: 2
+         ->  Parallel Append
+               ->  Custom Scan (VectorAgg)
+                     ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
+               ->  Custom Scan (VectorAgg)
+                     ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
+               ->  Custom Scan (VectorAgg)
+                     ->  Parallel Custom Scan (ArrowScan) on _hyper_I_N_chunk
+               ->  Custom Scan (VectorAgg)
+                     ->  Parallel Custom Scan (ArrowIndexScan) on _hyper_I_N_chunk
+                           Index: _hyper_I_N_chunk_hypertable_created_at_sbt
+                           Pruning Cond: ((created_at >= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone) AND (created_at <= 'Thu Jun 30 00:00:00 2022 PDT'::timestamp with time zone))
+                           Vectorized Filter: ((created_at >= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone) AND (created_at <= 'Thu Jun 30 00:00:00 2022 PDT'::timestamp with time zone))
+               ->  Custom Scan (VectorAgg)
+                     ->  Parallel Custom Scan (ArrowIndexScan) on _hyper_I_N_chunk
+                           Index: _hyper_I_N_chunk_hypertable_created_at_sbt
+                           Pruning Cond: ((created_at >= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone) AND (created_at <= 'Thu Jun 30 00:00:00 2022 PDT'::timestamp with time zone))
+                           Vectorized Filter: ((created_at >= 'Thu Jun 02 00:00:00 2022 PDT'::timestamp with time zone) AND (created_at <= 'Thu Jun 30 00:00:00 2022 PDT'::timestamp with time zone))
+
+select device_id, count(*), round(sum(temp)::numeric, 6) as sum into index_parallel from :hypertable
+where created_at between :'range_start' and :'range_end' group by device_id;
+select * from index_serial s full join index_parallel p using (device_id)
+where s.count is distinct from p.count or s.sum is distinct from p.sum;
+ device_id | count | sum | count | sum 
+-----------+-------+-----+-------+-----
+
+-- Only the workers scan, so they must divide all of it between them
+set parallel_leader_participation=off;
+select device_id, count(*), round(sum(temp)::numeric, 6) as sum into index_workers from :hypertable
+where created_at between :'range_start' and :'range_end' group by device_id;
+select * from index_serial s full join index_workers w using (device_id)
+where s.count is distinct from w.count or s.sum is distinct from w.sum;
+ device_id | count | sum | count | sum 
+-----------+-------+-----+-------+-----
+
+reset parallel_leader_participation;
+reset min_parallel_table_scan_size;

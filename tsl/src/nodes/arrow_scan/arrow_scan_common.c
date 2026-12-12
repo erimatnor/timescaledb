@@ -15,12 +15,17 @@
 
 #include <postgres.h>
 
+#include <math.h>
+
+#include <access/htup_details.h>
 #include <access/relscan.h>
 #include <access/tableam.h>
 #include <executor/executor.h>
 #include <executor/tuptable.h>
 #include <nodes/nodeFuncs.h>
+#include <optimizer/cost.h>
 #include <optimizer/optimizer.h>
+#include <optimizer/paths.h>
 #include <utils/lsyscache.h>
 #include <utils/typcache.h>
 
@@ -554,6 +559,24 @@ arrow_scan_build_vector_attrs(const ColumnCompressionSettings *columns, int numc
 											 column->typid) != NULL);
 	}
 	return vector_attrs;
+}
+
+/*
+ * Number of parallel workers for a scan of the relation.
+ *
+ * The work of a scan is proportional to the decompressed data, not to the
+ * pages of the relation, which are mostly the compressed relation's TOAST
+ * pages and the rowstore. Size the scan by the pages that the decompressed
+ * rows would take, as ColumnarScan does for plain compressed chunks.
+ */
+int
+arrow_scan_parallel_workers(const RelOptInfo *rel)
+{
+	const double bytes =
+		rel->tuples * (MAXALIGN(rel->reltarget->width) + MAXALIGN(SizeofHeapTupleHeader));
+	const double pages = Max(ceil(bytes / BLCKSZ), rel->pages);
+
+	return compute_parallel_worker((RelOptInfo *) rel, pages, -1, max_parallel_workers_per_gather);
 }
 
 /* ------------------------------------------------------------------------

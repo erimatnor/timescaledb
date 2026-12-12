@@ -481,8 +481,7 @@ arrow_scan_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Hypertable *ht)
 	{
 		int parallel_workers;
 
-		parallel_workers =
-			compute_parallel_worker(rel, rel->pages, -1, max_parallel_workers_per_gather);
+		parallel_workers = arrow_scan_parallel_workers(rel);
 
 		/* If any limit was set to zero, the user doesn't want a parallel scan. */
 		if (parallel_workers > 0)

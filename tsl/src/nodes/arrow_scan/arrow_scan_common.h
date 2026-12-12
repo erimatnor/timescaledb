@@ -11,6 +11,7 @@
 #include <executor/tuptable.h>
 #include <nodes/extensible.h>
 #include <nodes/parsenodes.h>
+#include <nodes/pathnodes.h>
 
 #include "hypercore/hypercore_handler.h"
 #include "hypercore/vector_quals.h"
@@ -101,5 +102,6 @@ extern bool *arrow_scan_build_vector_attrs(const ColumnCompressionSettings *colu
 /* Exec-time qual application and projection */
 extern TupleTableSlot *exec_projection(SimpleProjInfo *spi);
 extern bool should_project(const CustomScanState *state);
+extern int arrow_scan_parallel_workers(const RelOptInfo *rel);
 extern bool ExecSegmentbyQual(ExprState *qual, ExprContext *econtext);
 extern void create_simple_projection_state_if_possible(SimpleProjInfo *sprojinfo, ScanState *ss);
