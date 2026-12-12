@@ -95,32 +95,14 @@ arrow_scan_exec(CustomScanState *state)
 	/* Without quals, read the scan tuples directly */
 	if (!arrow_scan_has_quals(&cstate->aqstate, &state->ss))
 	{
-		TupleTableSlot *slot = state->ss.ss_ScanTupleSlot;
-		ProjectionInfo *projinfo = arrow_scan_projinfo(&state->ss);
-		const SimpleProjInfo *spi = &cstate->aqstate.sprojinfo;
+		TupleTableSlot *slot = arrow_scan_project_next(&cstate->aqstate, &state->ss);
 
-		/*
-		 * With a simple projection, project the next row of a segment
-		 * directly into the virtual tuple of the result slot, without setting
-		 * it in the scan slot first.
-		 */
-		if (projinfo != NULL && spi->projmap != NULL &&
-			ScanDirectionIsForward(state->ss.ps.state->es_direction))
+		if (slot != NULL)
 		{
-			TupleTableSlot *result_slot = projinfo->pi_state.resultslot;
-
-			if (!TTS_EMPTY(result_slot) && !TTS_SHOULDFREE(result_slot) &&
-				result_slot->tts_ops == &TTSOpsVirtual &&
-				arrow_slot_project_next(slot,
-										spi->projmap,
-										spi->numprojattrs,
-										result_slot->tts_values,
-										result_slot->tts_isnull))
-			{
-				return result_slot;
-			}
+			return slot;
 		}
 
+		slot = state->ss.ss_ScanTupleSlot;
 		bool gottuple = getnextslot(scandesc, state->ss.ps.state->es_direction, slot);
 
 		return arrow_scan_return_tuple(&cstate->aqstate, &state->ss, slot, gottuple);

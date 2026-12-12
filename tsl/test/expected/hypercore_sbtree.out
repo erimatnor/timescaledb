@@ -674,7 +674,6 @@ SELECT device, time FROM :ord_chunk WHERE device < 100 ORDER BY device DESC LIMI
    ->  Custom Scan (ArrowIndexScan) on _hyper_2_2_chunk
          Index: _hyper_2_2_chunk_ordered_device_temp_sbtree
          Pruning Cond: (device < 100)
-         Segment Filter: (device < 100)
 
 -- Without a limit, a scan of the table is as good
 EXPLAIN (COSTS OFF)

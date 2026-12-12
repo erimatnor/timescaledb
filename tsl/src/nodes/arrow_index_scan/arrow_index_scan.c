@@ -77,6 +77,12 @@ typedef struct ArrowIndexScanPath
 	List *indexqual_exprs; /* The qual exprs (scan-var form) pushed to the index */
 
 	/*
+	 * Index quals that the index applies exactly to the segments it returns,
+	 * so they need no filter on the rows
+	 */
+	List *exact_qual_exprs;
+
+	/*
 	 * Direction of the index scan for a path ordered by the segmentby prefix
 	 * of a sparse btree, or NoMovementScanDirection for an unordered path
 	 */
@@ -372,6 +378,17 @@ arrow_index_scan_exec(CustomScanState *node)
 		index_rescan(cstate->index_scandesc, cstate->scankeys, cstate->nscankeys, NULL, 0);
 	}
 
+	/* Without quals, project the rows of a segment directly when possible */
+	if (!arrow_scan_has_quals(&cstate->aqstate, &node->ss))
+	{
+		TupleTableSlot *slot = arrow_scan_project_next(&cstate->aqstate, &node->ss);
+
+		if (slot != NULL)
+		{
+			return slot;
+		}
+	}
+
 	return arrow_scan_exec_quals(&cstate->aqstate, &node->ss, arrow_index_scan_fetch, cstate);
 }
 
@@ -647,6 +664,9 @@ arrow_index_scan_plan_create(PlannerInfo *root, RelOptInfo *rel, CustomPath *bes
 	 */
 	classify_quals(&qpi, &vqinfo, scan_clauses, false);
 
+	/* The index applies these quals exactly, so the rows need no filter */
+	qpi.segmentby_quals = list_difference(qpi.segmentby_quals, aipath->exact_qual_exprs);
+
 	plan->scan.plan.qual = qpi.nonsegmentby_quals;
 	plan->custom_exprs = list_make3(qpi.vectorized_quals, qpi.segmentby_quals, NIL);
 	plan->custom_private = list_make3(makeInteger((int) aipath->indexoid),
@@ -866,6 +886,78 @@ match_restriction_to_zonemap(RestrictInfo *rinfo, IndexOptInfo *index, int ncolu
 	return false;
 }
 
+/*
+ * Check whether the index applies a qual exactly to the segments and rows it
+ * returns, so that the scan does not need to filter the rows on it.
+ *
+ * A sparse btree with prefix columns returns segments in segment mode, which
+ * ArrowIndexScan always uses, by scanning its inner btree with the scan keys
+ * on the prefix columns. The prefix columns are segmentby columns, whose
+ * entries hold the value of the segment, or of the row for a rowstore row, so
+ * the btree applies the keys exactly. The qual must become such a scan key
+ * for sure: it must compare the column to a non-NULL constant, which
+ * arrow_index_scan_build_scankeys() always turns into a scan key, with the
+ * collation of the index column. A qual on a column that is not a segmentby
+ * column is not dropped either, since the planner only drops quals from the
+ * segmentby quals.
+ */
+static bool
+is_exact_prefix_qual(RelOptInfo *rel, IndexOptInfo *index, Expr *clause)
+{
+	const int nprefix = index->nkeycolumns - 2;
+
+	if (nprefix <= 0 || !ts_is_sbtree_am(index->relam))
+	{
+		return false;
+	}
+
+	if (!IsA(clause, OpExpr) || list_length(((OpExpr *) clause)->args) != 2)
+	{
+		return false;
+	}
+
+	OpExpr *opexpr = (OpExpr *) clause;
+	Expr *leftop = linitial(opexpr->args);
+	Expr *rightop = lsecond(opexpr->args);
+	Var *var;
+	Const *arg;
+
+	if (IsA(leftop, Var) && IsA(rightop, Const))
+	{
+		var = (Var *) leftop;
+		arg = (Const *) rightop;
+	}
+	else if (IsA(rightop, Var) && IsA(leftop, Const))
+	{
+		var = (Var *) rightop;
+		arg = (Const *) leftop;
+
+		if (!OidIsValid(get_commutator(opexpr->opno)))
+		{
+			return false;
+		}
+	}
+	else
+	{
+		return false;
+	}
+
+	if (arg->constisnull || (Index) var->varno != rel->relid)
+	{
+		return false;
+	}
+
+	for (int i = 0; i < nprefix; i++)
+	{
+		if (index->indexkeys[i] == var->varattno)
+		{
+			return opexpr->inputcollid == index->indexcollations[i];
+		}
+	}
+
+	return false;
+}
+
 static Path *
 arrow_index_scan_path_create(PlannerInfo *root, RelOptInfo *rel, IndexOptInfo *index,
 							 List *indexquals, int parallel_workers)
@@ -889,12 +981,18 @@ arrow_index_scan_path_create(PlannerInfo *root, RelOptInfo *rel, IndexOptInfo *i
 	aipath->indexoid = index->indexoid;
 	aipath->indexquals = indexquals;
 	aipath->indexqual_exprs = NIL;
+	aipath->exact_qual_exprs = NIL;
 	aipath->indexdir = NoMovementScanDirection;
 
 	foreach (lc, indexquals)
 	{
 		RestrictInfo *rinfo = lfirst(lc);
 		aipath->indexqual_exprs = lappend(aipath->indexqual_exprs, rinfo->clause);
+
+		if (is_exact_prefix_qual(rel, index, rinfo->clause))
+		{
+			aipath->exact_qual_exprs = lappend(aipath->exact_qual_exprs, rinfo->clause);
+		}
 	}
 
 	cost_arrow_index_scan(aipath, root, rel);

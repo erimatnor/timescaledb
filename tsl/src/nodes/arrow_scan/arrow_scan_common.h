@@ -13,6 +13,7 @@
 #include <nodes/parsenodes.h>
 #include <nodes/pathnodes.h>
 
+#include "hypercore/arrow_tts.h"
 #include "hypercore/hypercore_handler.h"
 #include "hypercore/vector_quals.h"
 #include "nodes/columnar_scan/vector_quals.h"
@@ -211,4 +212,40 @@ arrow_scan_return_tuple(ArrowScanQualState *aqstate, ScanState *ss, TupleTableSl
 
 	ss->ps.ps_ExprContext->ecxt_scantuple = slot;
 	return exec_projection(&aqstate->sprojinfo);
+}
+
+/*
+ * In a forward scan without quals, project the next row of the current
+ * segment directly into the virtual tuple of the result slot, without setting
+ * it in the scan slot first. Returns NULL when the scan has no simple
+ * projection, or when the next row must be fetched, such as at the end of a
+ * segment.
+ */
+static pg_attribute_always_inline TupleTableSlot *
+arrow_scan_project_next(ArrowScanQualState *aqstate, ScanState *ss)
+{
+	ProjectionInfo *projinfo = arrow_scan_projinfo(ss);
+	const SimpleProjInfo *spi = &aqstate->sprojinfo;
+	TupleTableSlot *slot = ss->ss_ScanTupleSlot;
+
+	if (projinfo == NULL || spi->projmap == NULL || !TTS_IS_ARROWTUPLE(slot) ||
+		!ScanDirectionIsForward(ss->ps.state->es_direction))
+	{
+		return NULL;
+	}
+
+	TupleTableSlot *result_slot = projinfo->pi_state.resultslot;
+
+	if (!TTS_EMPTY(result_slot) && !TTS_SHOULDFREE(result_slot) &&
+		result_slot->tts_ops == &TTSOpsVirtual &&
+		arrow_slot_project_next(slot,
+								spi->projmap,
+								spi->numprojattrs,
+								result_slot->tts_values,
+								result_slot->tts_isnull))
+	{
+		return result_slot;
+	}
+
+	return NULL;
 }

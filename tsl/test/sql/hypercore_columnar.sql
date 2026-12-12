@@ -161,6 +161,45 @@ select lhs.humidity, rhs.humidity from
   (select row_number() over () as n, humidity from
     (select humidity from readings_copy where device = 3 order by humidity desc limit 5) r) rhs
   using (n);
+
+-- The index applies the qual on its segmentby prefix exactly, so the scan
+-- does not filter the rows on it. Check the rows also with rows in the
+-- rowstore, for the device and others. The rows are not inserted into the
+-- first chunk, which is used by later tests.
+insert into readings (time, location, device, temp, humidity)
+select t, 1, 1 + extract(hour from t)::int % 5, 20, 99.5
+from generate_series('2022-06-10 00:01'::timestamptz, '2022-06-30', '1h') t;
+insert into readings_copy (time, location, device, temp, humidity)
+select t, 1, 1 + extract(hour from t)::int % 5, 20, 99.5
+from generate_series('2022-06-10 00:01'::timestamptz, '2022-06-30', '1h') t;
+
+select explain_anonymize(format($$
+       select * from %s where device = 3 order by humidity desc limit 5
+$$, 'readings'));
+
+select
+  (select count(*) from readings where device = 3) as count,
+  (select count(*) from (
+     select time, location, device, temp, humidity from readings where device = 3
+     except all
+     select time, location, device, temp, humidity from readings_copy where device = 3
+   ) d) as missing_in_copy,
+  (select count(*) from (
+     select time, location, device, temp, humidity from readings_copy where device = 3
+     except all
+     select time, location, device, temp, humidity from readings where device = 3
+   ) d) as missing_in_readings;
+
+-- A parameter in a generic plan is not known to become an index scan key,
+-- so the scan keeps the filter.
+set plan_cache_mode = force_generic_plan;
+prepare device_humidity(int) as
+  select humidity from readings where device = $1 order by humidity desc limit 5;
+explain (costs off) execute device_humidity(3);
+execute device_humidity(3);
+deallocate device_humidity;
+reset plan_cache_mode;
+
 drop index readings_device_time_idx;
 
 select lhs.humidity, rhs.humidity from
