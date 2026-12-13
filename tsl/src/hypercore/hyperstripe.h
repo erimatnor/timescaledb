@@ -394,6 +394,12 @@ extern HyperstripeFooter *hs_footer_read(Relation rel, const HyperstripeDirEntry
 extern void hs_footer_pin(HyperstripeFooter *footer);
 extern void hs_footer_unpin(HyperstripeFooter *footer);
 extern int hs_footer_find_segment(const HyperstripeFooter *footer, uint64 rowid);
+/* Most blocks that a column chunk of len bytes can span */
+#define HS_CHUNK_MAX_BLOCKS(len) ((len) / HS_PAYLOAD_SIZE + 2)
+
+extern int hs_chunk_blocks(const HyperstripeFooter *footer, int segment, int data_index,
+						   BlockNumber *last_block, BlockNumber *blocks);
+extern void hs_prefetch_footer(Relation rel, const HyperstripeDirEntry *entry);
 extern struct varlena *hs_read_chunk(Relation rel, const HyperstripeFooter *footer, int segment,
 									 int data_index, MemoryContext mcxt);
 extern MinimalTuple hs_footer_segment_meta(const HyperstripeFooter *footer, int segment);
@@ -406,6 +412,7 @@ extern TupleTableSlot *hs_slot_store_segment(TupleTableSlot *slot, Relation rel,
 											 HyperstripeFooter *footer, int segment,
 											 uint32 tuple_index);
 extern const HyperstripeDirEntry *hs_slot_get_stripe(TupleTableSlot *slot);
+extern const bool *hs_slot_read_columns(TupleTableSlot *slot);
 
 /* Stripe writer */
 typedef struct HyperstripeWriter HyperstripeWriter;

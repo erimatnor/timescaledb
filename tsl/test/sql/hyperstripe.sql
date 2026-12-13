@@ -248,3 +248,34 @@ FROM notes GROUP BY device ORDER BY device;
 ALTER TABLE notes SET ACCESS METHOD heap;
 SELECT device, count(*), sum(length(note)) FROM notes GROUP BY device ORDER BY device;
 DROP TABLE notes;
+
+-- A parallel scan claims ranges of row pages, and reads only those, and
+-- segments of stripes in batches
+CREATE TABLE prows(time timestamptz, device int, value float8);
+INSERT INTO prows SELECT '2025-01-01'::timestamptz + i * interval '1 s', i % 10, i
+FROM generate_series(1, 200000) i;
+ALTER TABLE prows SET ACCESS METHOD hyperstripe;
+INSERT INTO prows SELECT '2026-01-01'::timestamptz + i * interval '1 s', i % 10, -i
+FROM generate_series(1, 60000) i;
+CREATE TEMP TABLE prows_serial AS
+SELECT device, count(*), sum(value) FROM prows GROUP BY device;
+SET parallel_setup_cost = 0;
+SET parallel_tuple_cost = 0;
+SET min_parallel_table_scan_size = 0;
+SET max_parallel_workers_per_gather = 4;
+SELECT count(*) AS differences FROM (
+  (SELECT device, count(*), sum(value) FROM prows GROUP BY device
+   EXCEPT SELECT * FROM prows_serial)
+  UNION ALL
+  (SELECT * FROM prows_serial
+   EXCEPT SELECT device, count(*), sum(value) FROM prows GROUP BY device)) d;
+SELECT count(*), sum(value) FROM prows WHERE value < 0 OR time < '2025-01-02';
+RESET parallel_setup_cost;
+RESET parallel_tuple_cost;
+RESET min_parallel_table_scan_size;
+RESET max_parallel_workers_per_gather;
+-- Without reading ahead
+SET effective_io_concurrency = 0;
+SELECT count(*), sum(value) FROM prows WHERE value < 0 OR time < '2025-01-02';
+RESET effective_io_concurrency;
+DROP TABLE prows;

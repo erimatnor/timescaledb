@@ -40,6 +40,8 @@ typedef struct StripeStorage
 	int meta_capacity;
 	Datum *meta_values;
 	bool *meta_isnull;
+	/* Table columns whose data the slot has read, for prefetching */
+	bool *read_columns;
 } StripeStorage;
 
 static inline StripeStorage *
@@ -52,7 +54,12 @@ stripe_storage(const ArrowTupleTableSlot *aslot)
 static void
 stripe_init(ArrowTupleTableSlot *aslot)
 {
-	aslot->storage = MemoryContextAllocZero(aslot->base.base.tts_mcxt, sizeof(StripeStorage));
+	MemoryContext mcxt = aslot->base.base.tts_mcxt;
+	StripeStorage *ss = MemoryContextAllocZero(mcxt, sizeof(StripeStorage));
+
+	ss->read_columns =
+		MemoryContextAllocZero(mcxt, sizeof(bool) * aslot->base.base.tts_tupleDescriptor->natts);
+	aslot->storage = ss;
 }
 
 static void
@@ -89,6 +96,7 @@ stripe_release(ArrowTupleTableSlot *aslot)
 		pfree(ss->meta_isnull);
 	}
 
+	pfree(ss->read_columns);
 	pfree(ss);
 	aslot->storage = NULL;
 }
@@ -202,6 +210,7 @@ stripe_compressed_value(ArrowTupleTableSlot *aslot, int16 attoff, MemoryContext 
 		return (Datum) 0;
 	}
 
+	ss->read_columns[attoff] = true;
 	chunk = hs_read_chunk(ss->rel, ss->footer, ss->segment, data_index, mcxt);
 
 	if (chunk == NULL)
@@ -355,6 +364,24 @@ hs_slot_get_stripe(TupleTableSlot *slot)
 
 	Assert(aslot->segment_stored && aslot->storage_ops == &ArrowSlotStripeStorage);
 	return &stripe_storage(aslot)->footer->entry;
+}
+
+/*
+ * Table columns whose data the slot has read from stripes, by attribute
+ * offset, or NULL if the slot has not held a stripe segment. A scan
+ * prefetches these columns for the segments ahead.
+ */
+const bool *
+hs_slot_read_columns(TupleTableSlot *slot)
+{
+	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
+
+	if (aslot->storage_ops != &ArrowSlotStripeStorage)
+	{
+		return NULL;
+	}
+
+	return stripe_storage(aslot)->read_columns;
 }
 
 /*

@@ -838,6 +838,71 @@ hs_run_block(const HyperstripeRun *runs, int nruns, uint32 seqno)
 }
 
 /*
+ * Add the blocks of a segment's column chunk to blocks, which has room for
+ * HS_CHUNK_MAX_BLOCKS(len) of them, except a first block equal to
+ * last_block, which the chunk before it in the stream ends on. Returns the
+ * number of blocks added, and sets last_block to the last.
+ */
+int
+hs_chunk_blocks(const HyperstripeFooter *footer, int segment, int data_index,
+				BlockNumber *last_block, BlockNumber *blocks)
+{
+	const HyperstripeChunk *chunk = &footer->chunks[segment * footer->ndata + data_index];
+	int n = 0;
+
+	if (chunk->len == 0)
+	{
+		return 0;
+	}
+
+	for (uint32 seqno = chunk->offset / HS_PAYLOAD_SIZE;
+		 seqno <= (chunk->offset + chunk->len - 1) / HS_PAYLOAD_SIZE;
+		 seqno++)
+	{
+		const BlockNumber blkno = hs_run_block(footer->runs, footer->nruns, seqno);
+
+		if (!BlockNumberIsValid(blkno))
+		{
+			break;
+		}
+
+		if (blkno != *last_block)
+		{
+			blocks[n++] = blkno;
+			*last_block = blkno;
+		}
+	}
+
+	return n;
+}
+
+/*
+ * Prefetch the pages of a stripe's footer. The directory entry gives only
+ * the first page, and the rest follow it if it is in the first run, which
+ * it is unless the stripe has more than one run.
+ */
+void
+hs_prefetch_footer(Relation rel, const HyperstripeDirEntry *entry)
+{
+#ifdef USE_PREFETCH
+	const uint32 inpage = entry->footer_offset % HS_PAYLOAD_SIZE;
+	const BlockNumber run_end = entry->first_run.start + entry->first_run.npages;
+	uint32 npages = 1;
+
+	if (entry->footer_block >= entry->first_run.start && entry->footer_block < run_end)
+	{
+		npages = Min((inpage + entry->footer_len + HS_PAYLOAD_SIZE - 1) / HS_PAYLOAD_SIZE,
+					 run_end - entry->footer_block);
+	}
+
+	for (uint32 i = 0; i < npages; i++)
+	{
+		(void) PrefetchBuffer(rel, MAIN_FORKNUM, entry->footer_block + i);
+	}
+#endif
+}
+
+/*
  * Copy bytes of a stripe's stream into dst.
  */
 static void
