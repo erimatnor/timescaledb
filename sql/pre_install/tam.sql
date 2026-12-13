@@ -5,6 +5,9 @@
 CREATE ACCESS METHOD hypercore TYPE TABLE HANDLER ts_hypercore_handler;
 COMMENT ON ACCESS METHOD hypercore IS 'Storage engine using hybrid row/columnar compression';
 
+CREATE ACCESS METHOD hyperstripe TYPE TABLE HANDLER ts_hyperstripe_handler;
+COMMENT ON ACCESS METHOD hyperstripe IS 'Storage engine with compressed columns in native pages';
+
 CREATE ACCESS METHOD hypercore_proxy TYPE INDEX HANDLER ts_hypercore_proxy_handler;
 COMMENT ON ACCESS METHOD hypercore_proxy IS 'Hypercore proxy index access method';
 

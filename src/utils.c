@@ -1916,6 +1916,23 @@ ts_get_rel_am(Oid relid)
 }
 
 static Oid hypercore_amoid = InvalidOid;
+static Oid hyperstripe_amoid = InvalidOid;
+
+bool
+ts_is_hyperstripe_am(Oid amoid)
+{
+	if (!OidIsValid(hyperstripe_amoid))
+	{
+		hyperstripe_amoid = get_table_am_oid(TS_HYPERSTRIPE_TAM_NAME, true);
+	}
+
+	if (!OidIsValid(amoid) || !OidIsValid(hyperstripe_amoid))
+	{
+		return false;
+	}
+
+	return amoid == hyperstripe_amoid;
+}
 
 bool
 ts_is_hypercore_am(Oid amoid)

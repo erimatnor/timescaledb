@@ -118,6 +118,9 @@ process_copy(ProcessUtilityArgs *args)
 	return DDL_CONTINUE;
 }
 
+/* Relation being converted from hyperstripe to another access method */
+static Oid hyperstripe_alter_from_relid = InvalidOid;
+
 DDLResult
 tsl_ddl_command_start(ProcessUtilityArgs *args)
 {
@@ -143,7 +146,36 @@ tsl_ddl_command_start(ProcessUtilityArgs *args)
 							(cmd->name && strcmp(cmd->name, TS_HYPERCORE_TAM_NAME) == 0);
 						Relation rel = RelationIdGetRelation(relid);
 						bool is_hypercore = rel->rd_tableam == hypercore_routine();
+						bool is_hyperstripe = rel->rd_tableam == hyperstripe_routine();
+						bool to_hyperstripe =
+							(cmd->name && strcmp(cmd->name, TS_HYPERSTRIPE_TAM_NAME) == 0);
 						RelationClose(rel);
+
+						if (is_hyperstripe || to_hyperstripe)
+						{
+							if (is_hyperstripe == to_hyperstripe)
+							{
+								break;
+							}
+
+							if (is_hypercore || to_hypercore)
+							{
+								ereport(ERROR,
+										(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+										 errmsg("cannot convert \"%s\" between hypercore and "
+												"hyperstripe",
+												stmt->relation->relname),
+										 errhint("Convert the relation to heap first.")));
+							}
+
+							if (is_hyperstripe)
+							{
+								hyperstripe_alter_from_relid = relid;
+							}
+
+							hyperstripe_alter_access_method_begin(relid, is_hyperstripe);
+							break;
+						}
 
 						/* If neither the current tableam nor the desired
 						 * tableam is hypercore, we do nothing. We also do
@@ -288,6 +320,16 @@ tsl_ddl_command_end(EventTriggerData *command)
 						Oid relid = AlterTableLookupRelation(stmt, NoLock);
 						bool to_hypercore =
 							(cmd->name && strcmp(cmd->name, TS_HYPERCORE_TAM_NAME) == 0);
+						bool to_hyperstripe =
+							(cmd->name && strcmp(cmd->name, TS_HYPERSTRIPE_TAM_NAME) == 0);
+
+						if (to_hyperstripe || relid == hyperstripe_alter_from_relid)
+						{
+							hyperstripe_alter_access_method_finish(relid, !to_hyperstripe);
+							hyperstripe_alter_from_relid = InvalidOid;
+							break;
+						}
+
 						hypercore_alter_access_method_finish(relid, !to_hypercore);
 						break;
 					}

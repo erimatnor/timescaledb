@@ -298,7 +298,7 @@ if((${PG_VERSION_MAJOR} EQUAL "18"))
 endif()
 
 if((${PG_VERSION_MAJOR} GREATER_EQUAL "18"))
-  list(APPEND TEST_FILES constraints_not_valid.sql)
+  list(APPEND TEST_FILES constraints_not_valid.sql hyperstripe.sql)
 endif()
 
 if((${PG_VERSION_MAJOR} GREATER_EQUAL "19"))

@@ -175,6 +175,19 @@ tsl_set_rel_pathlist_query(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeT
 
 		hypercore_set_rel_pathlist(root, rel, ht);
 	}
+	else if (ts_is_hyperstripe_am(chunk->amoid))
+	{
+		/*
+		 * Hyperstripe chunk: scans are not parallel yet, so a parallel plan
+		 * runs the chunk's scan in one worker.
+		 */
+		if (ts_guc_debug_enable_columnarscan)
+		{
+			arrow_scan_set_rel_pathlist(root, rel, ht);
+		}
+
+		rel->partial_pathlist = NIL;
+	}
 	else if (use_columnar_scan(rel, rte, chunk))
 	{
 		ts_columnar_scan_generate_paths(root, rel, ht, chunk);

@@ -1122,7 +1122,7 @@ arrow_slot_get_column_settings(TupleTableSlot *slot, AttrNumber attno)
 
 		Relation rel = RelationIdGetRelation(slot->tts_tableOid);
 
-		Assert(rel != NULL && REL_IS_HYPERCORE(rel));
+		Assert(rel != NULL && REL_IS_COLUMNAR_TAM(rel));
 		aslot->hcinfo = RelationGetHypercoreInfo(rel);
 		RelationClose(rel);
 	}

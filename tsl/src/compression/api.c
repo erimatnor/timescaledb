@@ -998,6 +998,23 @@ set_access_method(Oid relid, const char *amname)
 }
 
 /*
+ * Convert a chunk to or from the hyperstripe access method.
+ */
+static void
+set_hyperstripe_access_method(Oid relid, bool to_hyperstripe)
+{
+	AlterTableCmd cmd = {
+		.type = T_AlterTableCmd,
+		.subtype = AT_SetAccessMethod,
+		.name = pstrdup(to_hyperstripe ? TS_HYPERSTRIPE_TAM_NAME : "heap"),
+	};
+
+	hyperstripe_alter_access_method_begin(relid, !to_hyperstripe);
+	AlterTableInternal(relid, list_make1(&cmd), false);
+	hyperstripe_alter_access_method_finish(relid, !to_hyperstripe);
+}
+
+/*
  * When using compress_chunk() with hypercore, there are three cases to
  * handle:
  *
@@ -1122,7 +1139,21 @@ tsl_compress_chunk(PG_FUNCTION_ARGS)
 	bool rel_is_hypercore = get_table_am_oid(TS_HYPERCORE_TAM_NAME, false) == chunk->amoid;
 	useam = check_useam(PG_ARGISNULL(3) ? USE_AM_NULL : PG_GETARG_BOOL(3), rel_is_hypercore);
 
-	if (rel_is_hypercore || useam == USE_AM_TRUE)
+	if (ts_is_hyperstripe_am(chunk->amoid))
+	{
+		/* Rows on row pages are not compressed into stripes yet */
+		ereport((if_not_compressed ? NOTICE : ERROR),
+				(errcode(ERRCODE_DUPLICATE_OBJECT),
+				 errmsg("chunk \"%s\" is already converted to columnstore",
+						get_rel_name(chunk->fd.relid))));
+	}
+	else if (ts_guc_compress_to_hyperstripe && !rel_is_hypercore && PG_ARGISNULL(3) &&
+			 !ts_chunk_is_compressed(chunk))
+	{
+		ts_chunk_permissions_check(chunk, GetUserId());
+		set_hyperstripe_access_method(chunk->fd.relid, true);
+	}
+	else if (rel_is_hypercore || useam == USE_AM_TRUE)
 	{
 		uncompressed_relid =
 			compress_hypercore(chunk, rel_is_hypercore, useam, if_not_compressed, recompress);
@@ -1216,6 +1247,10 @@ tsl_decompress_chunk(PG_FUNCTION_ARGS)
 	if (ts_is_hypercore_am(uncompressed_chunk->amoid))
 	{
 		set_access_method(uncompressed_relid, "heap");
+	}
+	else if (ts_is_hyperstripe_am(uncompressed_chunk->amoid))
+	{
+		set_hyperstripe_access_method(uncompressed_relid, false);
 	}
 	else if (!ts_chunk_is_compressed(uncompressed_chunk))
 	{

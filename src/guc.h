@@ -171,6 +171,7 @@ extern TSDLLEXPORT DebugRequireOption ts_guc_debug_require_deferred_chunk_append
 extern TSDLLEXPORT bool ts_guc_debug_compression_path_info;
 extern TSDLLEXPORT bool ts_guc_enable_rowlevel_compression_locking;
 extern TSDLLEXPORT bool ts_guc_default_hypercore_use_access_method;
+extern TSDLLEXPORT bool ts_guc_compress_to_hyperstripe;
 extern TSDLLEXPORT char *ts_guc_hypercore_indexam_whitelist;
 
 /*

@@ -5,6 +5,9 @@
 CREATE OR REPLACE FUNCTION ts_hypercore_handler(internal) RETURNS table_am_handler
 AS '@MODULE_PATHNAME@', 'ts_hypercore_handler' LANGUAGE C;
 
+CREATE OR REPLACE FUNCTION ts_hyperstripe_handler(internal) RETURNS table_am_handler
+AS '@MODULE_PATHNAME@', 'ts_hyperstripe_handler' LANGUAGE C;
+
 CREATE OR REPLACE FUNCTION ts_hypercore_proxy_handler(internal) RETURNS index_am_handler
 AS '@MODULE_PATHNAME@', 'ts_hypercore_proxy_handler' LANGUAGE C;
 

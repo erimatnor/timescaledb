@@ -77,13 +77,29 @@ typedef struct HypercoreInfo
 	int num_columns;
 	AttrNumber count_cattno; /* Attribute number of count column in
 							  * compressed rel */
+	bool hs_has_metapage;	 /* A hyperstripe relation has its metapage */
 	/* Per-column information follows. */
 	ColumnCompressionSettings columns[FLEXIBLE_ARRAY_MEMBER];
 } HypercoreInfo;
 
+extern const TableAmRoutine *hyperstripe_routine(void);
+
 #define REL_IS_HYPERCORE(rel) ((rel)->rd_tableam == hypercore_routine())
+#define REL_IS_HYPERSTRIPE(rel) ((rel)->rd_tableam == hyperstripe_routine())
+/* A relation that stores compressed segments read through arrow slots */
+#define REL_IS_COLUMNAR_TAM(rel) (REL_IS_HYPERCORE(rel) || REL_IS_HYPERSTRIPE(rel))
+
+struct CompressionSettings;
 
 extern HypercoreInfo *RelationGetHypercoreInfo(Relation rel);
+extern HypercoreInfo *hypercore_info_build(Relation rel, const struct CompressionSettings *settings,
+										   TupleDesc compressed_desc);
+extern HypercoreInfo *hyperstripe_build_info(Relation rel);
+extern Datum hyperstripe_handler(PG_FUNCTION_ARGS);
+extern void hyperstripe_alter_access_method_begin(Oid relid, bool to_other_am);
+extern void hyperstripe_alter_access_method_finish(Oid relid, bool to_other_am);
+extern void hyperstripe_estimate_tuple_counts(Relation rel, double *compressed_tuples,
+											  double *noncompressed_tuples);
 
 struct ArrowColumnCache;
 extern struct ArrowColumnCache *hypercore_index_fetch_get_arrow_cache(IndexFetchTableData *scan);

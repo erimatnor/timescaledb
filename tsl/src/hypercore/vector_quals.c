@@ -276,7 +276,7 @@ qual_satisfied_by_metadata(Expr *qual, TupleTableSlot *slot)
 			return false;
 		}
 		Relation rel = RelationIdGetRelation(slot->tts_tableOid);
-		if (!REL_IS_HYPERCORE(rel))
+		if (!REL_IS_COLUMNAR_TAM(rel))
 		{
 			RelationClose(rel);
 			return false;

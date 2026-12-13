@@ -106,6 +106,7 @@ CROSSMODULE_WRAPPER(recompress_chunk_segmentwise);
 CROSSMODULE_WRAPPER(compact_chunk);
 CROSSMODULE_WRAPPER(get_compressed_chunk_index_for_recompression);
 CROSSMODULE_WRAPPER(hypercore_handler);
+CROSSMODULE_WRAPPER(hyperstripe_handler);
 CROSSMODULE_WRAPPER(hypercore_proxy_handler);
 CROSSMODULE_WRAPPER(zonemap_handler);
 CROSSMODULE_WRAPPER(sbtree_handler);
@@ -379,6 +380,24 @@ process_hypercore_proxy_handler(PG_FUNCTION_ARGS)
  * function is called, so we try to load this function, but fall back on the
  * Apache error message if not possible.
  */
+static Datum
+process_hyperstripe_handler(PG_FUNCTION_ARGS)
+{
+	/* See process_hypercore_proxy_handler() */
+	if (!ts_license_is_apache())
+	{
+		ts_license_enable_module_loading();
+	}
+
+	if (ts_cm_functions->hyperstripe_handler != process_hyperstripe_handler)
+	{
+		return ts_cm_functions->hyperstripe_handler(fcinfo);
+	}
+
+	error_no_default_fn_pg_community(fcinfo);
+	pg_unreachable();
+}
+
 static Datum
 process_hypercore_handler(PG_FUNCTION_ARGS)
 {
@@ -662,6 +681,7 @@ TSDLLEXPORT CrossModuleFunctions ts_cm_functions_default = {
 	.get_compressed_chunk_index_for_recompression = error_no_default_fn_pg_community,
 
 	.hypercore_handler = process_hypercore_handler,
+	.hyperstripe_handler = process_hyperstripe_handler,
 	.hypercore_proxy_handler = process_hypercore_proxy_handler,
 	.zonemap_handler = process_zonemap_handler,
 	.sbtree_handler = process_sbtree_handler,

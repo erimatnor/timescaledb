@@ -285,6 +285,7 @@ DebugRequireOption ts_guc_debug_require_batch_sorted_merge = DRO_Allow;
 bool ts_guc_debug_compression_path_info = false;
 bool ts_guc_enable_rowlevel_compression_locking = false;
 TSDLLEXPORT bool ts_guc_default_hypercore_use_access_method = false;
+TSDLLEXPORT bool ts_guc_compress_to_hyperstripe = false;
 TSDLLEXPORT char *ts_guc_hypercore_indexam_whitelist;
 TSDLLEXPORT HypercoreCopyToBehavior ts_guc_hypercore_copy_to_behavior =
 	HYPERCORE_COPY_NO_COMPRESSED_DATA;
@@ -1798,6 +1799,18 @@ _guc_init(void)
 							 "Use Hypercore TAM by default when compressing",
 							 NULL,
 							 &ts_guc_default_hypercore_use_access_method,
+							 false,
+							 PGC_USERSET,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
+
+	DefineCustomBoolVariable(MAKE_EXTOPTION("compress_to_hyperstripe"),
+							 "Compress chunks into the hyperstripe access method",
+							 "Experimental: compress_chunk() converts a chunk to the hyperstripe "
+							 "access method instead of compressing it into a compressed chunk.",
+							 &ts_guc_compress_to_hyperstripe,
 							 false,
 							 PGC_USERSET,
 							 0,

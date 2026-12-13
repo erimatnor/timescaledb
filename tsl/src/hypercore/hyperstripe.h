@@ -1,0 +1,292 @@
+/*
+ * This file and its contents are licensed under the Timescale License.
+ * Please see the included NOTICE for copyright information and
+ * LICENSE-TIMESCALE for a copy of the license.
+ */
+#pragma once
+
+/*
+ * Hyperstripe: a table access method that keeps a relation's compressed
+ * segments in columnar pages of the relation itself, next to ordinary heap
+ * pages that hold non-compressed rows.
+ *
+ * Page kinds of the main fork:
+ *
+ * - The metapage (block 0) holds the format version, the row id allocator
+ *   and the head and tail of the stripe directory.
+ * - Directory pages hold one entry per stripe.
+ * - Columnar pages hold the bytes of the stripes.
+ * - Row pages are unmodified heap pages, written and read by heapam's page
+ *   code.
+ *
+ * The metapage, directory pages and columnar pages keep their data in the
+ * special area. Their pd_lower covers one unused line pointer and pd_upper
+ * equals pd_special, so heap code reads them as full pages without tuples,
+ * and the free space map never offers them for an insert. A trailer at the
+ * end of the special area tells the page kinds apart.
+ *
+ * A stripe is a run of contiguous columnar pages written by one transaction.
+ * Its bytes form one stream over the payloads of its pages: the column
+ * chunks of all segments, column by column, then the footer. The footer
+ * describes the stripe's compressed schema, its segments, where each column
+ * chunk is, and a metadata tuple per segment with its segmentby values and
+ * min/max and bloom metadata.
+ *
+ * Compressed rows have virtual TIDs. Every row has a row id, and every
+ * segment starts on a row id that is a multiple of 256, so a virtual block
+ * holds the rows of one segment:
+ *
+ *   block = HS_VIRTUAL_BLOCK_BASE + (row id >> 8), offset = (row id & 255) + 1
+ *
+ * Physical TIDs, of rows on row pages, have block numbers below
+ * HS_VIRTUAL_BLOCK_BASE.
+ */
+#include <postgres.h>
+#include <access/htup.h>
+#include <access/tupdesc.h>
+#include <executor/tuptable.h>
+#include <storage/block.h>
+#include <storage/bufpage.h>
+#include <storage/itemptr.h>
+#include <utils/rel.h>
+#include <utils/snapshot.h>
+
+#include "compat/compat.h"
+
+#define HS_FORMAT_VERSION 1
+
+#define HS_MAGIC_META 0x48534D50	  /* "HSMP" */
+#define HS_MAGIC_DIRECTORY 0x48534450 /* "HSDP" */
+#define HS_MAGIC_DATA 0x48535350	  /* "HSSP" */
+#define HS_MAGIC_FOOTER 0x4853464F	  /* "HSFO" */
+
+#define HS_METAPAGE_BLKNO 0
+
+/* Size of the special area of a non-heap page */
+#define HS_SPECIAL_SIZE (BLCKSZ - MAXALIGN(SizeOfPageHeaderData + sizeof(ItemIdData)))
+
+typedef struct HyperstripePageTrailer
+{
+	uint32 magic;	  /* Page kind */
+	uint32 stripe_id; /* Stripe of a columnar page, otherwise 0 */
+	uint32 seqno;	  /* Page number within the stripe */
+	uint32 used;	  /* Payload bytes used */
+} HyperstripePageTrailer;
+
+#define HS_PAYLOAD_SIZE (HS_SPECIAL_SIZE - sizeof(HyperstripePageTrailer))
+
+/* Virtual TIDs */
+#define HS_VIRTUAL_BLOCK_BASE ((BlockNumber) 0x80000000)
+#define HS_ROWS_PER_BLOCK_BITS 8
+#define HS_ROWS_PER_BLOCK (1 << HS_ROWS_PER_BLOCK_BITS)
+/* The first row id, so that no segment key is 0 */
+#define HS_FIRST_ROWID ((uint64) HS_ROWS_PER_BLOCK)
+/* The largest row id that has a valid virtual block */
+#define HS_MAX_ROWID                                                                               \
+	((((uint64) (MaxBlockNumber - HS_VIRTUAL_BLOCK_BASE)) << HS_ROWS_PER_BLOCK_BITS) - 1)
+
+/* The largest segment that the format allows, as decoders do */
+#define HS_MAX_SEGMENT_ROWS PG_INT16_MAX
+
+static inline bool
+hs_tid_is_virtual(const ItemPointerData *tid)
+{
+	return ItemPointerGetBlockNumberNoCheck(tid) >= HS_VIRTUAL_BLOCK_BASE;
+}
+
+static inline uint64
+hs_tid_get_rowid(const ItemPointerData *tid)
+{
+	Assert(hs_tid_is_virtual(tid));
+	return ((uint64) (ItemPointerGetBlockNumberNoCheck(tid) - HS_VIRTUAL_BLOCK_BASE)
+			<< HS_ROWS_PER_BLOCK_BITS) +
+		   (ItemPointerGetOffsetNumberNoCheck(tid) - 1);
+}
+
+static inline void
+hs_tid_set_rowid(ItemPointerData *tid, uint64 rowid)
+{
+	Assert(rowid <= HS_MAX_ROWID);
+	ItemPointerSet(tid,
+				   HS_VIRTUAL_BLOCK_BASE + (BlockNumber) (rowid >> HS_ROWS_PER_BLOCK_BITS),
+				   (OffsetNumber) ((rowid & (HS_ROWS_PER_BLOCK - 1)) + 1));
+}
+
+/*
+ * Metapage contents.
+ */
+typedef struct HyperstripeMeta
+{
+	uint32 version;
+	uint32 nstripes;	   /* Stripes in the directory */
+	uint32 next_stripe_id; /* Id of the next stripe */
+	BlockNumber dir_head;  /* First directory page, or InvalidBlockNumber */
+	BlockNumber dir_tail;  /* Last directory page, or InvalidBlockNumber */
+	uint64 next_rowid;	   /* Row id of the next segment */
+	/* Totals over the stripes in the directory, for planning */
+	uint64 nsegments;
+	uint64 nrows;
+	BlockNumber stripe_pages; /* Stripe and directory pages */
+} HyperstripeMeta;
+
+/* Totals of the stripes of a relation */
+typedef struct HyperstripeTotals
+{
+	uint64 nstripes;
+	uint64 nsegments;
+	uint64 nrows;
+	BlockNumber stripe_pages; /* Pages that are not row pages, metapage included */
+} HyperstripeTotals;
+
+/*
+ * Directory entry of a stripe. The stripe's rows have the row ids
+ * [first_rowid, end_rowid), with gaps where segments are aligned.
+ */
+typedef struct HyperstripeDirEntry
+{
+	uint32 stripe_id;
+	uint32 nsegments;
+	TransactionId xmin; /* The transaction that wrote the stripe */
+	TransactionId xmax; /* The transaction that removed it, or invalid */
+	uint64 first_rowid;
+	uint64 end_rowid;
+	uint64 nrows; /* Rows in all segments */
+	BlockNumber first_block;
+	uint32 npages;
+	uint32 footer_offset; /* Stream offset of the footer */
+	uint32 footer_len;
+} HyperstripeDirEntry;
+
+typedef struct HyperstripeDirPage
+{
+	BlockNumber next; /* Next directory page, or InvalidBlockNumber */
+	uint32 nentries;
+	HyperstripeDirEntry entries[FLEXIBLE_ARRAY_MEMBER];
+} HyperstripeDirPage;
+
+#define HS_DIR_ENTRIES_PER_PAGE                                                                    \
+	((HS_PAYLOAD_SIZE - offsetof(HyperstripeDirPage, entries)) / sizeof(HyperstripeDirEntry))
+
+/*
+ * Role of an attribute of a stripe's compressed schema.
+ */
+typedef enum HyperstripeAttrRole
+{
+	HS_ROLE_OTHER = 0, /* Metadata that the reader does not use */
+	HS_ROLE_DATA,	   /* Compressed data of a column */
+	HS_ROLE_SEGMENTBY, /* Segmentby value of a column */
+	HS_ROLE_COUNT,	   /* Row count of the segment */
+	HS_ROLE_MIN,	   /* Min of a column in the segment */
+	HS_ROLE_MAX,	   /* Max of a column in the segment */
+	HS_ROLE_BLOOM,	   /* Bloom filter of a column in the segment */
+} HyperstripeAttrRole;
+
+/*
+ * Attribute of a stripe's compressed schema, as stored in the footer. The
+ * attribute number is that of the table column the attribute describes,
+ * which stays the same when columns are renamed.
+ */
+typedef struct HyperstripeAttr
+{
+	uint8 role; /* HyperstripeAttrRole */
+	uint8 pad;
+	int16 attnum; /* Table column, or InvalidAttrNumber */
+	Oid typid;
+	int32 typmod;
+	Oid collation;
+} HyperstripeAttr;
+
+typedef struct HyperstripeSegment
+{
+	uint64 first_rowid;
+	uint32 nrows;
+	uint32 meta_offset; /* Offset of the metadata tuple in the footer */
+} HyperstripeSegment;
+
+typedef struct HyperstripeChunk
+{
+	uint32 offset; /* Stream offset of the column chunk */
+	uint32 len;	   /* Zero if the chunk is NULL */
+} HyperstripeChunk;
+
+/*
+ * Footer header, followed by natts HyperstripeAttr, nsegments
+ * HyperstripeSegment, nsegments * ndata HyperstripeChunk, and the metadata
+ * tuples (MinimalTuple, MAXALIGNed).
+ */
+typedef struct HyperstripeFooterHeader
+{
+	uint32 magic;
+	uint32 nsegments;
+	uint16 natts; /* Attributes of the compressed schema */
+	uint16 ndata; /* Attributes with HS_ROLE_DATA */
+	uint32 meta_offset;
+} HyperstripeFooterHeader;
+
+/*
+ * A decoded stripe footer.
+ */
+typedef struct HyperstripeFooter
+{
+	HyperstripeDirEntry entry;
+	MemoryContext mcxt;
+	int refcount; /* Freed when the last reference is dropped */
+	int nsegments;
+	int natts;
+	int ndata;
+	HyperstripeAttr *attrs;
+	TupleDesc meta_desc; /* The compressed schema */
+	HyperstripeSegment *segments;
+	HyperstripeChunk *chunks; /* [segment * ndata + data index] */
+	char *meta;				  /* Metadata tuples */
+	/* Per table column (by attribute offset), the attribute offsets in the
+	 * compressed schema, or -1 */
+	int natts_table;
+	int16 *data_index;		 /* Index among the data attributes */
+	int16 *segmentby_attoff; /* Segmentby value */
+	int16 *min_attoff;
+	int16 *max_attoff;
+	int16 *bloom_attoff;
+} HyperstripeFooter;
+
+/* Stripe directory snapshot */
+typedef struct HyperstripeDirectory
+{
+	int nentries;
+	HyperstripeDirEntry *entries; /* In row id order */
+} HyperstripeDirectory;
+
+/* Format */
+extern bool hs_page_is_hyperstripe(Page page);
+extern bool hs_page_get_stripe(Page page, uint32 *stripe_id, uint32 *seqno);
+extern bool hs_relation_has_metapage(Relation rel);
+extern void hs_ensure_metapage(Relation rel);
+extern HyperstripeDirectory *hs_directory_read(Relation rel, MemoryContext mcxt);
+extern void hs_read_totals(Relation rel, HyperstripeTotals *totals);
+extern const HyperstripeDirEntry *hs_directory_find(const HyperstripeDirectory *dir, uint64 rowid);
+extern HyperstripeFooter *hs_footer_read(Relation rel, const HyperstripeDirEntry *entry,
+										 MemoryContext mcxt);
+extern void hs_footer_pin(HyperstripeFooter *footer);
+extern void hs_footer_unpin(HyperstripeFooter *footer);
+extern int hs_footer_find_segment(const HyperstripeFooter *footer, uint64 rowid);
+extern struct varlena *hs_read_chunk(Relation rel, const HyperstripeFooter *footer, int segment,
+									 int data_index, MemoryContext mcxt);
+extern MinimalTuple hs_footer_segment_meta(const HyperstripeFooter *footer, int segment);
+extern bool hs_stripe_is_visible(const HyperstripeDirEntry *entry, Snapshot snapshot);
+
+/* Slot backend */
+struct ArrowSlotStorageOps;
+extern const struct ArrowSlotStorageOps ArrowSlotStripeStorage;
+extern TupleTableSlot *hs_slot_store_segment(TupleTableSlot *slot, Relation rel,
+											 HyperstripeFooter *footer, int segment,
+											 uint32 tuple_index);
+extern const HyperstripeDirEntry *hs_slot_get_stripe(TupleTableSlot *slot);
+
+/* Stripe writer */
+typedef struct HyperstripeWriter HyperstripeWriter;
+
+extern HyperstripeWriter *hs_writer_begin(Relation rel, TupleDesc compressed_desc,
+										  const HyperstripeAttr *attrs);
+extern void hs_writer_add_segment(HyperstripeWriter *writer, HeapTuple compressed_tuple);
+extern void hs_writer_finish(HyperstripeWriter *writer);
+extern uint64 hs_writer_rows(const HyperstripeWriter *writer);

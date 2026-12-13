@@ -322,6 +322,32 @@ attnum_map_init(AttnumMap *map, Oid relid)
 	qsort(map->entries, map->count, sizeof(struct AttnumMapEntry), attnum_map_entry_cmp);
 }
 
+/*
+ * Map of the columns of a tuple descriptor, for a compressed schema that has
+ * no relation.
+ */
+static void
+attnum_map_init_desc(AttnumMap *map, TupleDesc desc)
+{
+	map->list = NULL;
+	map->entries = palloc(sizeof(struct AttnumMapEntry) * Max(desc->natts, 1));
+	map->count = 0;
+
+	for (int i = 0; i < desc->natts; i++)
+	{
+		const Form_pg_attribute attr = TupleDescAttr(desc, i);
+
+		if (!attr->attisdropped)
+		{
+			map->entries[map->count].name = NameStr(attr->attname);
+			map->entries[map->count].attnum = attr->attnum;
+			map->count++;
+		}
+	}
+
+	qsort(map->entries, map->count, sizeof(struct AttnumMapEntry), attnum_map_entry_cmp);
+}
+
 static AttrNumber
 attnum_map_get(const AttnumMap *map, const char *name)
 {
@@ -339,8 +365,16 @@ static void
 attnum_map_release(AttnumMap *map)
 {
 	pfree(map->entries);
-	ReleaseSysCacheList(map->list);
+
+	if (map->list != NULL)
+	{
+		ReleaseSysCacheList(map->list);
+	}
 }
+
+static void hypercore_info_fill_columns(HypercoreInfo *hcinfo, TupleDesc tupdesc,
+										const CompressionSettings *settings,
+										const AttnumMap *cattnums_map);
 
 static HypercoreInfo *
 lazy_build_hypercore_info_cache(Relation rel, bool create_chunk_constraints,
@@ -422,6 +456,23 @@ lazy_build_hypercore_info_cache(Relation rel, bool create_chunk_constraints,
 	AttnumMap cattnums;
 
 	attnum_map_init(&cattnums, hcinfo->compressed_relid);
+	hypercore_info_fill_columns(hcinfo, tupdesc, settings, &cattnums);
+	attnum_map_release(&cattnums);
+	PopActiveSnapshot();
+
+	return hcinfo;
+}
+
+/*
+ * Fill the column information from the compression settings and the
+ * attribute numbers of the compressed schema.
+ */
+static void
+hypercore_info_fill_columns(HypercoreInfo *hcinfo, TupleDesc tupdesc,
+							const CompressionSettings *settings, const AttnumMap *cattnums_map)
+{
+	const AttnumMap cattnums = *cattnums_map;
+
 	hcinfo->count_cattno = attnum_map_get(&cattnums, COMPRESSION_COLUMN_METADATA_COUNT_NAME);
 
 	Assert(hcinfo->count_cattno != InvalidAttrNumber);
@@ -452,14 +503,7 @@ lazy_build_hypercore_info_cache(Relation rel, bool create_chunk_constraints,
 		colsettings->orderby_desc =
 			orderby_pos > 0 && ts_array_get_element_bool(settings->fd.orderby_desc, orderby_pos);
 
-		if (OidIsValid(hcinfo->compressed_relid))
-		{
-			colsettings->cattnum = attnum_map_get(&cattnums, attname);
-		}
-		else
-		{
-			colsettings->cattnum = InvalidAttrNumber;
-		}
+		colsettings->cattnum = attnum_map_get(&cattnums, attname);
 
 		if (colsettings->is_orderby)
 		{
@@ -486,9 +530,26 @@ lazy_build_hypercore_info_cache(Relation rel, bool create_chunk_constraints,
 			colsettings->cattnum_bloom = attnum_map_get(&cattnums, bloom_attname);
 		}
 	}
+}
 
+/*
+ * Build the HypercoreInfo of a relation that has no compressed relation,
+ * from its compression settings and the tuple descriptor of its compressed
+ * schema. The attribute numbers are those of the compressed schema.
+ */
+HypercoreInfo *
+hypercore_info_build(Relation rel, const CompressionSettings *settings, TupleDesc compressed_desc)
+{
+	TupleDesc tupdesc = RelationGetDescr(rel);
+	HypercoreInfo *hcinfo =
+		MemoryContextAllocZero(CacheMemoryContext, HYPERCORE_AM_INFO_SIZE(tupdesc->natts));
+	AttnumMap cattnums;
+
+	hcinfo->compressed_relid = InvalidOid;
+	hcinfo->num_columns = tupdesc->natts;
+	attnum_map_init_desc(&cattnums, compressed_desc);
+	hypercore_info_fill_columns(hcinfo, tupdesc, settings, &cattnums);
 	attnum_map_release(&cattnums);
-	PopActiveSnapshot();
 
 	return hcinfo;
 }
@@ -505,10 +566,20 @@ RelationGetHypercoreInfo(Relation rel)
 {
 	if (NULL == rel->rd_amcache)
 	{
-		rel->rd_amcache = lazy_build_hypercore_info_cache(rel, true, NULL);
+#if PG18_GE
+		if (REL_IS_HYPERSTRIPE(rel))
+		{
+			rel->rd_amcache = hyperstripe_build_info(rel);
+		}
+		else
+#endif
+		{
+			rel->rd_amcache = lazy_build_hypercore_info_cache(rel, true, NULL);
+		}
 	}
 
-	Assert(rel->rd_amcache && OidIsValid(((HypercoreInfo *) rel->rd_amcache)->compressed_relid));
+	Assert(rel->rd_amcache && (REL_IS_HYPERSTRIPE(rel) ||
+							   OidIsValid(((HypercoreInfo *) rel->rd_amcache)->compressed_relid)));
 	return (HypercoreInfo *) rel->rd_amcache;
 }
 
@@ -4563,6 +4634,12 @@ hypercore_estimate_tuple_counts(Relation rel, double *compressed_tuples,
 	{
 		*compressed_tuples = 0;
 		*noncompressed_tuples = 0;
+		return;
+	}
+
+	if (REL_IS_HYPERSTRIPE(rel))
+	{
+		hyperstripe_estimate_tuple_counts(rel, compressed_tuples, noncompressed_tuples);
 		return;
 	}
 

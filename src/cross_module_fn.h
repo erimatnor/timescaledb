@@ -211,6 +211,7 @@ typedef struct CrossModuleFunctions
 	PGFunction get_compressed_chunk_index_for_recompression;
 
 	PGFunction hypercore_handler;
+	PGFunction hyperstripe_handler;
 	PGFunction hypercore_proxy_handler;
 	PGFunction zonemap_handler;
 	PGFunction sbtree_handler;

@@ -216,6 +216,7 @@ CrossModuleFunctions tsl_cm_functions = {
 	.get_compressed_chunk_index_for_recompression =
 		tsl_get_compressed_chunk_index_for_recompression,
 	.hypercore_handler = hypercore_handler,
+	.hyperstripe_handler = hyperstripe_handler,
 	.hypercore_proxy_handler = hypercore_proxy_handler,
 	.zonemap_handler = ts_zonemap_handler,
 	.sbtree_handler = ts_sbtree_handler,

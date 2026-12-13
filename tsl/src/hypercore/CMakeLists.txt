@@ -7,6 +7,9 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/attr_capture.c
     ${CMAKE_CURRENT_SOURCE_DIR}/direct_compress.c
     ${CMAKE_CURRENT_SOURCE_DIR}/hypercore_handler.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/hyperstripe_format.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/hyperstripe_handler.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/hyperstripe_slot.c
     ${CMAKE_CURRENT_SOURCE_DIR}/hypercore_proxy.c
     ${CMAKE_CURRENT_SOURCE_DIR}/hypercore_catchup.c
     ${CMAKE_CURRENT_SOURCE_DIR}/hypercore_rewrite.c
