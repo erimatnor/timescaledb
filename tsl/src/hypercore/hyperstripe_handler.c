@@ -1973,6 +1973,30 @@ hyperstripe_scan_analyze_next_tuple(TableScanDesc sscan, TransactionId OldestXmi
  * Index the rows of the row pages through heapam, and the rows of the
  * stripes from arrow slots.
  */
+/* Index the rows of the row pages */
+static double
+hs_heap_index_build(Relation rel, Relation index, IndexInfo *indexInfo, bool allow_sync,
+					bool anyvisible, bool progress, IndexBuildCallback callback,
+					void *callback_state, TableScanDesc heapscan)
+{
+	double ntuples = 0;
+
+	WITH_HEAPAM(rel,
+				ntuples = heapam->index_build_range_scan(rel,
+														 index,
+														 indexInfo,
+														 allow_sync,
+														 anyvisible,
+														 progress,
+														 0,
+														 InvalidBlockNumber,
+														 callback,
+														 callback_state,
+														 heapscan));
+
+	return ntuples;
+}
+
 static double
 hyperstripe_index_build_range_scan(Relation rel, Relation index, IndexInfo *indexInfo,
 								   bool allow_sync, bool anyvisible, bool progress,
@@ -1981,7 +2005,8 @@ hyperstripe_index_build_range_scan(Relation rel, Relation index, IndexInfo *inde
 								   TableScanDesc scan)
 {
 	HyperstripeScanDesc hscan = (HyperstripeScanDesc) scan;
-	TableScanDesc heapscan = NULL;
+	/* A parallel build passes a parallel scan, see below */
+	TableScanDesc heapscan = hscan != NULL ? hscan->heapscan : NULL;
 	double ntuples = 0;
 
 	if (index->rd_rel->relam == BRIN_AM_OID || start_blockno != 0 ||
@@ -2000,22 +2025,18 @@ hyperstripe_index_build_range_scan(Relation rel, Relation index, IndexInfo *inde
 	if (hscan != NULL)
 	{
 		Assert(hscan->rs_base.rs_parallel != NULL);
-		heapscan = hscan->heapscan;
 		hscan->heapscan = NULL;
 	}
 
-	WITH_HEAPAM(rel,
-				ntuples = heapam->index_build_range_scan(rel,
-														 index,
-														 indexInfo,
-														 hscan != NULL ? allow_sync : false,
-														 anyvisible,
-														 progress,
-														 0,
-														 InvalidBlockNumber,
-														 callback,
-														 callback_state,
-														 heapscan));
+	ntuples = hs_heap_index_build(rel,
+								  index,
+								  indexInfo,
+								  hscan != NULL ? allow_sync : false,
+								  anyvisible,
+								  progress,
+								  callback,
+								  callback_state,
+								  heapscan);
 
 	HyperstripeDirectory *dir =
 		hscan != NULL ? hscan->dir : hs_directory_read(rel, CurrentMemoryContext);
