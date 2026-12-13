@@ -21,6 +21,14 @@
  * overlap, so they are also applied as (vectorized) quals on the fetched
  * batches, which is more efficient than the per-row recheck a regular index
  * scan would perform.
+ *
+ * A sparse btree with segmentby prefix columns can also give rows ordered
+ * by the prefix and then by the value column in the opposite direction of
+ * the index, such as "ORDER BY device, time" with an index on (device, time
+ * DESC). A regular index scan cannot return that order, so ArrowIndexScan
+ * then reads rows one at a time from an ordered scan of the index (see
+ * sbtree_merge.c) instead of whole segments, and filters them as an index
+ * scan does.
  */
 
 #include <postgres.h>
@@ -39,12 +47,14 @@
 #include <optimizer/pathnode.h>
 #include <optimizer/paths.h>
 #include <optimizer/restrictinfo.h>
+#include <parser/parsetree.h>
 #include <port/atomics.h>
 #include <storage/bufmgr.h>
 #include <storage/shm_toc.h>
 #include <storage/smgr.h>
 #include <utils/lsyscache.h>
 #include <utils/rel.h>
+#include <utils/selfuncs.h>
 #include <utils/typcache.h>
 
 #include "arrow_index_scan.h"
@@ -87,6 +97,12 @@ typedef struct ArrowIndexScanPath
 	 * of a sparse btree, or NoMovementScanDirection for an unordered path
 	 */
 	ScanDirection indexdir;
+
+	/*
+	 * Rows are read one at a time, ordered by the prefix of a sparse btree
+	 * in indexdir and by the value column in the opposite direction
+	 */
+	bool reverse_values;
 } ArrowIndexScanPath;
 
 /* ------------------------------------------------------------------------
@@ -106,6 +122,7 @@ typedef struct ArrowIndexScanState
 	/* Index scan state */
 	Oid indexoid;
 	ScanDirection indexdir; /* See ArrowIndexScanPath */
+	bool reverse_values;	/* See ArrowIndexScanPath */
 	Relation index_rel;
 	ScanKey scankeys;
 	int nscankeys;
@@ -379,6 +396,31 @@ arrow_index_scan_fetch(void *fetch_state, ScanDirection direction, TupleTableSlo
 	}
 }
 
+/*
+ * Get the next row of a scan with reversed values. The index returns one row
+ * at a time, in order.
+ */
+static TupleTableSlot *
+arrow_index_scan_next_row(ScanState *ss)
+{
+	ArrowIndexScanState *cstate = (ArrowIndexScanState *) ss;
+	TupleTableSlot *slot = ss->ss_ScanTupleSlot;
+
+	if (index_getnext_slot(cstate->index_scandesc, cstate->indexdir, slot))
+	{
+		return slot;
+	}
+
+	return ExecClearTuple(slot);
+}
+
+/* All quals are in the plan's quals, so there is nothing to recheck */
+static bool
+arrow_index_scan_recheck_row(ScanState *ss, TupleTableSlot *slot)
+{
+	return true;
+}
+
 static TupleTableSlot *
 arrow_index_scan_exec(CustomScanState *node)
 {
@@ -409,13 +451,25 @@ arrow_index_scan_exec(CustomScanState *node)
 														cstate->nscankeys,
 														0);
 
-		/* ArrowIndexScan reads whole segments, not rows in index order */
-		if (ts_is_sbtree_index(cstate->index_rel))
+		/*
+		 * ArrowIndexScan reads whole segments, not rows in index order,
+		 * unless it returns the values in reverse order
+		 */
+		if (cstate->reverse_values)
+		{
+			ts_sbtree_scan_set_reverse_values(cstate->index_scandesc);
+		}
+		else if (ts_is_sbtree_index(cstate->index_rel))
 		{
 			ts_sbtree_scan_set_segment_mode(cstate->index_scandesc);
 		}
 
 		index_rescan(cstate->index_scandesc, cstate->scankeys, cstate->nscankeys, NULL, 0);
+	}
+
+	if (cstate->reverse_values)
+	{
+		return ExecScan(&node->ss, arrow_index_scan_next_row, arrow_index_scan_recheck_row);
 	}
 
 	/* Without quals, project the rows of a segment directly when possible */
@@ -447,9 +501,10 @@ arrow_index_scan_begin(CustomScanState *node, EState *estate, int eflags)
 
 	/*
 	 * The scan reads each segment once, so its slot only needs a small cache
-	 * until a rescan reads the segments again.
+	 * until a rescan reads the segments again. A scan that reads rows in
+	 * order goes back and forth between the segments that overlap.
 	 */
-	if (TTS_IS_ARROWTUPLE(node->ss.ss_ScanTupleSlot))
+	if (TTS_IS_ARROWTUPLE(node->ss.ss_ScanTupleSlot) && !cstate->reverse_values)
 	{
 		arrow_slot_set_single_pass(node->ss.ss_ScanTupleSlot, true);
 	}
@@ -517,6 +572,11 @@ arrow_index_scan_explain(CustomScanState *node, List *ancestors, ExplainState *e
 	if (ScanDirectionIsBackward(cstate->indexdir))
 	{
 		ExplainPropertyText("Scan Direction", "Backward", es);
+	}
+
+	if (cstate->reverse_values)
+	{
+		ExplainPropertyText("Value Order", "Reversed", es);
 	}
 
 	if (cstate->indexqual_exprs != NIL)
@@ -667,6 +727,22 @@ arrow_index_scan_plan_create(PlannerInfo *root, RelOptInfo *rel, CustomPath *bes
 
 	scan_clauses = extract_actual_clauses(scan_clauses, false);
 
+	plan->custom_private = list_make3(makeInteger((int) aipath->indexoid),
+									  makeInteger((int) aipath->indexdir),
+									  makeBoolean(aipath->reverse_values));
+
+	/*
+	 * A scan that reads rows one at a time filters each row on all quals,
+	 * as an index scan does
+	 */
+	if (aipath->reverse_values)
+	{
+		plan->scan.plan.qual = scan_clauses;
+		plan->custom_exprs = list_make4(NIL, NIL, aipath->indexqual_exprs, NIL);
+		RelationClose(relation);
+		return &plan->scan.plan;
+	}
+
 	/*
 	 * Classify quals into vectorized, segmentby and regular quals. No
 	 * scankey pushdown to the TAM: the index does the segment pruning
@@ -688,8 +764,6 @@ arrow_index_scan_plan_create(PlannerInfo *root, RelOptInfo *rel, CustomPath *bes
 									qpi.segmentby_quals,
 									aipath->indexqual_exprs,
 									qpi.bloom_quals);
-	plan->custom_private =
-		list_make2(makeInteger((int) aipath->indexoid), makeInteger((int) aipath->indexdir));
 
 	RelationClose(relation);
 
@@ -710,6 +784,7 @@ arrow_index_scan_state_create(CustomScan *cscan)
 	cstate->bloom_quals = lfourth(cscan->custom_exprs);
 	cstate->indexoid = (Oid) intVal(linitial(cscan->custom_private));
 	cstate->indexdir = (ScanDirection) intVal(lsecond(cscan->custom_private));
+	cstate->reverse_values = boolVal(lthird(cscan->custom_private));
 
 	/*
 	 * The segmentby quals are initialized in arrow_index_scan_begin() since
@@ -751,6 +826,17 @@ arrow_index_scan_index_relation(const PlanState *planstate)
 {
 	Assert(is_arrow_index_scan(planstate->plan));
 	return ((const ArrowIndexScanState *) planstate)->index_rel;
+}
+
+/*
+ * Whether the scan reads whole segments from the index, which the table
+ * fetch unwraps, instead of one row at a time
+ */
+bool
+arrow_index_scan_reads_segments(const PlanState *planstate)
+{
+	Assert(is_arrow_index_scan(planstate->plan));
+	return !((const ArrowIndexScanState *) planstate)->reverse_values;
 }
 
 bool
@@ -1025,6 +1111,7 @@ arrow_index_scan_path_create(PlannerInfo *root, RelOptInfo *rel, ArrowScanCostIn
 	aipath->indexqual_exprs = NIL;
 	aipath->exact_qual_exprs = NIL;
 	aipath->indexdir = NoMovementScanDirection;
+	aipath->reverse_values = false;
 
 	foreach (lc, indexquals)
 	{
@@ -1139,6 +1226,167 @@ add_prefix_ordered_paths(PlannerInfo *root, RelOptInfo *rel, ArrowScanCostInfo *
 }
 
 /*
+ * Get the index column of the Var in a qual that match_restrictions() found
+ * for the index.
+ */
+static int
+qual_index_column(const IndexOptInfo *index, const RestrictInfo *rinfo)
+{
+	const OpExpr *opexpr = castNode(OpExpr, rinfo->clause);
+	const Var *var =
+		IsA(linitial(opexpr->args), Var) ? linitial(opexpr->args) : lsecond(opexpr->args);
+
+	for (int i = 0; i < index->nkeycolumns; i++)
+	{
+		if (index->indexkeys[i] == var->varattno)
+		{
+			return i;
+		}
+	}
+
+	pg_unreachable();
+}
+
+/*
+ * Cost a scan with reversed values as an ordered index scan of the index,
+ * which reads the same rows. Before it returns the first row of a prefix
+ * group, the scan also reads all entries of the group.
+ */
+static void
+cost_reverse_values(ArrowIndexScanPath *aipath, PlannerInfo *root, RelOptInfo *rel,
+					IndexOptInfo *index, int nprefix)
+{
+	Path *path = &aipath->custom_path.path;
+	RangeTblEntry *rte = planner_rt_fetch(rel->relid, root);
+	List *indexclauses = NIL;
+	List *groupexprs = NIL;
+	ListCell *lc;
+
+	foreach (lc, aipath->indexquals)
+	{
+		RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
+		IndexClause *iclause = makeNode(IndexClause);
+
+		iclause->rinfo = rinfo;
+		iclause->indexquals = list_make1(rinfo);
+		iclause->lossy = false;
+		iclause->indexcol = qual_index_column(index, rinfo);
+		iclause->indexcols = NIL;
+		indexclauses = lappend(indexclauses, iclause);
+	}
+
+	const IndexPath *ipath = create_index_path(root,
+											   index,
+											   indexclauses,
+											   NIL,
+											   NIL,
+											   NIL,
+											   aipath->indexdir,
+											   false,
+											   NULL,
+											   1.0,
+											   false);
+
+	for (int i = 0; i < nprefix; i++)
+	{
+		Oid typid;
+		int32 typmod;
+		Oid collid;
+
+		get_atttypetypmodcoll(rte->relid, index->indexkeys[i], &typid, &typmod, &collid);
+		groupexprs =
+			lappend(groupexprs, makeVar(rel->relid, index->indexkeys[i], typid, typmod, collid, 0));
+	}
+
+	double num_entries;
+	double batch_rows;
+
+	sbtree_estimate_entries(root, rel, &num_entries, &batch_rows);
+
+	const double ngroups = estimate_num_groups(root, groupexprs, num_entries, NULL, NULL);
+	const Cost group_cost = (num_entries / Max(ngroups, 1.0)) * cpu_index_tuple_cost;
+
+	path->rows = ipath->path.rows;
+	path->startup_cost = ipath->path.startup_cost + group_cost;
+	path->total_cost = ipath->path.total_cost + group_cost;
+}
+
+/*
+ * Add paths ordered by the prefix columns of a sparse btree and then by the
+ * value column in the opposite direction of the index, such as "device,
+ * time" for an index on (device, time DESC). Such a path reads the rows of
+ * each group from an ordered scan, while a regular index scan would have to
+ * sort all rows of the first groups.
+ */
+static void
+add_reverse_values_paths(PlannerInfo *root, RelOptInfo *rel, ArrowScanCostInfo *info,
+						 IndexOptInfo *index)
+{
+	const int nprefix = index->nkeycolumns - 2;
+	IndexOptInfo reverse_index = *index;
+	static const ScanDirection dirs[] = { ForwardScanDirection, BackwardScanDirection };
+
+	Assert(nprefix > 0);
+
+	/* As for the paths ordered by the prefix, see add_prefix_ordered_paths() */
+	if (root->limit_tuples <= 0 || root->query_pathkeys == NIL)
+	{
+		return;
+	}
+
+	/* The prefix columns, and the value column in reverse order */
+	reverse_index.nkeycolumns = nprefix + 1;
+	reverse_index.reverse_sort = palloc(sizeof(bool) * (nprefix + 1));
+	reverse_index.nulls_first = palloc(sizeof(bool) * (nprefix + 1));
+	memcpy(reverse_index.reverse_sort, index->reverse_sort, sizeof(bool) * (nprefix + 1));
+	memcpy(reverse_index.nulls_first, index->nulls_first, sizeof(bool) * (nprefix + 1));
+	reverse_index.reverse_sort[nprefix] = !index->reverse_sort[nprefix];
+	reverse_index.nulls_first[nprefix] = !index->nulls_first[nprefix];
+
+	for (size_t i = 0; i < lengthof(dirs); i++)
+	{
+		IndexOptInfo prefix_index = reverse_index;
+		int ncommon;
+
+		prefix_index.nkeycolumns = nprefix;
+
+		/*
+		 * Without pathkeys for the prefix, as with an equality qual on each
+		 * prefix column, a regular index scan gives the order
+		 */
+		const List *prefix_pathkeys = build_index_pathkeys(root, &prefix_index, dirs[i]);
+		List *pathkeys = build_index_pathkeys(root, &reverse_index, dirs[i]);
+
+		if (prefix_pathkeys == NIL || list_length(pathkeys) <= list_length(prefix_pathkeys))
+		{
+			continue;
+		}
+
+		/* The query must need the order of the value column */
+		pathkeys_count_contained_in(root->query_pathkeys, pathkeys, &ncommon);
+
+		if (ncommon <= list_length(prefix_pathkeys))
+		{
+			continue;
+		}
+
+		ArrowIndexScanPath *aipath = (ArrowIndexScanPath *)
+			arrow_index_scan_path_create(root,
+										 rel,
+										 info,
+										 index,
+										 match_restrictions(rel, index, nprefix + 1),
+										 0);
+
+		aipath->indexdir = dirs[i];
+		aipath->reverse_values = true;
+		aipath->custom_path.path.pathkeys = pathkeys;
+		cost_reverse_values(aipath, root, rel, index, nprefix);
+		add_path(rel, &aipath->custom_path.path);
+	}
+}
+
+/*
  * Add an unordered path that scans the segments that match the quals on the
  * prefix columns of a sparse btree, and a path that sorts it.
  *
@@ -1220,6 +1468,7 @@ arrow_index_scan_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel, Hypertable
 		if (ts_is_sbtree_am(ts_get_rel_am(index->indexoid)) && index->nkeycolumns > 2)
 		{
 			add_prefix_ordered_paths(root, rel, &info, index);
+			add_reverse_values_paths(root, rel, &info, index);
 			add_prefix_unordered_paths(root, rel, &info, index);
 			continue;
 		}

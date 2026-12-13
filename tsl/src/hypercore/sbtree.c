@@ -143,6 +143,9 @@ typedef struct SBTreeScanState
 
 	/* Return only rowstore rows, for a scan that skips compressed rows */
 	bool skip_compressed;
+
+	/* Return the rows of each prefix group in reverse order of the values */
+	bool reverse_values;
 } SBTreeScanState;
 
 /* ------------------------------------------------------------------------
@@ -1476,6 +1479,7 @@ sbtree_rescan(IndexScanDesc scan, ScanKey scankey, int nscankeys, ScanKey orderb
 		{
 			state->merge = sbtree_merge_begin(state->btree_scan);
 			sbtree_merge_set_skip_compressed(state->merge, state->skip_compressed);
+			sbtree_merge_set_reverse_values(state->merge, state->reverse_values);
 		}
 
 		sbtree_merge_rescan(state->merge, scankey, nscankeys);
@@ -2441,6 +2445,23 @@ ts_sbtree_scan_set_skip_compressed(IndexScanDesc scan)
 	Assert(ts_is_sbtree_index(scan->indexRelation));
 	Assert(state->merge == NULL && state->probe == NULL);
 	state->skip_compressed = true;
+}
+
+/*
+ * Make an ordered scan return the prefix groups in the order of the scan
+ * direction, and the rows of each group in the opposite order of the value
+ * column. For example, a forward scan of an index on (device, time DESC)
+ * then returns rows in "device, time" order. Call it before the first
+ * rescan.
+ */
+void
+ts_sbtree_scan_set_reverse_values(IndexScanDesc scan)
+{
+	SBTreeScanState *state = scan->opaque;
+
+	Assert(ts_is_sbtree_index(scan->indexRelation));
+	Assert(state->merge == NULL && state->probe == NULL && !state->segment_mode);
+	state->reverse_values = true;
 }
 
 /* ------------------------------------------------------------------------

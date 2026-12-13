@@ -304,11 +304,13 @@ capture_attributes(PlanState *planstate, void *ptr)
 			/*
 			 * ArrowIndexScan drives its scan from an index (e.g., a zonemap
 			 * index), so capture the index attributes for segment
-			 * unwrapping.
+			 * unwrapping, unless it reads one row at a time.
 			 */
 			if (TTS_IS_ARROWTUPLE(state->ss_ScanTupleSlot) && is_arrow_index_scan(state->ps.plan))
 			{
-				capture_index_attributes(state, arrow_index_scan_index_relation(planstate), true);
+				capture_index_attributes(state,
+										 arrow_index_scan_index_relation(planstate),
+										 arrow_index_scan_reads_segments(planstate));
 			}
 			TS_FALLTHROUGH;
 		}

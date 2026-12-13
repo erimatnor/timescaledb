@@ -320,7 +320,7 @@ BEGIN
   PERFORM set_config('enable_sort', 'on', true);
   PERFORM set_config('enable_seqscan', 'on', true);
   RETURN CASE
-    WHEN plan !~ 'Index Scan' OR plan ~ 'Sort' THEN 'no ordered index plan'
+    WHEN plan !~ 'Index Scan|ArrowIndexScan' OR plan ~ 'Sort' THEN 'no ordered index plan'
     WHEN idx_vals IS NOT DISTINCT FROM ref_vals
          AND (lim IS NOT NULL OR idx_rows IS NOT DISTINCT FROM ref_rows)
     THEN 'ok'
@@ -359,6 +359,33 @@ FROM (VALUES
   ('temp DESC', 'device = 2 AND temp <= 100', NULL),
   ('temp', 'device = 2 AND temp IS NULL', NULL),
   ('temp DESC', 'device = 100 AND temp IS NOT NULL', NULL))
+  AS q(keys, quals, lim);
+
+-- The segmentby prefix in the order of the index and the value column in
+-- the opposite order, which a regular index scan cannot give in either
+-- direction: ArrowIndexScan reads the rows of each group from an ordered
+-- scan of the index with the values reversed.
+SET enable_seqscan = false;
+EXPLAIN (COSTS OFF)
+SELECT * FROM :ord_chunk ORDER BY device, time DESC LIMIT 5;
+EXPLAIN (COSTS OFF)
+SELECT * FROM :ord_chunk WHERE time > '2025-01-04' ORDER BY device DESC, time LIMIT 5;
+RESET enable_seqscan;
+
+SELECT q.keys, q.quals, q.lim,
+       ordk_check(:'ord_chunk', q.keys, q.quals, q.lim)
+FROM (VALUES
+  ('device, time DESC', NULL, 1),
+  ('device, time DESC', NULL, 3000),
+  ('device DESC, time', NULL, 3000),
+  ('device, time DESC', 'time >= ''2025-01-04''', 1500),
+  ('device DESC, time', 'time < ''2025-01-05 01:00''', 1500),
+  ('device DESC, time', 'device >= 3', 1000),
+  ('device, time DESC', 'device < 3 AND time > ''2025-01-05''', 10),
+  ('device, temp', NULL, 3000),
+  ('device DESC, temp DESC', NULL, 3000),
+  ('device, temp', 'temp > 500', 500),
+  ('device DESC, temp DESC', 'temp <= 3 OR temp IS NULL', 500))
   AS q(keys, quals, lim);
 
 -- The table fetch shares the arrow cache with the merge, so the fetch of

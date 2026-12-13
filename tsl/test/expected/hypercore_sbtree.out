@@ -472,7 +472,7 @@ BEGIN
   PERFORM set_config('enable_sort', 'on', true);
   PERFORM set_config('enable_seqscan', 'on', true);
   RETURN CASE
-    WHEN plan !~ 'Index Scan' OR plan ~ 'Sort' THEN 'no ordered index plan'
+    WHEN plan !~ 'Index Scan|ArrowIndexScan' OR plan ~ 'Sort' THEN 'no ordered index plan'
     WHEN idx_vals IS NOT DISTINCT FROM ref_vals
          AND (lim IS NOT NULL OR idx_rows IS NOT DISTINCT FROM ref_rows)
     THEN 'ok'
@@ -543,6 +543,60 @@ FROM (VALUES
  temp DESC              | device = 2 AND temp <= 100                  |     | ok (197 rows)
  temp                   | device = 2 AND temp IS NULL                 |     | ok (21 rows)
  temp DESC              | device = 100 AND temp IS NOT NULL           |     | ok (30 rows)
+
+-- The segmentby prefix in the order of the index and the value column in
+-- the opposite order, which a regular index scan cannot give in either
+-- direction: ArrowIndexScan reads the rows of each group from an ordered
+-- scan of the index with the values reversed.
+SET enable_seqscan = false;
+EXPLAIN (COSTS OFF)
+SELECT * FROM :ord_chunk ORDER BY device, time DESC LIMIT 5;
+--- QUERY PLAN ---
+ Limit
+   ->  Custom Scan (ArrowIndexScan) on _hyper_2_2_chunk
+         Index: _hyper_2_2_chunk_ordered_device_time_sbtree
+         Value Order: Reversed
+
+EXPLAIN (COSTS OFF)
+SELECT * FROM :ord_chunk WHERE time > '2025-01-04' ORDER BY device DESC, time LIMIT 5;
+--- QUERY PLAN ---
+ Limit
+   ->  Custom Scan (ArrowIndexScan) on _hyper_2_2_chunk
+         Filter: ("time" > 'Sat Jan 04 00:00:00 2025 PST'::timestamp with time zone)
+         Index: _hyper_2_2_chunk_ordered_device_time_sbtree
+         Scan Direction: Backward
+         Value Order: Reversed
+         Pruning Cond: ("time" > 'Sat Jan 04 00:00:00 2025 PST'::timestamp with time zone)
+
+RESET enable_seqscan;
+SELECT q.keys, q.quals, q.lim,
+       ordk_check(:'ord_chunk', q.keys, q.quals, q.lim)
+FROM (VALUES
+  ('device, time DESC', NULL, 1),
+  ('device, time DESC', NULL, 3000),
+  ('device DESC, time', NULL, 3000),
+  ('device, time DESC', 'time >= ''2025-01-04''', 1500),
+  ('device DESC, time', 'time < ''2025-01-05 01:00''', 1500),
+  ('device DESC, time', 'device >= 3', 1000),
+  ('device, time DESC', 'device < 3 AND time > ''2025-01-05''', 10),
+  ('device, temp', NULL, 3000),
+  ('device DESC, temp DESC', NULL, 3000),
+  ('device, temp', 'temp > 500', 500),
+  ('device DESC, temp DESC', 'temp <= 3 OR temp IS NULL', 500))
+  AS q(keys, quals, lim);
+          keys          |               quals                | lim  |   ordk_check   
+------------------------+------------------------------------+------+----------------
+ device, time DESC      |                                    |    1 | ok (1 rows)
+ device, time DESC      |                                    | 3000 | ok (3000 rows)
+ device DESC, time      |                                    | 3000 | ok (3000 rows)
+ device, time DESC      | time >= '2025-01-04'               | 1500 | ok (1500 rows)
+ device DESC, time      | time < '2025-01-05 01:00'          | 1500 | ok (1500 rows)
+ device DESC, time      | device >= 3                        | 1000 | ok (1000 rows)
+ device, time DESC      | device < 3 AND time > '2025-01-05' |   10 | ok (10 rows)
+ device, temp           |                                    | 3000 | ok (3000 rows)
+ device DESC, temp DESC |                                    | 3000 | ok (3000 rows)
+ device, temp           | temp > 500                         |  500 | ok (500 rows)
+ device DESC, temp DESC | temp <= 3 OR temp IS NULL          |  500 | ok (385 rows)
 
 -- The table fetch shares the arrow cache with the merge, so the fetch of
 -- a row finds the indexed column of its segment decompressed: each

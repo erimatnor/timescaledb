@@ -27,3 +27,4 @@ extern bool sbtree_merge_next(SBTreeMerge *merge, IndexScanDesc scan, ScanDirect
 							  ItemPointer tid);
 extern void sbtree_merge_end(SBTreeMerge *merge);
 extern void sbtree_merge_set_skip_compressed(SBTreeMerge *merge, bool skip);
+extern void sbtree_merge_set_reverse_values(SBTreeMerge *merge, bool reverse);

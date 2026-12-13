@@ -79,6 +79,15 @@
  * next group is opened only when all runs of the current group are
  * exhausted. The heap thus holds runs of one group only, and runs are
  * compared by their value alone.
+ *
+ * A scan can also return the rows of each group in the opposite order of
+ * the value column, for example "ORDER BY device, time" on an index on
+ * (device, time DESC), which a regular index scan cannot give in either
+ * direction. The inner btree is then scanned in the direction that gives
+ * the groups in order, and the entries of a group arrive in the opposite
+ * order of their bound. The merge reads all entries of a group into the
+ * heap of pending entries before it opens the first one, and opens them in
+ * order of their bound, as for ascending output without a span bound.
  */
 #include <postgres.h>
 
@@ -199,6 +208,7 @@ struct SBTreeMerge
 {
 	IndexScanDesc btree_scan; /* Inner btree scan, owned by the caller */
 	bool skip_compressed;	  /* Return only rowstore rows */
+	bool reverse_values;	  /* Values in the opposite order of the groups */
 	Relation index;
 
 	/* Information about the indexed column, set up on first use */
@@ -249,6 +259,7 @@ struct SBTreeMerge
 	/* Scan state, set up on the first call after a rescan */
 	bool started;
 	bool asc;		  /* Rows are returned in ascending order */
+	bool use_pending; /* Entries are opened from the pending heap */
 	bool nulls_first; /* NULL values are returned first */
 	bool backward;	  /* The index is scanned backward */
 	ScanDirection inner_dir;
@@ -259,9 +270,9 @@ struct SBTreeMerge
 	bool *cur_prefixnull;
 
 	/*
-	 * For ascending output: the entries of the current prefix group that
-	 * are read but not opened, in a heap ordered by their minimum, and the
-	 * maximum of the last entry read
+	 * For ascending output, or reversed values: the entries of the current
+	 * prefix group that are read but not opened, in a heap ordered by their
+	 * bound, and the maximum of the last entry read
 	 */
 	SBTreeEntry *pending;
 	int npending;
@@ -1794,6 +1805,12 @@ pending_pop(SBTreeMerge *merge)
 static bool
 pending_entry_is_first(const SBTreeMerge *merge, const SBTreeEntry *entry)
 {
+	/* With reversed values, the whole group is read first */
+	if (merge->reverse_values)
+	{
+		return false;
+	}
+
 	/* NULLs first are output first, and NULLs last are read last */
 	if (entry->boundnull)
 	{
@@ -1814,9 +1831,9 @@ pending_entry_is_first(const SBTreeMerge *merge, const SBTreeEntry *entry)
 }
 
 /*
- * Get the next entry to open for ascending output, without consuming it.
- * Entries are read until the pending entry with the smallest minimum is
- * known to come first.
+ * Get the next entry to open for ascending output or reversed values,
+ * without consuming it. Entries are read until the pending entry with the
+ * first bound is known to come first.
  */
 static SBTreeEntry *
 peek_next_entry_asc(SBTreeMerge *merge)
@@ -1901,7 +1918,7 @@ static SBTreeEntry *peek_next_entry_asc(SBTreeMerge *merge);
 static SBTreeEntry *
 peek_next_entry(SBTreeMerge *merge)
 {
-	if (merge->asc)
+	if (merge->use_pending)
 	{
 		return peek_next_entry_asc(merge);
 	}
@@ -1971,7 +1988,7 @@ consume_next_entry(SBTreeMerge *merge, const SBTreeEntry *entry)
 		}
 	}
 
-	if (merge->asc)
+	if (merge->use_pending)
 	{
 		Assert(entry == &merge->pending[0]);
 		pending_pop(merge);
@@ -2233,9 +2250,13 @@ merge_start(SBTreeMerge *merge, IndexScanDesc scan, ScanDirection dir)
 			key->sk_strategy >= BTLessStrategyNumber && key->sk_strategy <= BTGreaterStrategyNumber;
 	}
 
-	/* An index on a descending column scanned backward gives ascending order */
-	merge->asc = (merge->index_desc == backward);
-	merge->nulls_first = (merge->index_nulls_first != backward);
+	/*
+	 * An index on a descending column scanned backward gives ascending
+	 * order. Reversed values have the opposite order of the scan.
+	 */
+	merge->asc = (merge->index_desc == backward) != merge->reverse_values;
+	merge->nulls_first = (merge->index_nulls_first != backward) != merge->reverse_values;
+	merge->use_pending = merge->asc || merge->reverse_values;
 	merge->backward = backward;
 	merge->ssup_out.ssup_reverse = !merge->asc;
 	merge->ssup_out.ssup_nulls_first = merge->nulls_first;
@@ -2269,8 +2290,12 @@ merge_start(SBTreeMerge *merge, IndexScanDesc scan, ScanDirection dir)
 
 	inner_rescan(merge, merge->inner_keys, merge->ninner_keys);
 
-	/* Ascending output reads entries lazily within the span bound */
-	if (merge->asc)
+	/*
+	 * Ascending output reads entries lazily within the span bound. With
+	 * reversed values, the entries arrive in the opposite order, so the
+	 * bound does not apply.
+	 */
+	if (merge->asc && !merge->reverse_values)
 	{
 		merge->have_span = sbtree_span_fetch(merge->index, scan->heapRelation, &merge->span);
 	}
@@ -2486,4 +2511,14 @@ void
 sbtree_merge_set_skip_compressed(SBTreeMerge *merge, bool skip)
 {
 	merge->skip_compressed = skip;
+}
+
+/*
+ * Return the rows of each prefix group in the opposite order of the value
+ * column, while the groups come in the order of the scan direction.
+ */
+void
+sbtree_merge_set_reverse_values(SBTreeMerge *merge, bool reverse)
+{
+	merge->reverse_values = reverse;
 }
