@@ -226,13 +226,14 @@ tsl_set_rel_pathlist_dml(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTbl
 		if (!ts_guc_enable_compressed_merge && root->parse->commandType == CMD_MERGE)
 		{
 			/*
-			 * Hypercore chunks handle inserts in the table access method, so
-			 * MERGE with only INSERT (or DO NOTHING) actions works without
-			 * compressed DML support.
+			 * Hypercore and hyperstripe chunks handle inserts in the table
+			 * access method, so MERGE with only INSERT (or DO NOTHING)
+			 * actions works without compressed DML support.
 			 */
 			const Chunk *chunk = ts_planner_chunk_fetch(root, rel);
 
-			if (chunk != NULL && ts_is_hypercore_am(chunk->amoid) &&
+			if (chunk != NULL &&
+				(ts_is_hypercore_am(chunk->amoid) || ts_is_hyperstripe_am(chunk->amoid)) &&
 				!merge_has_update_or_delete(root->parse))
 			{
 				return;

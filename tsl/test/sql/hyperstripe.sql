@@ -279,3 +279,23 @@ SET effective_io_concurrency = 0;
 SELECT count(*), sum(value) FROM prows WHERE value < 0 OR time < '2025-01-02';
 RESET effective_io_concurrency;
 DROP TABLE prows;
+
+-- MERGE with only INSERT actions on a hyperstripe chunk inserts into its
+-- row pages
+CREATE TABLE mt(time timestamptz NOT NULL, device int, value float8);
+SELECT create_hypertable('mt', 'time', create_default_indexes => false);
+INSERT INTO mt SELECT '2025-01-01'::timestamptz + i * interval '1 s', i % 4, i
+FROM generate_series(1, 50000) i;
+ALTER TABLE mt SET (timescaledb.compress, timescaledb.compress_segmentby = 'device');
+SET timescaledb.compress_to_hyperstripe = on;
+SELECT count(compress_chunk(c)) FROM show_chunks('mt') c;
+RESET timescaledb.compress_to_hyperstripe;
+MERGE INTO mt USING (SELECT '2025-01-01 00:00:05+00'::timestamptz t, 99 d) s
+ON mt.time = s.t AND mt.device = s.d
+WHEN NOT MATCHED THEN INSERT VALUES (s.t, s.d, -1);
+\set ON_ERROR_STOP 0
+MERGE INTO mt USING (SELECT '2025-01-01 00:00:05+00'::timestamptz t) s
+ON mt.time = s.t WHEN MATCHED THEN UPDATE SET value = 0;
+\set ON_ERROR_STOP 1
+SELECT count(*), sum(value) FROM mt;
+DROP TABLE mt;
