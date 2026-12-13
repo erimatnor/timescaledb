@@ -331,6 +331,22 @@ SELECT count(*) FROM plain;
 --------
  138249
 
+-- Without indexes, the rewrite leaves the row count unknown but keeps the
+-- column statistics. Converting again analyzes the table first, so device
+-- is still the segmentby column: its scankey is exact and needs no filter
+SELECT reltuples FROM pg_class WHERE oid = 'plain'::regclass;
+ reltuples 
+-----------
+        -1
+
+ALTER TABLE plain SET ACCESS METHOD hyperstripe;
+EXPLAIN (costs off) SELECT count(*) FROM plain WHERE device = 3;
+--- QUERY PLAN ---
+ Finalize Aggregate
+   ->  Custom Scan (VectorAgg)
+         ->  Custom Scan (ArrowScan) on plain
+               Scankey: (device = 3)
+
 DROP VIEW plain_actual;
 DROP TABLE plain_expected;
 DROP TABLE plain;

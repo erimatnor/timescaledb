@@ -342,13 +342,75 @@ hs_is_segmentby_type(Oid typid)
 }
 
 /*
- * Make sure the relation has statistics, by analyzing it if not.
+ * The row count of the relation, or -1 if it is not known, like after the
+ * relation has been rewritten.
+ */
+static double
+hs_get_reltuples(Oid relid)
+{
+	HeapTuple tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	double reltuples;
+
+	if (!HeapTupleIsValid(tuple))
+	{
+		elog(ERROR, "cache lookup failed for relation %u", relid);
+	}
+
+	reltuples = ((Form_pg_class) GETSTRUCT(tuple))->reltuples;
+	ReleaseSysCache(tuple);
+
+	return reltuples;
+}
+
+/*
+ * Check if the row count of the relation describes its current contents.
+ *
+ * A rewrite, like a conversion from or to hyperstripe, can leave the row
+ * count unknown, and a VACUUM of a hyperstripe relation that reads all its
+ * pages counts only the rows on row pages. Both keep the column statistics.
+ * A count that is zero for a relation with blocks, or that was taken when
+ * the relation had a very different size, is not trusted either.
+ */
+static bool
+hs_reltuples_is_current(Relation rel)
+{
+	HeapTuple tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(RelationGetRelid(rel)));
+
+	if (!HeapTupleIsValid(tuple))
+	{
+		elog(ERROR, "cache lookup failed for relation %u", RelationGetRelid(rel));
+	}
+
+	const Form_pg_class form = (Form_pg_class) GETSTRUCT(tuple);
+	const double reltuples = form->reltuples;
+	const double relpages = form->relpages;
+	const double nblocks = RelationGetNumberOfBlocks(rel);
+
+	ReleaseSysCache(tuple);
+
+	if (reltuples < 0)
+	{
+		return false;
+	}
+
+	if (nblocks == 0)
+	{
+		return true;
+	}
+
+	return reltuples > 0 && relpages > 0 && relpages <= 2 * nblocks && nblocks <= 2 * relpages;
+}
+
+/*
+ * Make sure the relation has statistics and a current row count, by
+ * analyzing it if not. Without a row count, no column has enough rows per
+ * value to be the segmentby column.
  */
 static void
 hs_ensure_stats(Relation rel)
 {
 	const TupleDesc tupdesc = RelationGetDescr(rel);
-	bool has_stats = true;
+	bool has_stats = hs_reltuples_is_current(rel);
 
 	for (int i = 0; i < tupdesc->natts && has_stats; i++)
 	{
@@ -382,26 +444,9 @@ hs_ensure_stats(Relation rel)
 	}
 }
 
-static double
-hs_get_reltuples(Oid relid)
-{
-	HeapTuple tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
-	double reltuples;
-
-	if (!HeapTupleIsValid(tuple))
-	{
-		elog(ERROR, "cache lookup failed for relation %u", relid);
-	}
-
-	reltuples = ((Form_pg_class) GETSTRUCT(tuple))->reltuples;
-	ReleaseSysCache(tuple);
-
-	return Max(reltuples, 0);
-}
-
 /*
  * Infer the settings of a relation from its statistics, analyzing it first
- * if it has none.
+ * if it has none or its row count is unknown.
  *
  * The orderby column is a time column, the one that follows the physical
  * order of the rows best, or else an integer column that follows it
@@ -424,7 +469,7 @@ hs_infer_settings(Relation rel, HyperstripeSettings *hs)
 	double reltuples;
 
 	hs_ensure_stats(rel);
-	reltuples = hs_get_reltuples(relid);
+	reltuples = Max(hs_get_reltuples(relid), 0);
 
 	for (int i = 0; i < tupdesc->natts; i++)
 	{
@@ -497,6 +542,16 @@ hs_infer_settings(Relation rel, HyperstripeSettings *hs)
 		hs->orderby_nullsfirst[0] = true;
 		hs->norderby = 1;
 	}
+
+	elog(DEBUG1,
+		 "hyperstripe settings of \"%s\" from %.0f rows: segmentby %s (%.0f values), orderby %s "
+		 "(correlation %.3f)",
+		 RelationGetRelationName(rel),
+		 reltuples,
+		 AttributeNumberIsValid(segmentby) ? get_attname(relid, segmentby, false) : "none",
+		 best_ndistinct,
+		 AttributeNumberIsValid(orderby) ? get_attname(relid, orderby, false) : "none",
+		 best_correlation);
 }
 
 /*

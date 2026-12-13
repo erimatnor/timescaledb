@@ -192,6 +192,12 @@ INSERT INTO plain VALUES ('2024-01-04', 9, 1, 'new');
 SELECT count(*) FROM plain;
 ALTER TABLE plain SET ACCESS METHOD heap;
 SELECT count(*) FROM plain;
+-- Without indexes, the rewrite leaves the row count unknown but keeps the
+-- column statistics. Converting again analyzes the table first, so device
+-- is still the segmentby column: its scankey is exact and needs no filter
+SELECT reltuples FROM pg_class WHERE oid = 'plain'::regclass;
+ALTER TABLE plain SET ACCESS METHOD hyperstripe;
+EXPLAIN (costs off) SELECT count(*) FROM plain WHERE device = 3;
 DROP VIEW plain_actual;
 DROP TABLE plain_expected;
 DROP TABLE plain;
