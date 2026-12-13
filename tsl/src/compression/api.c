@@ -1023,9 +1023,22 @@ compress_hypercore(Chunk *chunk, bool rel_is_hypercore, UseAccessMethod useam,
 		char *relname = get_rel_name(chunk->fd.relid);
 		char *relschema = get_namespace_name(get_rel_namespace(chunk->fd.relid));
 		const RangeVar *rv = makeRangeVar(relschema, relname, -1);
+
+		/* Recompress as asked before converting the chunk */
+		if (recompress)
+		{
+			tsl_compress_chunk_wrapper(chunk, if_not_compressed, true);
+			CommandCounterIncrement();
+		}
+
 		/* Do quick migration to hypercore of already compressed data by
-		 * simply changing the access method to hypercore in pg_am. */
+		 * simply changing the access method to hypercore in pg_am. The
+		 * chunk indexes that are sparse btree indexes on Hypercore are
+		 * created anew instead of rebuilding them as btree indexes, like
+		 * ALTER TABLE SET ACCESS METHOD does. */
+		hypercore_drop_replaced_chunk_indexes(chunk->fd.relid, true);
 		hypercore_set_am(rv, TS_HYPERCORE_TAM_NAME);
+		hypercore_create_missing_chunk_indexes(chunk->fd.relid);
 		hypercore_set_compressed_autovacuum_reloption(chunk->fd.relid, false);
 		return chunk->fd.relid;
 	}

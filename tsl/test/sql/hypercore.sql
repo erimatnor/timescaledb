@@ -579,3 +579,42 @@ select count(*) from
    (select * from conv_order_copy except all select * from conv_order)) diff;
 reset maintenance_work_mem;
 drop table conv_order, conv_order_copy;
+
+-- Recompress and convert a compressed heap chunk with compress_chunk(). The
+-- chunk btree indexes become sparse btree indexes and the data is
+-- recompressed in order.
+create table quick_conv(time timestamptz not null, device int, value float);
+select create_hypertable('quick_conv', 'time', create_default_indexes => false,
+       chunk_time_interval => interval '1 month');
+alter table quick_conv set (timescaledb.compress,
+      timescaledb.compress_segmentby = 'device', timescaledb.compress_orderby = 'time');
+create index on quick_conv(time);
+create index on quick_conv(device, time);
+insert into quick_conv
+select t, d, d from generate_series(1, 2) d,
+       generate_series('2022-06-01'::timestamptz, '2022-06-02', '1 min') t;
+select compress_chunk(ch, hypercore_use_access_method => false) as chunk
+from show_chunks('quick_conv') ch \gset
+-- Out-of-order rows in the same segments
+insert into quick_conv
+select t, d, -d from generate_series(1, 2) d,
+       generate_series('2022-06-01 00:00:30'::timestamptz, '2022-06-01 01:00', '1 min') t;
+select compress_chunk(:'chunk', hypercore_use_access_method => false) \gset
+create table quick_conv_copy as select * from quick_conv;
+select compress_chunk(:'chunk', recompress => true, hypercore_use_access_method => true);
+select amname from pg_class c join pg_am a on a.oid = c.relam
+where c.oid = :'chunk'::regclass;
+select indexrelid::regclass as index, amname
+from pg_index i join pg_class c on c.oid = i.indexrelid join pg_am a on a.oid = c.relam
+where indrelid = :'chunk'::regclass order by 1;
+select compress_relid as cchunk from _timescaledb_catalog.compression_settings
+where relid = :'chunk'::regclass \gset
+-- Overlapping batches are merged
+select device, count(*) as batches, sum(_ts_meta_count) as rows
+from :cchunk group by device order by device;
+select count(*) from
+  ((select * from quick_conv except all select * from quick_conv_copy)
+   union all
+   (select * from quick_conv_copy except all select * from quick_conv)) diff;
+select * from quick_conv where device = 2 and time > '2022-06-01 23:58' order by time;
+drop table quick_conv, quick_conv_copy;
