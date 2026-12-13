@@ -135,11 +135,11 @@ typedef struct ArrowTupleTableSlot
 	VirtualTupleTableSlot base;
 	/* non-compressed slot: holds the slot's non-compressed tuple */
 	TupleTableSlot *noncompressed_slot;
-	uint16 tuple_index; /* Index of this particular tuple in the compressed
+	uint32 tuple_index; /* Index of this particular tuple in the compressed
 						 * segment. Note that the first value has index
 						 * 1. If the index is 0 the slot holds a
 						 * non-compressed tuple. */
-	uint16 total_row_count;
+	uint32 total_row_count;
 
 	/* Storage backend of compressed segments, and its state */
 	const ArrowSlotStorageOps *storage_ops;
@@ -235,10 +235,10 @@ extern const struct ColumnCompressionSettings *arrow_slot_get_column_settings(Tu
 extern TupleTableSlot *arrow_slot_store_noncompressed(TupleTableSlot *slot);
 extern TupleTableSlot *arrow_slot_store_segment(TupleTableSlot *slot, uint64 segment_key,
 												BlockNumber tid_block, uint8 tid_row_bits,
-												uint32 nrows, uint16 tuple_index);
+												uint32 nrows, uint32 tuple_index);
 
 /* Interface of the heap-pair storage backend */
-extern TupleTableSlot *ExecStoreArrowTuple(TupleTableSlot *slot, uint16 tuple_index);
+extern TupleTableSlot *ExecStoreArrowTuple(TupleTableSlot *slot, uint32 tuple_index);
 extern void arrow_slot_set_arrow_cache(TupleTableSlot *slot, ArrowColumnCache *acache);
 extern bool arrow_slot_exec_segmentby_qual(TupleTableSlot *slot, ExprState *qual,
 										   ExprContext *econtext);
@@ -269,7 +269,7 @@ extern void arrow_slot_set_single_pass(TupleTableSlot *slot, bool single_pass);
 
 #define InvalidTupleIndex 0
 #define MinTupleIndex 1
-#define MaxTupleIndex UINT16_MAX
+#define MaxTupleIndex PG_UINT32_MAX
 
 #define BLOCKID_BITS (CHAR_BIT * sizeof(BlockIdData))
 #define COMPRESSED_FLAG (1UL << (BLOCKID_BITS - 1))
@@ -359,7 +359,7 @@ arrow_slot_get_noncompressed_slot(TupleTableSlot *slot)
 	return aslot->noncompressed_slot;
 }
 
-static inline uint16
+static inline uint32
 arrow_slot_total_row_count(const TupleTableSlot *slot)
 {
 	const ArrowTupleTableSlot *aslot = (const ArrowTupleTableSlot *) slot;
@@ -384,7 +384,7 @@ arrow_slot_is_compressed(const TupleTableSlot *slot)
  * The index is 1-based (starts at 1).
  * InvalidTupleindex means this is not a compressed tuple.
  */
-static inline uint16
+static inline uint32
 arrow_slot_row_index(const TupleTableSlot *slot)
 {
 	const ArrowTupleTableSlot *aslot = (const ArrowTupleTableSlot *) slot;
@@ -397,7 +397,7 @@ arrow_slot_row_index(const TupleTableSlot *slot)
  *
  * The offset is 0-based. Returns 0 also for a non-compressed tuple.
  */
-static inline uint16
+static inline uint32
 arrow_slot_arrow_offset(const TupleTableSlot *slot)
 {
 	const ArrowTupleTableSlot *aslot = (const ArrowTupleTableSlot *) slot;
@@ -597,7 +597,7 @@ arrow_slot_set_attrs_from_readers(TupleTableSlot *slot)
  * respectively.
  */
 static inline TupleTableSlot *
-ExecIncrOrDecrArrowTuple(TupleTableSlot *slot, int32 amount)
+ExecIncrOrDecrArrowTuple(TupleTableSlot *slot, int64 amount)
 {
 	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
 
@@ -614,7 +614,7 @@ ExecIncrOrDecrArrowTuple(TupleTableSlot *slot, int32 amount)
 		return slot;
 	}
 
-	int32 tuple_index = (int32) aslot->tuple_index + amount;
+	const int64 tuple_index = (int64) aslot->tuple_index + amount;
 
 	if (tuple_index > aslot->total_row_count || tuple_index < 1)
 	{
@@ -623,7 +623,7 @@ ExecIncrOrDecrArrowTuple(TupleTableSlot *slot, int32 amount)
 	}
 
 	Assert(tuple_index > 0 && tuple_index <= aslot->total_row_count);
-	aslot->tuple_index = (uint16) tuple_index;
+	aslot->tuple_index = (uint32) tuple_index;
 	arrow_slot_set_row_tid(aslot);
 	slot->tts_flags &= ~TTS_FLAG_EMPTY;
 	arrow_slot_set_attrs_from_readers(slot);
@@ -689,15 +689,15 @@ arrow_slot_project_next(TupleTableSlot *slot, const int16 *attoffs, int nattrs, 
 }
 
 static inline TupleTableSlot *
-ExecIncrArrowTuple(TupleTableSlot *slot, uint16 increment)
+ExecIncrArrowTuple(TupleTableSlot *slot, uint32 increment)
 {
 	return ExecIncrOrDecrArrowTuple(slot, increment);
 }
 
 static inline TupleTableSlot *
-ExecDecrArrowTuple(TupleTableSlot *slot, uint16 decrement)
+ExecDecrArrowTuple(TupleTableSlot *slot, uint32 decrement)
 {
-	return ExecIncrOrDecrArrowTuple(slot, -decrement);
+	return ExecIncrOrDecrArrowTuple(slot, -(int64) decrement);
 }
 
 #define ExecStoreNextArrowTuple(slot) ExecIncrArrowTuple(slot, 1)

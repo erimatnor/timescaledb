@@ -196,7 +196,7 @@ tts_arrow_clear(TupleTableSlot *slot)
  * current row.
  */
 static inline void
-arrow_slot_store_common(TupleTableSlot *slot, uint16 tuple_index)
+arrow_slot_store_common(TupleTableSlot *slot, uint32 tuple_index)
 {
 	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
 
@@ -271,7 +271,7 @@ arrow_slot_store_noncompressed(TupleTableSlot *slot)
  */
 TupleTableSlot *
 arrow_slot_store_segment(TupleTableSlot *slot, uint64 segment_key, BlockNumber tid_block,
-						 uint8 tid_row_bits, uint32 nrows, uint16 tuple_index)
+						 uint8 tid_row_bits, uint32 nrows, uint32 tuple_index)
 {
 	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
 	const bool same_segment = aslot->segment_stored && ItemPointerIsValid(&slot->tts_tid) &&
@@ -280,7 +280,7 @@ arrow_slot_store_segment(TupleTableSlot *slot, uint64 segment_key, BlockNumber t
 	Assert(TTS_IS_ARROWTUPLE(slot));
 	Assert(OidIsValid(slot->tts_tableOid));
 	Assert(tuple_index != InvalidTupleIndex);
-	Assert(nrows > 0 && nrows <= UINT16_MAX);
+	Assert(nrows > 0 && nrows < MaxTupleIndex);
 
 	if (!same_segment)
 	{

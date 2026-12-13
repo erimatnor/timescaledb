@@ -224,7 +224,7 @@ arrow_slot_get_compressed_slot(TupleTableSlot *slot, const TupleDesc tupdesc)
  * backward scanning.
  */
 TupleTableSlot *
-ExecStoreArrowTuple(TupleTableSlot *slot, uint16 tuple_index)
+ExecStoreArrowTuple(TupleTableSlot *slot, uint32 tuple_index)
 {
 	Assert(slot != NULL);
 	Assert(slot->tts_tupleDescriptor != NULL);

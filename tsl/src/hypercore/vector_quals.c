@@ -104,7 +104,7 @@ vector_qual_state_get_arrow_array(VectorQualState *vqstate, Expr *expr, bool *is
  *
  * Returns the number of values filtered until the first valid value.
  */
-uint16
+uint32
 ExecVectorQual(ArrowVectorQualState *avqstate, ExprContext *econtext)
 {
 	VectorQualState *vqstate = &avqstate->base;
@@ -181,14 +181,14 @@ ExecVectorQual(ArrowVectorQualState *avqstate, ExprContext *econtext)
 		return 0;
 	}
 
-	const uint16 nrows = arrow_slot_total_row_count(slot);
-	const uint16 off = arrow_slot_arrow_offset(slot);
+	const uint32 nrows = arrow_slot_total_row_count(slot);
+	const uint32 off = arrow_slot_arrow_offset(slot);
 	const uint64 *qual_result = arrow_slot_get_qual_result(slot);
-	uint16 nfiltered = 0;
+	uint32 nfiltered = 0;
 
 	if (direction == ForwardScanDirection)
 	{
-		for (uint16 i = off; i < nrows; i++)
+		for (uint32 i = off; i < nrows; i++)
 		{
 			if (arrow_row_is_valid(qual_result, i))
 			{
@@ -199,7 +199,7 @@ ExecVectorQual(ArrowVectorQualState *avqstate, ExprContext *econtext)
 	}
 	else
 	{
-		for (uint16 i = off; i > 0; i--)
+		for (uint32 i = off; i > 0; i--)
 		{
 			if (arrow_row_is_valid(qual_result, i))
 			{

@@ -3504,7 +3504,7 @@ hypercore_scan_analyze_next_tuple(TableScanDesc scan, TransactionId OldestXmin, 
 {
 	HypercoreScanDescData *cscan = (HypercoreScanDescData *) scan;
 	HeapScanDesc chscan = (HeapScanDesc) cscan->cscan_desc;
-	uint16 tuple_index;
+	uint32 tuple_index;
 	bool result;
 
 	/*

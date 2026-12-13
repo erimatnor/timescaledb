@@ -28,5 +28,5 @@ extern void vector_qual_state_init(ArrowVectorQualState *avqstate, List *quals,
 extern void vector_qual_state_reset(ArrowVectorQualState *avqstate);
 extern const ArrowArray *vector_qual_state_get_arrow_array(VectorQualState *vqstate, Expr *expr,
 														   bool *is_default_value);
-extern uint16 ExecVectorQual(ArrowVectorQualState *avqstate, ExprContext *econtext);
+extern uint32 ExecVectorQual(ArrowVectorQualState *avqstate, ExprContext *econtext);
 extern bool vector_quals_satisfied_by_metadata(const List *quals, TupleTableSlot *slot);

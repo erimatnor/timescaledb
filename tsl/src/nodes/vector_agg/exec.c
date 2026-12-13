@@ -1736,6 +1736,8 @@ arrow_evaluate_postgres_quals(TupleTableSlot *slot, List *quals, struct expr_cac
 	const uint16 total_batch_rows = arrow_slot_total_row_count(slot);
 	const int num_words = (total_batch_rows + 63) / 64;
 
+	Assert(arrow_slot_total_row_count(slot) <= PG_UINT16_MAX);
+
 	uint64 *restrict combined_qual_result = NULL;
 
 	ListCell *lc;

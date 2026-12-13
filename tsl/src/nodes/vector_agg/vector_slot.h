@@ -29,6 +29,9 @@ vector_slot_get_qual_result(const TupleTableSlot *slot, uint16 *num_rows)
 {
 	if (TTS_IS_ARROWTUPLE(slot))
 	{
+		/* TODO: widen the batch row counts of VectorAgg to uint32, as in the
+		 * arrow slot. */
+		Assert(arrow_slot_total_row_count(slot) <= PG_UINT16_MAX);
 		*num_rows = arrow_slot_total_row_count(slot);
 		return arrow_slot_get_qual_result(slot);
 	}
@@ -56,6 +59,7 @@ vector_slot_batch(const TupleTableSlot *slot)
 {
 	if (TTS_IS_ARROWTUPLE(slot))
 	{
+		Assert(arrow_slot_total_row_count(slot) <= PG_UINT16_MAX);
 		return (VectorSlotBatch){
 			.total_batch_rows = arrow_slot_total_row_count(slot),
 			.per_batch_context = arrow_slot_per_segment_memory_context((TupleTableSlot *) slot),

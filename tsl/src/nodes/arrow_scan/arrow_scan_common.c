@@ -1081,7 +1081,7 @@ arrow_scan_exec_quals(ArrowScanQualState *aqstate, ScanState *ss, ArrowScanFetch
 			if (!ExecSegmentbyQual(aqstate->segmentby_exprstate, econtext))
 			{
 				/* The slot didn't pass filters so read the next slot */
-				const uint16 nrows = arrow_slot_total_row_count(slot);
+				const uint32 nrows = arrow_slot_total_row_count(slot);
 				arrow_slot_mark_consumed(slot);
 				InstrCountFiltered1(node, nrows);
 				ResetExprContext(econtext);
@@ -1096,7 +1096,7 @@ arrow_scan_exec_quals(ArrowScanQualState *aqstate, ScanState *ss, ArrowScanFetch
 				should_check_segmentby_qual(direction, slot) &&
 				!bloom_keys_match(&aqstate->bloomkeys, econtext, slot))
 			{
-				const uint16 nrows = arrow_slot_total_row_count(slot);
+				const uint32 nrows = arrow_slot_total_row_count(slot);
 				arrow_slot_mark_consumed(slot);
 				InstrCountFiltered1(node, nrows);
 				InstrCountTuples2(node, 1);
@@ -1105,11 +1105,11 @@ arrow_scan_exec_quals(ArrowScanQualState *aqstate, ScanState *ss, ArrowScanFetch
 				continue;
 			}
 
-			const uint16 nfiltered = ExecVectorQual(&aqstate->vqstate, econtext);
+			const uint32 nfiltered = ExecVectorQual(&aqstate->vqstate, econtext);
 
 			if (nfiltered > 0)
 			{
-				const uint16 total_nrows = arrow_slot_total_row_count(slot);
+				const uint32 total_nrows = arrow_slot_total_row_count(slot);
 
 				/* Skip ahead with the amount filtered */
 				if (direction == ForwardScanDirection)
