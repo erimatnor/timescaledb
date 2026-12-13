@@ -41,12 +41,8 @@ FUNCTION_NAME(gorilla_decompress_all, ELEMENT_TYPE)(CompressedGorillaData *goril
 	CheckCompressedData(n_total >= n_notnull);
 
 	/* Unpack the basic compressed data parts. */
-	const Simple8bRleBitmap tag0s = simple8brle_bitmap_prefixsums(gorilla_data->tag0s);
-	const Simple8bRleBitmap tag1s = simple8brle_bitmap_prefixsums(gorilla_data->tag1s);
-
-	BitArray leading_zeros_bitarray = gorilla_data->leading_zeros;
-	BitArrayIterator leading_zeros_iterator;
-	bit_array_iterator_init(&leading_zeros_iterator, &leading_zeros_bitarray);
+	const Simple8bRleBitmap tag0s = simple8brle_bitmap_words(gorilla_data->tag0s);
+	const Simple8bRleBitmap tag1s = simple8brle_bitmap_words(gorilla_data->tag1s);
 
 	uint32 num_leading_zeros_padded;
 	const uint8 *all_leading_zeros =
@@ -55,10 +51,6 @@ FUNCTION_NAME(gorilla_decompress_all, ELEMENT_TYPE)(CompressedGorillaData *goril
 	uint32 num_bit_widths;
 	const uint8 *bit_widths =
 		simple8brle_decompress_all_uint8(gorilla_data->num_bits_used_per_xor, &num_bit_widths);
-
-	BitArray xors_bitarray = gorilla_data->xors;
-	BitArrayIterator xors_iterator;
-	bit_array_iterator_init(&xors_iterator, &xors_bitarray);
 
 	/*
 	 * Now decompress the non-null data.
@@ -75,7 +67,7 @@ FUNCTION_NAME(gorilla_decompress_all, ELEMENT_TYPE)(CompressedGorillaData *goril
 	 * 1b) Sanity check: the first tag1 must be 1, so that we initialize the bit
 	 * widths.
 	 */
-	CheckCompressedData(simple8brle_bitmap_prefix_sum(&tag1s, 0) == 1);
+	CheckCompressedData(simple8brle_bitmap_word_bit(&tag1s, 0) == 1);
 
 	/*
 	 * 1c) Sanity check: can't have more different elements than notnull elements.
@@ -84,27 +76,123 @@ FUNCTION_NAME(gorilla_decompress_all, ELEMENT_TYPE)(CompressedGorillaData *goril
 	CheckCompressedData(n_different <= n_notnull);
 
 	/*
-	 * 1d) Unpack.
-	 *
-	 * Note that the bit widths change often, so there's no sense in
-	 * having a fast path for stretches of tag1 == 0.
+	 * 1d) Prepare the per-width parts of the decoding: the mask that cuts the
+	 * xor out of the bit stream and the shift that puts it back in place.
+	 * The bit widths change much less often than the values, so this takes
+	 * work out of the loop below. The mask covers both 0 and 64 bits without
+	 * a branch.
 	 */
-	ELEMENT_TYPE prev = 0;
-	for (uint16 i = 0; i < n_different; i++)
+	uint64 *restrict xor_masks = palloc(sizeof(uint64) * Max(num_bit_widths, 1));
+	uint8 *restrict xor_shifts = palloc(Max(num_bit_widths, 1));
+	uint8 max_bit_width = 0;
+	for (uint32 i = 0; i < num_bit_widths; i++)
 	{
-		const uint8 current_xor_bits = bit_widths[simple8brle_bitmap_prefix_sum(&tag1s, i) - 1];
-		const uint8 current_leading_zeros =
-			all_leading_zeros[simple8brle_bitmap_prefix_sum(&tag1s, i) - 1];
+		const uint8 width = bit_widths[i];
+		max_bit_width = Max(max_bit_width, width);
+		xor_masks[i] = ~(~0ULL << (width & 63)) | -(uint64) ((width >> 6) & 1);
 
 		/*
 		 * Truncate the shift here not to cause UB on the corrupt data.
 		 */
-		const uint8 shift = (64 - (current_xor_bits + current_leading_zeros)) & 63;
-
-		const uint64 current_xor = bit_array_iter_next(&xors_iterator, current_xor_bits);
-		prev ^= current_xor << shift;
-		decompressed_values[i] = prev;
+		xor_shifts[i] = (64 - (width + all_leading_zeros[i])) & 63;
 	}
+	CheckCompressedData(max_bit_width <= 64);
+
+	/*
+	 * 1e) Copy the xors with a zero word of padding, so that we can always
+	 * read the word after the one an xor starts in.
+	 */
+	const uint32 num_xor_words = gorilla_data->xors.buckets.num_elements;
+	uint64 *restrict xor_words = palloc(sizeof(uint64) * (num_xor_words + 1));
+	if (num_xor_words > 0)
+	{
+		memcpy(xor_words, gorilla_data->xors.buckets.data, sizeof(uint64) * num_xor_words);
+	}
+	xor_words[num_xor_words] = 0;
+
+	/*
+	 * 1f) Unpack.
+	 *
+	 * The xors are packed back to back, least significant bit first, so an
+	 * xor starts where the previous one ended and can straddle two words.
+	 * Rather than stepping a bit array iterator, which branches whenever it
+	 * crosses into the next word, track the bit offset and always combine
+	 * the two words it touches.
+	 *
+	 * Each element with tag1 = 1 starts a run of elements that share its bit
+	 * width, so we decode run by run with the width, mask and shift in
+	 * registers. Within a run, the only dependencies between iterations are
+	 * the bit offset and the running xor, a single operation each, so the
+	 * CPU can overlap the loads and shifts of successive elements.
+	 */
+	const uint64 *tag1_words = tag1s.data;
+	const uint32 num_tag1_words = (n_different + 63) / 64;
+	int32 width_index = -1;
+	uint32 bit_offset = 0;
+	ELEMENT_TYPE prev = 0;
+	uint32 i = 0;
+	while (i < n_different)
+	{
+		/*
+		 * Find the next tag1 = 1, which ends the run. The bits past the end of
+		 * the bitmap are zero.
+		 */
+		uint32 run_end = n_different;
+		uint32 next = i + 1;
+		uint32 next_word = next / 64;
+		if (next_word < num_tag1_words)
+		{
+			uint64 bits = tag1_words[next_word] >> (next % 64);
+			if (bits == 0)
+			{
+				for (next_word++; next_word < num_tag1_words; next_word++)
+				{
+					bits = tag1_words[next_word];
+					if (bits != 0)
+					{
+						break;
+					}
+				}
+				next = next_word * 64;
+			}
+			if (bits != 0)
+			{
+				run_end = Min(next + pg_rightmost_one_pos64(bits), n_different);
+			}
+		}
+
+		width_index++;
+		const uint64 mask = xor_masks[width_index];
+		const uint8 shift = xor_shifts[width_index];
+		const uint8 width = bit_widths[width_index];
+
+		/*
+		 * The run must fit into the xors, so that we can read the words
+		 * without bounds checks. The padding word covers the read past the
+		 * last one.
+		 */
+		CheckCompressedData(bit_offset + (uint64) width * (run_end - i) <=
+							(uint64) num_xor_words * 64);
+
+		for (; i < run_end; i++)
+		{
+			const uint32 word = bit_offset / 64;
+			const uint32 bit = bit_offset % 64;
+
+			/*
+			 * The high word is shifted in two steps, so that it drops out when
+			 * the xor starts on a word boundary.
+			 */
+			const uint64 lo = xor_words[word] >> bit;
+			const uint64 hi = (xor_words[word + 1] << 1) << (63 - bit);
+			bit_offset += width;
+
+			prev ^= ((lo | hi) & mask) << shift;
+			decompressed_values[i] = prev;
+		}
+	}
+
+	Assert(bit_offset <= num_xor_words * 64);
 
 	/*
 	 * 2) Fill out the stretches of repeated elements, encoded with tag0 = 0.
@@ -119,14 +207,23 @@ FUNCTION_NAME(gorilla_decompress_all, ELEMENT_TYPE)(CompressedGorillaData *goril
 	 * 2b) Sanity check: tag0s[0] == 1 -- the first element of the sequence is
 	 * always "different from the previous one".
 	 */
-	CheckCompressedData(simple8brle_bitmap_prefix_sum(&tag0s, 0) == 1);
+	CheckCompressedData(simple8brle_bitmap_word_bit(&tag0s, 0) == 1);
 
 	/*
-	 * 2b) Fill the repeated elements.
+	 * 2c) Fill the repeated elements, unless all of them are different. Going
+	 * backwards, the source index only ever moves left of the destination,
+	 * so we never read an element that has been overwritten.
 	 */
-	for (int i = n_notnull - 1; i >= 0; i--)
+	if (n_different != n_notnull)
 	{
-		decompressed_values[i] = decompressed_values[simple8brle_bitmap_prefix_sum(&tag0s, i) - 1];
+		const uint64 *tag0_words = tag0s.data;
+		int32 current_different = n_different - 1;
+		for (int i = n_notnull - 1; i >= 0; i--)
+		{
+			Assert(current_different >= 0 && current_different <= i);
+			decompressed_values[i] = decompressed_values[current_different];
+			current_different -= (tag0_words[i / 64] >> (i % 64)) & 1;
+		}
 	}
 
 	uint64 *restrict validity_bitmap = NULL;

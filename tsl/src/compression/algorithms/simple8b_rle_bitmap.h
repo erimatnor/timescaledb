@@ -10,11 +10,13 @@
  * elements are only 0 and 1. It also counts the number of ones.
  */
 
+#include <port/pg_bitutils.h>
+
 #include "simple8b_rle.h"
 
 typedef struct Simple8bRleBitmap
 {
-	/* Either the bools or prefix sums, depending on the decompression method. */
+	/* Either the bools or packed bits, depending on the decompression method. */
 	const void *data;
 
 	uint16 num_elements;
@@ -31,28 +33,50 @@ simple8brle_bitmap_get_at(const Simple8bRleBitmap *bitmap, uint16 i)
 }
 
 pg_attribute_always_inline static uint16
-simple8brle_bitmap_prefix_sum(const Simple8bRleBitmap *bitmap, uint16 i)
-{
-	Assert(i < ((bitmap->num_elements + 63) / 64 + 1) * 64);
-	return ((const uint16 *) bitmap->data)[i];
-}
-
-pg_attribute_always_inline static uint16
 simple8brle_bitmap_num_ones(const Simple8bRleBitmap *bitmap)
 {
 	return bitmap->num_ones;
 }
 
 /*
- * Calculate prefix sum of bits instead of bitmap itself, because it's more
- * useful for gorilla decompression. Can be unused by other users of this
- * header.
+ * Test a bit of a bitmap unpacked by simple8brle_bitmap_words().
+ */
+pg_attribute_always_inline static uint64
+simple8brle_bitmap_word_bit(const Simple8bRleBitmap *bitmap, uint32 i)
+{
+	Assert(i < ((bitmap->num_elements + 63) / 64 + 1) * 64);
+	return (((const uint64 *) bitmap->data)[i / 64] >> (i % 64)) & 1;
+}
+
+/*
+ * Set the bits [start, start + n) of a packed bitmap.
+ */
+pg_attribute_always_inline static void
+simple8brle_bitmap_set_bits(uint64 *restrict words, uint32 start, uint32 n)
+{
+	while (n > 0)
+	{
+		const uint32 bit = start % 64;
+		const uint32 take = Min(n, 64 - bit);
+		const uint64 mask = (take == 64) ? ~0ULL : (((1ULL << take) - 1) << bit);
+
+		words[start / 64] |= mask;
+		start += take;
+		n -= take;
+	}
+}
+
+/*
+ * Unpack the bitmap into 64-bit words, least significant bit first. This
+ * costs a few operations per block rather than per element, and the consumers
+ * that only walk the bitmap sequentially can track the prefix sums
+ * themselves. The result has one zero word of padding on the right.
  */
 pg_attribute_unused() static Simple8bRleBitmap
-	simple8brle_bitmap_prefixsums(Simple8bRleSerialized *compressed);
+	simple8brle_bitmap_words(Simple8bRleSerialized *compressed);
 
 static Simple8bRleBitmap
-simple8brle_bitmap_prefixsums(Simple8bRleSerialized *compressed)
+simple8brle_bitmap_words(Simple8bRleSerialized *compressed)
 {
 	CheckCompressedData(compressed->num_elements <= GLOBAL_MAX_ROWS_PER_COMPRESSION);
 	CheckCompressedData(compressed->num_blocks <= GLOBAL_MAX_ROWS_PER_COMPRESSION);
@@ -62,15 +86,10 @@ simple8brle_bitmap_prefixsums(Simple8bRleSerialized *compressed)
 	const uint32 num_selector_slots = SIMPLE8B_NUM_SELECTORS_FOR_NBLOCKS(compressed->num_blocks);
 	const uint64 *compressed_data = compressed->slots + num_selector_slots;
 
-	/*
-	 * Pad to next multiple of 64 bytes on the right, so that we can simplify the
-	 * decompression loop and the get() function. Note that for get() we need at
-	 * least one byte of padding, hence the next multiple.
-	 */
-	const uint32 num_elements_padded = ((num_elements + 63) / 64 + 1) * 64;
+	const uint32 num_words = (num_elements + 63) / 64 + 1;
 	const uint32 num_blocks = compressed->num_blocks;
 
-	uint16 *restrict prefix_sums = palloc(sizeof(uint16) * num_elements_padded);
+	uint64 *restrict words = palloc0(sizeof(uint64) * num_words);
 
 	uint32 num_ones = 0;
 	uint32 decompressed_index = 0;
@@ -88,51 +107,26 @@ simple8brle_bitmap_prefixsums(Simple8bRleSerialized *compressed)
 
 		if (simple8brle_selector_is_rle(selector_value))
 		{
-			/*
-			 * RLE block.
-			 */
 			const uint32 n_block_values = simple8brle_rledata_repeatcount(block_data);
 			CheckCompressedData(n_block_values <= GLOBAL_MAX_ROWS_PER_COMPRESSION);
-
-			/*
-			 * We might get an incorrect value from the corrupt data. Explicitly
-			 * truncate it to 0/1 in case the bool is not a standard bool type
-			 * which would have done it for us.
-			 */
-			const bool repeated_value = simple8brle_rledata_value(block_data) & 1;
-
 			CheckCompressedData(decompressed_index + n_block_values <= num_elements);
 
-			if (repeated_value)
+			/* Corrupt data might have a value other than 0 or 1. */
+			if (simple8brle_rledata_value(block_data) & 1)
 			{
-				for (uint32 i = 0; i < n_block_values; i++)
-				{
-					prefix_sums[decompressed_index + i] = num_ones + i + 1;
-				}
-
+				simple8brle_bitmap_set_bits(words, decompressed_index, n_block_values);
 				num_ones += n_block_values;
-			}
-			else
-			{
-				for (uint32 i = 0; i < n_block_values; i++)
-				{
-					prefix_sums[decompressed_index + i] = num_ones;
-				}
 			}
 
 			decompressed_index += n_block_values;
-			Assert(decompressed_index <= num_elements);
 		}
 		else
 		{
 			/*
-			 * Bit-packed block. Since this is a bitmap, this block has 64 bits
-			 * packed. The last block might contain less than maximal possible
-			 * number of elements, but we have 64 bytes of padding on the right
-			 * so we don't care.
+			 * Bit-packed block of 64 elements. The last block might contain
+			 * fewer, so zero out the unused bits.
 			 */
 			CheckCompressedData(selector_value == 1);
-
 			Assert(SIMPLE8B_BIT_LENGTH[selector_value] == 1);
 			Assert(SIMPLE8B_NUM_ELEMENTS[selector_value] == 64);
 
@@ -143,37 +137,27 @@ simple8brle_bitmap_prefixsums(Simple8bRleSerialized *compressed)
 			 */
 			CheckCompressedData(decompressed_index < num_elements);
 
-			/* Have to zero out the unused bits, so that the popcnt works properly. */
-			const int elements_this_block = Min(64, num_elements - decompressed_index);
-			Assert(elements_this_block <= 64);
-			Assert(elements_this_block > 0);
+			const uint32 elements_this_block = Min(64, num_elements - decompressed_index);
 			block_data &= (~0ULL) >> (64 - elements_this_block);
 
 			/*
-			 * The number of block elements should fit within padding. Previous
-			 * blocks might have had incorrect lengths, so this is not an
-			 * assertion.
+			 * The block is not aligned to a word when it follows an RLE
+			 * block, so it can straddle two words. The padding word covers
+			 * the second one.
 			 */
-			CheckCompressedData(decompressed_index + 64 < num_elements_padded);
+			const uint32 word = decompressed_index / 64;
+			const uint32 bit = decompressed_index % 64;
+			Assert(word + 1 < num_words);
+			words[word] |= block_data << bit;
+			if (bit != 0)
+			{
+				words[word + 1] |= block_data >> (64 - bit);
+			}
 
 #ifdef HAVE__BUILTIN_POPCOUNT
-			for (uint16 i = 0; i < 64; i++)
-			{
-				const uint16 word_prefix_sum =
-					__builtin_popcountll(block_data & ((~0ULL) >> (63 - i)));
-				prefix_sums[decompressed_index + i] = num_ones + word_prefix_sum;
-			}
 			num_ones += __builtin_popcountll(block_data);
 #else
-			/*
-			 * Unfortunately, we have to have this fallback for Windows.
-			 */
-			for (uint16 i = 0; i < 64; i++)
-			{
-				const bool this_bit = (block_data >> i) & 1;
-				num_ones += this_bit;
-				prefix_sums[decompressed_index + i] = num_ones;
-			}
+			num_ones += pg_popcount64(block_data);
 #endif
 			decompressed_index += 64;
 		}
@@ -184,12 +168,6 @@ simple8brle_bitmap_prefixsums(Simple8bRleSerialized *compressed)
 	 * we shouldn't have unpacked less.
 	 */
 	CheckCompressedData(decompressed_index >= num_elements);
-	Assert(decompressed_index <= num_elements_padded);
-
-	/*
-	 * Might happen if we have stray ones in the higher unused bits of the last
-	 * block.
-	 */
 	CheckCompressedData(num_ones <= num_elements);
 
 	/*
@@ -199,7 +177,7 @@ simple8brle_bitmap_prefixsums(Simple8bRleSerialized *compressed)
 	CheckCompressedData(((uint16) num_ones) == num_ones);
 
 	Simple8bRleBitmap result = {
-		.data = prefix_sums,
+		.data = words,
 		.num_elements = num_elements,
 		.num_ones = num_ones,
 	};
