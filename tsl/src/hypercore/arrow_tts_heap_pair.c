@@ -490,6 +490,17 @@ heap_pair_copy_segment(ArrowTupleTableSlot *dst, ArrowTupleTableSlot *src)
 	ExecCopySlot(dst_cslot, src_cslot);
 }
 
+/*
+ * The compressed tuple is visible as a whole, so all its rows are. Deleted
+ * rows are deleted from the non-compressed relation after decompressing the
+ * segment.
+ */
+static const uint64 *
+heap_pair_visible_rows(ArrowTupleTableSlot *aslot)
+{
+	return NULL;
+}
+
 const ArrowSlotStorageOps ArrowSlotHeapPairStorage = {
 	.init = heap_pair_init,
 	.release = heap_pair_release,
@@ -503,4 +514,5 @@ const ArrowSlotStorageOps ArrowSlotHeapPairStorage = {
 	.copy_visibility = heap_pair_copy_visibility,
 	.materialize = heap_pair_materialize,
 	.copy_segment = heap_pair_copy_segment,
+	.visible_rows = heap_pair_visible_rows,
 };

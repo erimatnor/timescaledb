@@ -46,7 +46,6 @@ vector_qual_state_reset(ArrowVectorQualState *avqstate)
 	VectorQualState *vqstate = &avqstate->base;
 
 	MemoryContextReset(vqstate->per_vector_mcxt);
-	vqstate->vector_qual_result = NULL;
 	/*
 	 * The slot can be empty, e.g., when ending a scan that never returned a
 	 * tuple (such as for EXPLAIN without ANALYZE) or that is exhausted.
@@ -54,6 +53,12 @@ vector_qual_state_reset(ArrowVectorQualState *avqstate)
 	vqstate->num_results =
 		TupIsNull(avqstate->slot) ? 0 : arrow_slot_total_row_count(avqstate->slot);
 	arrow_slot_set_qual_result(avqstate->slot, NULL);
+
+	/*
+	 * Without filtering, the result is the rows that are visible. The
+	 * bitmap belongs to the slot and is only read.
+	 */
+	vqstate->vector_qual_result = (uint64 *) arrow_slot_get_qual_result(avqstate->slot);
 }
 
 /*
@@ -112,6 +117,8 @@ ExecVectorQual(ArrowVectorQualState *avqstate, ExprContext *econtext)
 	if ((direction == ForwardScanDirection && arrow_slot_is_first(slot)) ||
 		(direction == BackwardScanDirection && arrow_slot_is_last(slot)))
 	{
+		BatchQualSummary vector_qual_summary;
+
 		/*
 		 * If the segment's min/max metadata proves that all rows pass the
 		 * quals (or none do), skip computing the vector filter (and the
@@ -120,14 +127,34 @@ ExecVectorQual(ArrowVectorQualState *avqstate, ExprContext *econtext)
 		if (arrow_slot_is_compressed(slot) &&
 			vector_quals_satisfied_by_metadata(vqstate->vectorized_quals_constified, slot))
 		{
-			vector_qual_state_reset(avqstate);
-			return 0;
+			vector_qual_summary = AllRowsPass;
 		}
+		else if (vqstate->vectorized_quals_constified != NIL)
+		{
+			const uint64 *visible_rows;
 
-		vector_qual_state_reset(avqstate);
-		BatchQualSummary vector_qual_summary = vqstate->vectorized_quals_constified != NIL ?
-												   vector_qual_compute(vqstate) :
-												   AllRowsPass;
+			vector_qual_state_reset(avqstate);
+			vector_qual_summary = vector_qual_compute(vqstate);
+			visible_rows = arrow_slot_visible_rows(slot);
+
+			/* Rows that are not visible do not pass */
+			if (visible_rows != NULL && vector_qual_summary != NoRowsPass)
+			{
+				const size_t num_words = (vqstate->num_results + 63) / 64;
+
+				for (size_t i = 0; i < num_words; i++)
+				{
+					vqstate->vector_qual_result[i] &= visible_rows[i];
+				}
+
+				vector_qual_summary =
+					get_vector_qual_summary(vqstate->vector_qual_result, vqstate->num_results);
+			}
+		}
+		else
+		{
+			vector_qual_summary = AllRowsPass;
+		}
 
 		switch (vector_qual_summary)
 		{
@@ -135,20 +162,20 @@ ExecVectorQual(ArrowVectorQualState *avqstate, ExprContext *econtext)
 				return arrow_slot_total_row_count(slot);
 			case AllRowsPass:
 				/*
-				 * If all rows pass, no need to test the vector qual for each row. This
-				 * is a common case for time range conditions.
+				 * If all rows pass, no need to test the vector qual for each
+				 * row. This is a common case for time range conditions. The
+				 * reset leaves only the visibility of the rows to check.
 				 */
 				vector_qual_state_reset(avqstate);
-				return 0;
+				break;
 			case SomeRowsPass:
+				arrow_slot_set_qual_result(slot, vqstate->vector_qual_result);
 				break;
 		}
-
-		arrow_slot_set_qual_result(slot, vqstate->vector_qual_result);
 	}
 
-	/* Fast path when all rows have passed (i.e., no rows filtered). No need
-	 * to check qual result and it should be NULL. */
+	/* Fast path when all rows have passed (i.e., no rows filtered) and all
+	 * rows are visible. No need to check the qual result. */
 	if (vqstate->vector_qual_result == NULL)
 	{
 		return 0;

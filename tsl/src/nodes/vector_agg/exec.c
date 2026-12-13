@@ -1796,9 +1796,19 @@ arrow_evaluate_postgres_quals(TupleTableSlot *slot, List *quals, struct expr_cac
 		const int bitmap_bytes = num_words * sizeof(*combined_qual_result);
 		if (combined_qual_result == NULL)
 		{
+			const uint64 *visible_rows = arrow_slot_visible_rows(slot);
+
+			/* Rows that are not visible never pass */
 			combined_qual_result =
 				MemoryContextAlloc(arrow_slot_per_segment_memory_context(slot), bitmap_bytes);
-			memset(combined_qual_result, 0xFF, bitmap_bytes);
+			if (visible_rows != NULL)
+			{
+				memcpy(combined_qual_result, visible_rows, bitmap_bytes);
+			}
+			else
+			{
+				memset(combined_qual_result, 0xFF, bitmap_bytes);
+			}
 		}
 
 		/*

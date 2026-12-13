@@ -100,6 +100,17 @@ typedef struct ArrowSlotStorageOps
 
 	/* Make dst hold the segment that src holds */
 	void (*copy_segment)(ArrowTupleTableSlot *dst, ArrowTupleTableSlot *src);
+
+	/*
+	 * Bitmap of the rows of the segment that are visible, one bit per row
+	 * as in an Arrow validity bitmap, or NULL if all rows are. The bitmap
+	 * must stay valid while the slot holds the segment.
+	 *
+	 * The slot starts the segment's qual result from the bitmap, so
+	 * vectorized filters and aggregation leave hidden rows out. A scan that
+	 * steps through the rows one at a time must skip them itself.
+	 */
+	const uint64 *(*visible_rows)(ArrowTupleTableSlot *aslot);
 } ArrowSlotStorageOps;
 /*
  * Reader of a column of the slot's compressed tuple. A reader of a
@@ -162,9 +173,13 @@ typedef struct ArrowTupleTableSlot
 	 * processed in the slot. */
 	MemoryContext per_segment_mcxt;
 
-	const uint64 *arrow_qual_result; /* Bitmap with result of qual
-									  * filtering over arrow_array. NULL if
-									  * no filtering has been applied. */
+	/*
+	 * Bitmap with the result of qual filtering over the segment's rows, or
+	 * NULL if no row is filtered. Rows that are not visible (visible_rows)
+	 * never pass, so the result starts as the visibility bitmap.
+	 */
+	const uint64 *arrow_qual_result;
+	const uint64 *visible_rows; /* From the storage backend, or NULL */
 
 	/*
 	 * Per-column values for vector aggs, allocated lazily on first use and
@@ -429,13 +444,32 @@ arrow_slot_is_last(const TupleTableSlot *slot)
 	return aslot->tuple_index == InvalidTupleIndex || aslot->tuple_index == aslot->total_row_count;
 }
 
+/*
+ * Set the result of qual filtering over the slot's segment. The result must
+ * not pass rows that are not visible: start from arrow_slot_get_qual_result()
+ * or AND arrow_slot_visible_rows() into it. Setting NULL resets the result to
+ * the visible rows.
+ */
 static inline void
 arrow_slot_set_qual_result(TupleTableSlot *slot, const uint64 *qual_result)
 {
 	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
 
 	Assert(TTS_IS_ARROWTUPLE(slot));
-	aslot->arrow_qual_result = qual_result;
+	aslot->arrow_qual_result = qual_result != NULL ? qual_result : aslot->visible_rows;
+}
+
+/*
+ * Bitmap of the visible rows of the slot's segment, or NULL if all rows are
+ * visible.
+ */
+static inline const uint64 *
+arrow_slot_visible_rows(const TupleTableSlot *slot)
+{
+	const ArrowTupleTableSlot *aslot = (const ArrowTupleTableSlot *) slot;
+
+	Assert(TTS_IS_ARROWTUPLE(slot));
+	return aslot->visible_rows;
 }
 
 static inline const uint64 *

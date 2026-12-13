@@ -80,6 +80,7 @@ tts_arrow_init(TupleTableSlot *slot)
 	aslot->referenced_attoffs = NULL;
 	aslot->num_referenced_attoffs = 0;
 	aslot->arrow_qual_result = NULL;
+	aslot->visible_rows = NULL;
 	aslot->hcinfo = NULL;
 
 	/*
@@ -183,6 +184,7 @@ tts_arrow_clear(TupleTableSlot *slot)
 	aslot->valid_attrs_set = false;
 	arrow_slot_release_cache_entry(aslot);
 	aslot->arrow_qual_result = NULL;
+	aslot->visible_rows = NULL;
 	if (aslot->per_segment_mcxt != NULL)
 	{
 		MemoryContextReset(aslot->per_segment_mcxt);
@@ -244,6 +246,7 @@ arrow_slot_store_noncompressed(TupleTableSlot *slot)
 	 * left over from a previously stored compressed batch.
 	 */
 	aslot->arrow_qual_result = NULL;
+	aslot->visible_rows = NULL;
 
 	/* Total row count is always 1 for a regular (non-compressed) tuple */
 	aslot->total_row_count = 1;
@@ -279,14 +282,9 @@ arrow_slot_store_segment(TupleTableSlot *slot, uint64 segment_key, BlockNumber t
 	Assert(tuple_index != InvalidTupleIndex);
 	Assert(nrows > 0 && nrows <= UINT16_MAX);
 
-	/*
-	 * The filter result belongs to the segment, so a new segment starts
-	 * without one, also when no vectorized filters set it.
-	 */
 	if (!same_segment)
 	{
 		clear_arrow_parent(slot);
-		aslot->arrow_qual_result = NULL;
 	}
 
 	/* Stored a compressed tuple so clear the non-compressed slot */
@@ -300,6 +298,17 @@ arrow_slot_store_segment(TupleTableSlot *slot, uint64 segment_key, BlockNumber t
 	aslot->tid_block = tid_block;
 	aslot->tid_row_bits = tid_row_bits;
 	aslot->total_row_count = nrows;
+
+	/*
+	 * The filter result belongs to the segment, so a new segment starts
+	 * without one, also when no vectorized filters set it. Rows that are
+	 * not visible are filtered from the start.
+	 */
+	if (!same_segment)
+	{
+		aslot->visible_rows = aslot->storage_ops->visible_rows(aslot);
+		aslot->arrow_qual_result = aslot->visible_rows;
+	}
 
 	/* MaxTupleIndex typically used for backwards scans, so store the index
 	 * pointing to the last value */
@@ -717,6 +726,7 @@ tts_arrow_copyslot(TupleTableSlot *dstslot, TupleTableSlot *srcslot)
 		adstslot->tid_block = asrcslot->tid_block;
 		adstslot->tid_row_bits = asrcslot->tid_row_bits;
 		adstslot->total_row_count = asrcslot->total_row_count;
+		adstslot->visible_rows = adstslot->storage_ops->visible_rows(adstslot);
 		adstslot->tuple_index = asrcslot->tuple_index;
 		ItemPointerCopy(&srcslot->tts_tid, &dstslot->tts_tid);
 	}
