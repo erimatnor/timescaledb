@@ -225,3 +225,26 @@ RESET max_parallel_workers_per_gather;
 SELECT sensor, count(*), sum(value) FROM part GROUP BY sensor ORDER BY sensor;
 SELECT count(*) FROM part WHERE sensor = 'sensor 2' AND time < '2024-01-01 12:00';
 DROP TABLE part;
+
+-- Large values are toasted in a heap relation when on row pages, and are
+-- part of the column chunks when in stripes
+CREATE TABLE notes(time timestamptz, device int, note text);
+INSERT INTO notes
+SELECT '2025-01-01'::timestamptz + i * interval '1 s', i % 4,
+       CASE WHEN i % 1000 = 0 THEN repeat(md5(i::text), 2000) ELSE 'x' END
+FROM generate_series(1, 20000) i;
+ALTER TABLE notes SET ACCESS METHOD hyperstripe;
+SELECT a.amname FROM pg_class c JOIN pg_class t ON t.oid = c.reltoastrelid
+JOIN pg_am a ON a.oid = t.relam WHERE c.relname = 'notes';
+INSERT INTO notes
+SELECT '2026-01-01'::timestamptz + i * interval '1 s', 9, string_agg(md5(i::text || g::text), '')
+FROM generate_series(1, 5) i, generate_series(1, 500) g GROUP BY i;
+SELECT pg_relation_size(reltoastrelid) > 0 AS toasted FROM pg_class WHERE relname = 'notes';
+UPDATE notes SET note = note || 'y' WHERE device = 9 AND time < '2026-01-01 00:00:03';
+DELETE FROM notes WHERE device = 9 AND time > '2026-01-01 00:00:04';
+VACUUM (FREEZE) notes;
+SELECT device, count(*), sum(length(note)), count(DISTINCT md5(note))
+FROM notes GROUP BY device ORDER BY device;
+ALTER TABLE notes SET ACCESS METHOD heap;
+SELECT device, count(*), sum(length(note)) FROM notes GROUP BY device ORDER BY device;
+DROP TABLE notes;

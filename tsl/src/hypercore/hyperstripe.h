@@ -12,9 +12,9 @@
  *
  * Page kinds of the main fork:
  *
- * - The metapage (block 0) holds the format version, the row id allocator
- *   and the head and tail of the stripe directory.
- * - Directory pages hold one entry per stripe.
+ * - The metapage (block 0) holds the format version, the row id allocator,
+ *   the compression settings and the map of the directory pages.
+ * - Directory pages hold one entry per stripe, in row id order.
  * - Columnar pages hold the bytes of the stripes.
  * - Row pages are unmodified heap pages, written and read by heapam's page
  *   code.
@@ -25,12 +25,24 @@
  * and the free space map never offers them for an insert. A trailer at the
  * end of the special area tells the page kinds apart.
  *
- * A stripe is a run of contiguous columnar pages written by one transaction.
- * Its bytes form one stream over the payloads of its pages: the column
- * chunks of all segments, column by column, then the footer. The footer
- * describes the stripe's compressed schema, its segments, where each column
- * chunk is, and a metadata tuple per segment with its segmentby values and
- * min/max and bloom metadata.
+ * A stripe is written by one transaction. Its bytes form one stream over the
+ * payloads of its pages: the column chunks of all segments, column by
+ * column, then the footer. The pages are written as few runs of contiguous
+ * blocks as possible, usually one, and are also chained: each page has the
+ * next block of the stripe and the number of pages left in its run, so that
+ * readers can prefetch.
+ *
+ * Stripes describe themselves. The footer has the stripe's kind, the
+ * settings it was written with, its runs, its compressed schema, its
+ * segments, the boundaries of its segmentby groups, where each column chunk
+ * is, a metadata tuple per segment with its segmentby values and min/max and
+ * bloom metadata, and a metadata tuple with the min/max of the whole stripe.
+ * The directory entry adds a summary of the leading orderby column for
+ * skipping stripes without reading their footers.
+ *
+ * Changes to the metapage and the directory pages are made by functions
+ * that only use their arguments and touch few pages, so that they can serve
+ * as the redo of their own WAL records.
  *
  * Compressed rows have virtual TIDs. Every row has a row id, and every
  * segment starts on a row id that is a multiple of 256, so a virtual block
@@ -71,6 +83,8 @@ typedef struct HyperstripePageTrailer
 	uint32 stripe_id; /* Stripe of a columnar page, otherwise 0 */
 	uint32 seqno;	  /* Page number within the stripe */
 	uint32 used;	  /* Payload bytes used */
+	BlockNumber next; /* Next page of the stripe, or InvalidBlockNumber */
+	uint32 run_left;  /* Pages after this one in its run of contiguous blocks */
 } HyperstripePageTrailer;
 
 #define HS_PAYLOAD_SIZE (HS_SPECIAL_SIZE - sizeof(HyperstripePageTrailer))
@@ -115,13 +129,22 @@ hs_tid_set_rowid(ItemPointerData *tid, uint64 rowid)
 /*
  * Metapage contents.
  */
+/*
+ * Feature flags of a relation, for format changes that do not need a new
+ * version. A reader refuses a relation with an incompatible feature it does
+ * not know, and ignores compatible features it does not know.
+ */
+#define HS_FEATURES_INCOMPAT_KNOWN 0
+#define HS_FEATURES_COMPAT_KNOWN 0
+
 typedef struct HyperstripeMeta
 {
 	uint32 version;
+	uint32 features_incompat;
+	uint32 features_compat;
 	uint32 nstripes;	   /* Stripes in the directory */
 	uint32 next_stripe_id; /* Id of the next stripe */
-	BlockNumber dir_head;  /* First directory page, or InvalidBlockNumber */
-	BlockNumber dir_tail;  /* Last directory page, or InvalidBlockNumber */
+	uint32 ndirpages;	   /* Directory pages in the map */
 	uint64 next_rowid;	   /* Row id of the next segment */
 	/* Totals over the stripes in the directory, for planning */
 	uint64 nsegments;
@@ -150,6 +173,22 @@ typedef struct HyperstripeSettingsHeader
 } HyperstripeSettingsHeader;
 
 #define HS_SETTINGS_OFFSET MAXALIGN(sizeof(HyperstripeMeta))
+#define HS_SETTINGS_MAX_SIZE 1024
+
+/*
+ * The map of the directory pages, after the settings: the block of each
+ * directory page and the row id of its first entry, in row id order. A
+ * lookup by row id reads the metapage and one directory page.
+ */
+typedef struct HyperstripeDirMapEntry
+{
+	BlockNumber blkno;
+	uint32 pad;
+	uint64 first_rowid;
+} HyperstripeDirMapEntry;
+
+#define HS_DIRMAP_OFFSET (HS_SETTINGS_OFFSET + HS_SETTINGS_MAX_SIZE)
+#define HS_DIRMAP_MAX ((HS_PAYLOAD_SIZE - HS_DIRMAP_OFFSET) / sizeof(HyperstripeDirMapEntry))
 
 /* Settings in memory */
 typedef struct HyperstripeSettings
@@ -171,29 +210,53 @@ typedef struct HyperstripeTotals
 	BlockNumber stripe_pages; /* Pages that are not row pages, metapage included */
 } HyperstripeTotals;
 
+/* Stripe kinds */
+#define HS_STRIPE_COLUMNAR 1
+
+/* Flags of a directory entry */
+#define HS_DIRENT_SUMMARY 0x01 /* summary_min and summary_max are set */
+#define HS_DIRENT_DEAD 0x02	   /* Written by a transaction that aborted */
+
+/* A run of contiguous blocks of a stripe */
+typedef struct HyperstripeRun
+{
+	BlockNumber start;
+	uint32 npages;
+} HyperstripeRun;
+
 /*
  * Directory entry of a stripe. The stripe's rows have the row ids
  * [first_rowid, end_rowid), with gaps where segments are aligned.
+ *
+ * The summary is the min and max of the leading orderby column over the
+ * stripe, as int64, for integer, date and timestamp columns.
  */
 typedef struct HyperstripeDirEntry
 {
 	uint32 stripe_id;
-	uint32 nsegments;
-	TransactionId xmin; /* The transaction that wrote the stripe */
-	TransactionId xmax; /* The transaction that removed it, or invalid */
-	uint64 first_rowid;
-	uint64 end_rowid;
-	uint64 nrows; /* Rows in all segments */
-	BlockNumber first_block;
-	uint32 npages;
-	uint32 footer_offset; /* Stream offset of the footer */
+	uint8 kind;				  /* HS_STRIPE_COLUMNAR */
+	uint8 flags;			  /* HS_DIRENT_* */
+	int16 summary_attno;	  /* Column of the summary, or 0 */
+	TransactionId xmin;		  /* The transaction that wrote the stripe */
+	TransactionId xmax;		  /* The transaction that removed it, or invalid */
+	uint32 nsegments;		  /* Segments of the stripe */
+	uint64 first_rowid;		  /* Row id of the first segment */
+	uint64 end_rowid;		  /* Row id after the last segment */
+	uint64 nrows;			  /* Rows in all segments */
+	HyperstripeRun first_run; /* The first run of the stripe's pages */
+	uint32 npages;			  /* Pages of the stripe */
+	uint32 nruns;			  /* Runs of the stripe's pages */
+	BlockNumber footer_block; /* Page where the footer starts */
+	uint32 footer_offset;	  /* Stream offset of the footer */
 	uint32 footer_len;
+	int64 summary_min;
+	int64 summary_max;
 } HyperstripeDirEntry;
 
 typedef struct HyperstripeDirPage
 {
-	BlockNumber next; /* Next directory page, or InvalidBlockNumber */
 	uint32 nentries;
+	uint32 pad;
 	HyperstripeDirEntry entries[FLEXIBLE_ARRAY_MEMBER];
 } HyperstripeDirPage;
 
@@ -243,17 +306,34 @@ typedef struct HyperstripeChunk
 } HyperstripeChunk;
 
 /*
- * Footer header, followed by natts HyperstripeAttr, nsegments
- * HyperstripeSegment, nsegments * ndata HyperstripeChunk, and the metadata
- * tuples (MinimalTuple, MAXALIGNed).
+ * Footer header, followed by, each MAXALIGNed:
+ *
+ * - natts HyperstripeAttr
+ * - nruns HyperstripeRun
+ * - the settings the stripe was written with: int16 segmentby[nsegmentby],
+ *   int16 orderby[norderby] and uint8 orderby_flags[norderby]
+ * - uint32 group_start[ngroups], the first segment of each segmentby group
+ * - nsegments HyperstripeSegment
+ * - nsegments * ndata HyperstripeChunk
+ * - the metadata tuples (MinimalTuple, each MAXALIGNed): one for the whole
+ *   stripe, with the min and max over its segments, then one per segment
  */
+#define HS_FOOTER_VERSION 1
+
 typedef struct HyperstripeFooterHeader
 {
 	uint32 magic;
+	uint16 version;
+	uint16 kind; /* HS_STRIPE_COLUMNAR */
 	uint32 nsegments;
 	uint16 natts; /* Attributes of the compressed schema */
 	uint16 ndata; /* Attributes with HS_ROLE_DATA */
-	uint32 meta_offset;
+	uint32 nruns;
+	uint16 nsegmentby;
+	uint16 norderby;
+	uint32 ngroups;
+	uint32 stats_offset; /* Offset of the stripe's metadata tuple */
+	uint32 meta_offset;	 /* Offset of the segments' metadata tuples */
 } HyperstripeFooterHeader;
 
 /*
@@ -269,6 +349,12 @@ typedef struct HyperstripeFooter
 	int ndata;
 	HyperstripeAttr *attrs;
 	TupleDesc meta_desc; /* The compressed schema */
+	int nruns;
+	HyperstripeRun *runs;
+	HyperstripeSettings settings; /* Settings the stripe was written with */
+	int ngroups;
+	uint32 *group_start; /* First segment of each segmentby group */
+	MinimalTuple stats;	 /* Min and max over the stripe */
 	HyperstripeSegment *segments;
 	HyperstripeChunk *chunks; /* [segment * ndata + data index] */
 	char *meta;				  /* Metadata tuples */
@@ -299,6 +385,10 @@ extern void hs_read_totals(Relation rel, HyperstripeTotals *totals);
 extern bool hs_read_settings(Relation rel, HyperstripeSettings *settings);
 extern void hs_write_settings(Relation rel, const HyperstripeSettings *settings);
 extern const HyperstripeDirEntry *hs_directory_find(const HyperstripeDirectory *dir, uint64 rowid);
+extern bool hs_directory_lookup(Relation rel, uint64 rowid, HyperstripeDirEntry *entry);
+extern HyperstripeRun *hs_entry_runs(Relation rel, const HyperstripeDirEntry *entry,
+									 MemoryContext mcxt);
+extern void hs_freeze_stripes(Relation rel, TransactionId cutoff);
 extern HyperstripeFooter *hs_footer_read(Relation rel, const HyperstripeDirEntry *entry,
 										 MemoryContext mcxt);
 extern void hs_footer_pin(HyperstripeFooter *footer);
@@ -320,8 +410,8 @@ extern const HyperstripeDirEntry *hs_slot_get_stripe(TupleTableSlot *slot);
 /* Stripe writer */
 typedef struct HyperstripeWriter HyperstripeWriter;
 
-extern HyperstripeWriter *hs_writer_begin(Relation rel, TupleDesc compressed_desc,
-										  const HyperstripeAttr *attrs);
+extern HyperstripeWriter *hs_writer_begin(Relation rel, const HyperstripeSettings *settings,
+										  TupleDesc compressed_desc, const HyperstripeAttr *attrs);
 extern void hs_writer_add_segment(HyperstripeWriter *writer, HeapTuple compressed_tuple);
 extern void hs_writer_finish(HyperstripeWriter *writer);
 extern uint64 hs_writer_rows(const HyperstripeWriter *writer);

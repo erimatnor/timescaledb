@@ -17,13 +17,16 @@
 #include <access/transam.h>
 #include <access/xact.h>
 #include <access/xloginsert.h>
+#include <catalog/pg_type.h>
 #include <miscadmin.h>
 #include <storage/bufmgr.h>
 #include <storage/lmgr.h>
 #include <storage/procarray.h>
+#include <utils/datum.h>
 #include <utils/inval.h>
 #include <utils/memutils.h>
 #include <utils/snapmgr.h>
+#include <utils/typcache.h>
 
 #include "debug_assert.h"
 #include "hyperstripe.h"
@@ -67,6 +70,8 @@ hs_page_init(Page page, uint32 magic, uint32 stripe_id, uint32 seqno)
 	trailer->stripe_id = stripe_id;
 	trailer->seqno = seqno;
 	trailer->used = 0;
+	trailer->next = InvalidBlockNumber;
+	trailer->run_left = 0;
 }
 
 bool
@@ -152,6 +157,12 @@ hs_page_dir(Page page)
 	return (HyperstripeDirPage *) hs_page_payload(page);
 }
 
+static inline HyperstripeDirMapEntry *
+hs_page_dirmap(Page page)
+{
+	return (HyperstripeDirMapEntry *) (hs_page_payload(page) + HS_DIRMAP_OFFSET);
+}
+
 bool
 hs_relation_has_metapage(Relation rel)
 {
@@ -190,15 +201,17 @@ hs_ensure_metapage(Relation rel)
 		hs_page_init(page, HS_MAGIC_META, 0, 0);
 		meta = hs_page_meta(page);
 		meta->version = HS_FORMAT_VERSION;
+		meta->features_incompat = 0;
+		meta->features_compat = 0;
 		meta->nstripes = 0;
 		meta->next_stripe_id = 1;
-		meta->dir_head = InvalidBlockNumber;
-		meta->dir_tail = InvalidBlockNumber;
+		meta->ndirpages = 0;
 		meta->next_rowid = HS_FIRST_ROWID;
 		meta->nsegments = 0;
 		meta->nrows = 0;
 		meta->stripe_pages = 0;
-		hs_page_trailer(page)->used = sizeof(HyperstripeMeta);
+		/* The metapage has fixed areas for the settings and the map */
+		hs_page_trailer(page)->used = HS_PAYLOAD_SIZE;
 		GenericXLogFinish(state);
 		UnlockReleaseBuffer(buf);
 	}
@@ -223,6 +236,16 @@ hs_read_metapage(Relation rel, int lockmode)
 				 errmsg("unsupported hyperstripe format version %u in relation \"%s\"",
 						hs_page_meta(page)->version,
 						RelationGetRelationName(rel))));
+	}
+
+	if ((hs_page_meta(page)->features_incompat & ~HS_FEATURES_INCOMPAT_KNOWN) != 0)
+	{
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("relation \"%s\" uses unsupported hyperstripe features",
+						RelationGetRelationName(rel)),
+				 errdetail("Incompatible feature flags: %08X.",
+						   hs_page_meta(page)->features_incompat & ~HS_FEATURES_INCOMPAT_KNOWN)));
 	}
 
 	return buf;
@@ -327,9 +350,6 @@ hs_meta_apply_settings(Page page, const HyperstripeSettings *settings)
 		flags[i] = (settings->orderby_desc[i] ? HS_ORDERBY_DESC : 0) |
 				   (settings->orderby_nullsfirst[i] ? HS_ORDERBY_NULLSFIRST : 0);
 	}
-
-	hs_page_trailer(page)->used =
-		HS_SETTINGS_OFFSET + hs_settings_size(settings->nsegmentby, settings->norderby);
 }
 
 void
@@ -339,7 +359,7 @@ hs_write_settings(Relation rel, const HyperstripeSettings *settings)
 	GenericXLogState *state;
 	Buffer buf;
 
-	if (HS_SETTINGS_OFFSET + size > HS_PAYLOAD_SIZE)
+	if (size > HS_SETTINGS_MAX_SIZE)
 	{
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
@@ -381,15 +401,42 @@ hs_read_totals(Relation rel, HyperstripeTotals *totals)
 }
 
 /*
+ * Read the map of the directory pages from the metapage.
+ */
+static HyperstripeDirMapEntry *
+hs_dirmap_read(Relation rel, uint32 *ndirpages, uint32 *nstripes)
+{
+	Buffer buf = hs_read_metapage(rel, BUFFER_LOCK_SHARE);
+	Page page = BufferGetPage(buf);
+	const HyperstripeMeta *meta = hs_page_meta(page);
+	HyperstripeDirMapEntry *map = palloc(sizeof(HyperstripeDirMapEntry) * Max(meta->ndirpages, 1));
+
+	memcpy(map, hs_page_dirmap(page), sizeof(HyperstripeDirMapEntry) * meta->ndirpages);
+	*ndirpages = meta->ndirpages;
+
+	if (nstripes != NULL)
+	{
+		*nstripes = meta->nstripes;
+	}
+
+	UnlockReleaseBuffer(buf);
+
+	return map;
+}
+
+/*
  * Read the stripe directory.
+ *
+ * An entry added after the metapage is read is missed, which is fine: the
+ * transaction that adds it is not visible to the caller's snapshot.
  */
 HyperstripeDirectory *
 hs_directory_read(Relation rel, MemoryContext mcxt)
 {
 	HyperstripeDirectory *dir = MemoryContextAllocZero(mcxt, sizeof(HyperstripeDirectory));
-	BlockNumber blkno;
+	HyperstripeDirMapEntry *map;
+	uint32 ndirpages;
 	uint32 nstripes;
-	Buffer buf;
 	int n = 0;
 
 	if (!hs_relation_has_metapage(rel))
@@ -397,39 +444,111 @@ hs_directory_read(Relation rel, MemoryContext mcxt)
 		return dir;
 	}
 
-	buf = hs_read_metapage(rel, BUFFER_LOCK_SHARE);
-	nstripes = hs_page_meta(BufferGetPage(buf))->nstripes;
-	blkno = hs_page_meta(BufferGetPage(buf))->dir_head;
-	UnlockReleaseBuffer(buf);
-
+	map = hs_dirmap_read(rel, &ndirpages, &nstripes);
 	dir->entries = MemoryContextAlloc(mcxt, sizeof(HyperstripeDirEntry) * Max(nstripes, 1));
 
-	while (BlockNumberIsValid(blkno))
+	for (uint32 i = 0; i < ndirpages; i++)
 	{
-		Page page;
-		HyperstripeDirPage *dirpage;
+		Buffer buf = ReadBuffer(rel, map[i].blkno);
+		const HyperstripeDirPage *dirpage;
 
-		buf = ReadBuffer(rel, blkno);
 		LockBuffer(buf, BUFFER_LOCK_SHARE);
-		page = BufferGetPage(buf);
-		hs_check_page(rel, page, blkno, HS_MAGIC_DIRECTORY, 0);
-		dirpage = hs_page_dir(page);
+		hs_check_page(rel, BufferGetPage(buf), map[i].blkno, HS_MAGIC_DIRECTORY, 0);
+		dirpage = hs_page_dir(BufferGetPage(buf));
 
-		/* A stripe can be added after the metapage was read */
 		if (n + dirpage->nentries > nstripes)
 		{
 			nstripes = n + dirpage->nentries;
-			dir->entries = repalloc(dir->entries, sizeof(HyperstripeDirEntry) * Max(nstripes, 1));
+			dir->entries = repalloc(dir->entries, sizeof(HyperstripeDirEntry) * nstripes);
 		}
 
 		memcpy(&dir->entries[n], dirpage->entries, sizeof(HyperstripeDirEntry) * dirpage->nentries);
 		n += dirpage->nentries;
-		blkno = dirpage->next;
 		UnlockReleaseBuffer(buf);
 	}
 
+	pfree(map);
 	dir->nentries = n;
+
 	return dir;
+}
+
+/*
+ * Look up the stripe that holds a row id, reading the metapage and one
+ * directory page.
+ */
+bool
+hs_directory_lookup(Relation rel, uint64 rowid, HyperstripeDirEntry *entry)
+{
+	HyperstripeDirMapEntry *map;
+	uint32 ndirpages;
+	int lo = 0;
+	int hi;
+	int page = -1;
+	bool found = false;
+
+	if (!hs_relation_has_metapage(rel))
+	{
+		return false;
+	}
+
+	map = hs_dirmap_read(rel, &ndirpages, NULL);
+	hi = (int) ndirpages - 1;
+
+	/* The last directory page that starts at or before the row id */
+	while (lo <= hi)
+	{
+		int mid = lo + (hi - lo) / 2;
+
+		if (map[mid].first_rowid <= rowid)
+		{
+			page = mid;
+			lo = mid + 1;
+		}
+		else
+		{
+			hi = mid - 1;
+		}
+	}
+
+	if (page >= 0)
+	{
+		Buffer buf = ReadBuffer(rel, map[page].blkno);
+		const HyperstripeDirPage *dirpage;
+
+		LockBuffer(buf, BUFFER_LOCK_SHARE);
+		hs_check_page(rel, BufferGetPage(buf), map[page].blkno, HS_MAGIC_DIRECTORY, 0);
+		dirpage = hs_page_dir(BufferGetPage(buf));
+		lo = 0;
+		hi = (int) dirpage->nentries - 1;
+
+		while (lo <= hi)
+		{
+			int mid = lo + (hi - lo) / 2;
+			const HyperstripeDirEntry *e = &dirpage->entries[mid];
+
+			if (rowid < e->first_rowid)
+			{
+				hi = mid - 1;
+			}
+			else if (rowid >= e->end_rowid)
+			{
+				lo = mid + 1;
+			}
+			else
+			{
+				*entry = *e;
+				found = true;
+				break;
+			}
+		}
+
+		UnlockReleaseBuffer(buf);
+	}
+
+	pfree(map);
+
+	return found;
 }
 
 /*
@@ -465,71 +584,104 @@ hs_directory_find(const HyperstripeDirectory *dir, uint64 rowid)
 }
 
 /*
- * Add a stripe's entry to the directory.
+ * Append an entry to the last directory page, or to a new directory page
+ * that is added to the map. Only uses its arguments, so that it can serve as
+ * the redo of the change.
+ */
+static void
+hs_dir_apply_append(Page metapage, Page tailpage, Page newpage, BlockNumber newblk,
+					const HyperstripeDirEntry *entry)
+{
+	HyperstripeMeta *meta = hs_page_meta(metapage);
+	Page page = tailpage;
+	HyperstripeDirPage *dirpage;
+
+	if (newpage != NULL)
+	{
+		HyperstripeDirMapEntry *map = &hs_page_dirmap(metapage)[meta->ndirpages];
+
+		hs_page_init(newpage, HS_MAGIC_DIRECTORY, 0, 0);
+		hs_page_dir(newpage)->nentries = 0;
+		map->blkno = newblk;
+		map->pad = 0;
+		map->first_rowid = entry->first_rowid;
+		meta->ndirpages++;
+		meta->stripe_pages++;
+		page = newpage;
+	}
+
+	dirpage = hs_page_dir(page);
+	dirpage->entries[dirpage->nentries++] = *entry;
+	hs_page_trailer(page)->used =
+		offsetof(HyperstripeDirPage, entries) + sizeof(HyperstripeDirEntry) * dirpage->nentries;
+	meta->nstripes++;
+	meta->nsegments += entry->nsegments;
+	meta->nrows += entry->nrows;
+	meta->stripe_pages += entry->npages;
+}
+
+/*
+ * Add a stripe's entry to the directory. Entries are in row id order, since
+ * row ids are allocated in increasing order under the metapage lock.
  */
 static void
 hs_directory_append(Relation rel, const HyperstripeDirEntry *entry)
 {
 	Buffer metabuf = hs_read_metapage(rel, BUFFER_LOCK_EXCLUSIVE);
-	BlockNumber tail = hs_page_meta(BufferGetPage(metabuf))->dir_tail;
+	const HyperstripeMeta *meta = hs_page_meta(BufferGetPage(metabuf));
 	Buffer tailbuf = InvalidBuffer;
 	Buffer newbuf = InvalidBuffer;
 	GenericXLogState *state;
-	HyperstripeMeta *meta;
-	HyperstripeDirPage *dirpage = NULL;
+	Page metapage;
+	Page tailpage = NULL;
+	Page newpage = NULL;
 
-	if (BlockNumberIsValid(tail))
+	if (meta->ndirpages > 0)
 	{
+		const BlockNumber tail = hs_page_dirmap(BufferGetPage(metabuf))[meta->ndirpages - 1].blkno;
+
 		tailbuf = ReadBuffer(rel, tail);
 		LockBuffer(tailbuf, BUFFER_LOCK_EXCLUSIVE);
 		hs_check_page(rel, BufferGetPage(tailbuf), tail, HS_MAGIC_DIRECTORY, 0);
 
 		if (hs_page_dir(BufferGetPage(tailbuf))->nentries >= HS_DIR_ENTRIES_PER_PAGE)
 		{
-			newbuf = ExtendBufferedRel(BMR_REL(rel), MAIN_FORKNUM, NULL, EB_LOCK_FIRST);
+			UnlockReleaseBuffer(tailbuf);
+			tailbuf = InvalidBuffer;
 		}
 	}
-	else
+
+	if (!BufferIsValid(tailbuf))
 	{
+		if (meta->ndirpages >= HS_DIRMAP_MAX)
+		{
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("too many stripes in relation \"%s\"", RelationGetRelationName(rel)),
+					 errhint("Rewrite the relation to merge its stripes.")));
+		}
+
 		newbuf = ExtendBufferedRel(BMR_REL(rel), MAIN_FORKNUM, NULL, EB_LOCK_FIRST);
 	}
 
 	state = GenericXLogStart(rel);
-	meta = hs_page_meta(GenericXLogRegisterBuffer(state, metabuf, 0));
+	metapage = GenericXLogRegisterBuffer(state, metabuf, 0);
+
+	if (BufferIsValid(tailbuf))
+	{
+		tailpage = GenericXLogRegisterBuffer(state, tailbuf, 0);
+	}
 
 	if (BufferIsValid(newbuf))
 	{
-		Page newpage = GenericXLogRegisterBuffer(state, newbuf, GENERIC_XLOG_FULL_IMAGE);
-		BlockNumber newblk = BufferGetBlockNumber(newbuf);
-
-		hs_page_init(newpage, HS_MAGIC_DIRECTORY, 0, 0);
-		dirpage = hs_page_dir(newpage);
-		dirpage->next = InvalidBlockNumber;
-		dirpage->nentries = 0;
-
-		if (BufferIsValid(tailbuf))
-		{
-			Page tailpage = GenericXLogRegisterBuffer(state, tailbuf, 0);
-			hs_page_dir(tailpage)->next = newblk;
-		}
-		else
-		{
-			meta->dir_head = newblk;
-		}
-
-		meta->dir_tail = newblk;
-		meta->stripe_pages++;
-	}
-	else
-	{
-		dirpage = hs_page_dir(GenericXLogRegisterBuffer(state, tailbuf, 0));
+		newpage = GenericXLogRegisterBuffer(state, newbuf, GENERIC_XLOG_FULL_IMAGE);
 	}
 
-	dirpage->entries[dirpage->nentries++] = *entry;
-	meta->nstripes++;
-	meta->nsegments += entry->nsegments;
-	meta->nrows += entry->nrows;
-	meta->stripe_pages += entry->npages;
+	hs_dir_apply_append(metapage,
+						tailpage,
+						newpage,
+						BufferIsValid(newbuf) ? BufferGetBlockNumber(newbuf) : InvalidBlockNumber,
+						entry);
 	GenericXLogFinish(state);
 
 	if (BufferIsValid(newbuf))
@@ -543,6 +695,101 @@ hs_directory_append(Relation rel, const HyperstripeDirEntry *entry)
 	}
 
 	UnlockReleaseBuffer(metabuf);
+}
+
+/*
+ * Set the xmin and flags of entries of a directory page. Only uses its
+ * arguments, so that it can serve as the redo of the change.
+ */
+static void
+hs_dir_apply_set_states(Page page, int n, const uint16 *indexes, const TransactionId *xmins,
+						const uint8 *flags)
+{
+	HyperstripeDirPage *dirpage = hs_page_dir(page);
+
+	for (int i = 0; i < n; i++)
+	{
+		Assert(indexes[i] < dirpage->nentries);
+		dirpage->entries[indexes[i]].xmin = xmins[i];
+		dirpage->entries[indexes[i]].flags = flags[i];
+	}
+}
+
+/*
+ * Freeze the stripes written by committed transactions that precede the
+ * cutoff, and mark those written by aborted ones dead, so that the status of
+ * their transactions is never needed again. VACUUM does this before the
+ * relation's frozen transaction id can pass the stripes' transactions.
+ */
+void
+hs_freeze_stripes(Relation rel, TransactionId cutoff)
+{
+	HyperstripeDirMapEntry *map;
+	uint32 ndirpages;
+
+	if (!hs_relation_has_metapage(rel))
+	{
+		return;
+	}
+
+	map = hs_dirmap_read(rel, &ndirpages, NULL);
+
+	for (uint32 i = 0; i < ndirpages; i++)
+	{
+		uint16 indexes[HS_DIR_ENTRIES_PER_PAGE];
+		TransactionId xmins[HS_DIR_ENTRIES_PER_PAGE];
+		uint8 flags[HS_DIR_ENTRIES_PER_PAGE];
+		Buffer buf = ReadBuffer(rel, map[i].blkno);
+		const HyperstripeDirPage *dirpage;
+		int n = 0;
+
+		LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+		hs_check_page(rel, BufferGetPage(buf), map[i].blkno, HS_MAGIC_DIRECTORY, 0);
+		dirpage = hs_page_dir(BufferGetPage(buf));
+
+		for (uint32 e = 0; e < dirpage->nentries; e++)
+		{
+			const HyperstripeDirEntry *entry = &dirpage->entries[e];
+
+			if ((entry->flags & HS_DIRENT_DEAD) != 0 || !TransactionIdIsNormal(entry->xmin) ||
+				!TransactionIdPrecedes(entry->xmin, cutoff))
+			{
+				continue;
+			}
+
+			indexes[n] = e;
+
+			if (TransactionIdDidCommit(entry->xmin))
+			{
+				xmins[n] = FrozenTransactionId;
+				flags[n] = entry->flags;
+			}
+			else
+			{
+				/* Aborted, or in progress when the server crashed */
+				xmins[n] = entry->xmin;
+				flags[n] = entry->flags | HS_DIRENT_DEAD;
+			}
+
+			n++;
+		}
+
+		if (n > 0)
+		{
+			GenericXLogState *state = GenericXLogStart(rel);
+
+			hs_dir_apply_set_states(GenericXLogRegisterBuffer(state, buf, 0),
+									n,
+									indexes,
+									xmins,
+									flags);
+			GenericXLogFinish(state);
+		}
+
+		UnlockReleaseBuffer(buf);
+	}
+
+	pfree(map);
 }
 
 /*
@@ -572,25 +819,85 @@ hs_reserve_rowids(Relation rel, uint64 nrowids, uint32 *stripe_id, uint64 *first
 }
 
 /*
+ * The block of a page of a stripe, by its position in the stripe.
+ */
+static BlockNumber
+hs_run_block(const HyperstripeRun *runs, int nruns, uint32 seqno)
+{
+	for (int i = 0; i < nruns; i++)
+	{
+		if (seqno < runs[i].npages)
+		{
+			return runs[i].start + seqno;
+		}
+
+		seqno -= runs[i].npages;
+	}
+
+	return InvalidBlockNumber;
+}
+
+/*
  * Copy bytes of a stripe's stream into dst.
  */
 static void
-hs_read_stream(Relation rel, const HyperstripeDirEntry *entry, uint64 offset, uint32 len, char *dst)
+hs_read_stream(Relation rel, uint32 stripe_id, const HyperstripeRun *runs, int nruns, uint64 offset,
+			   uint32 len, char *dst)
 {
 	while (len > 0)
 	{
 		const uint32 seqno = offset / HS_PAYLOAD_SIZE;
 		const uint32 inpage = offset % HS_PAYLOAD_SIZE;
 		const uint32 n = Min(len, HS_PAYLOAD_SIZE - inpage);
-		const BlockNumber blkno = entry->first_block + seqno;
+		const BlockNumber blkno = hs_run_block(runs, nruns, seqno);
 		Buffer buf;
 		Page page;
 
-		if (seqno >= entry->npages)
+		if (!BlockNumberIsValid(blkno))
 		{
 			ereport(ERROR,
 					(errcode(ERRCODE_DATA_CORRUPTED),
 					 errmsg("read past the end of stripe %u in relation \"%s\"",
+							stripe_id,
+							RelationGetRelationName(rel))));
+		}
+
+		buf = ReadBuffer(rel, blkno);
+		LockBuffer(buf, BUFFER_LOCK_SHARE);
+		page = BufferGetPage(buf);
+		hs_check_page(rel, page, blkno, HS_MAGIC_DATA, stripe_id);
+		memcpy(dst, hs_page_payload(page) + inpage, n);
+		UnlockReleaseBuffer(buf);
+
+		dst += n;
+		offset += n;
+		len -= n;
+	}
+}
+
+/*
+ * Copy the bytes of a stripe's footer, which starts at the page that the
+ * directory entry gives and continues along the chain of the stripe's pages.
+ * This needs no map of the stripe's pages, which is in the footer.
+ */
+static void
+hs_read_footer_bytes(Relation rel, const HyperstripeDirEntry *entry, char *dst)
+{
+	BlockNumber blkno = entry->footer_block;
+	uint32 inpage = entry->footer_offset % HS_PAYLOAD_SIZE;
+	uint32 len = entry->footer_len;
+
+	while (len > 0)
+	{
+		const uint32 n = Min(len, HS_PAYLOAD_SIZE - inpage);
+		Buffer buf;
+		Page page;
+
+		if (!BlockNumberIsValid(blkno))
+		{
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("footer of stripe %u in relation \"%s\" is cut short",
 							entry->stripe_id,
 							RelationGetRelationName(rel))));
 		}
@@ -600,11 +907,12 @@ hs_read_stream(Relation rel, const HyperstripeDirEntry *entry, uint64 offset, ui
 		page = BufferGetPage(buf);
 		hs_check_page(rel, page, blkno, HS_MAGIC_DATA, entry->stripe_id);
 		memcpy(dst, hs_page_payload(page) + inpage, n);
+		blkno = hs_page_trailer(page)->next;
 		UnlockReleaseBuffer(buf);
 
 		dst += n;
-		offset += n;
 		len -= n;
+		inpage = 0;
 	}
 }
 
@@ -634,17 +942,31 @@ hs_footer_read(Relation rel, const HyperstripeDirEntry *entry, MemoryContext par
 	char *buf = palloc(entry->footer_len);
 	const HyperstripeFooterHeader *hdr = (const HyperstripeFooterHeader *) buf;
 	const int natts_table = RelationGetDescr(rel)->natts;
-	Oid compressed_typid = InvalidOid;
+	const int16 *attnums;
+	const uint8 *orderby_flags;
+	HyperstripeSettings *settings = &footer->settings;
 	char *p;
 	int ndata = 0;
 
-	hs_read_stream(rel, entry, entry->footer_offset, entry->footer_len, buf);
+	hs_read_footer_bytes(rel, entry, buf);
 
-	if (hdr->magic != HS_MAGIC_FOOTER || hdr->nsegments != entry->nsegments)
+	if (hdr->magic != HS_MAGIC_FOOTER || hdr->nsegments != entry->nsegments ||
+		hdr->nruns != entry->nruns)
 	{
 		ereport(ERROR,
 				(errcode(ERRCODE_DATA_CORRUPTED),
 				 errmsg("invalid footer of stripe %u in relation \"%s\"",
+						entry->stripe_id,
+						RelationGetRelationName(rel))));
+	}
+
+	if (hdr->version != HS_FOOTER_VERSION || hdr->kind != HS_STRIPE_COLUMNAR)
+	{
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("unsupported footer version %u or kind %u of stripe %u in relation \"%s\"",
+						hdr->version,
+						hdr->kind,
 						entry->stripe_id,
 						RelationGetRelationName(rel))));
 	}
@@ -655,13 +977,42 @@ hs_footer_read(Relation rel, const HyperstripeDirEntry *entry, MemoryContext par
 	footer->nsegments = hdr->nsegments;
 	footer->natts = hdr->natts;
 	footer->ndata = hdr->ndata;
+	footer->nruns = hdr->nruns;
+	footer->ngroups = hdr->ngroups;
 	p = buf + MAXALIGN(sizeof(HyperstripeFooterHeader));
 	footer->attrs = (HyperstripeAttr *) p;
 	p += MAXALIGN(sizeof(HyperstripeAttr) * footer->natts);
+	footer->runs = (HyperstripeRun *) p;
+	p += MAXALIGN(sizeof(HyperstripeRun) * footer->nruns);
+	attnums = (const int16 *) p;
+	orderby_flags = (const uint8 *) (attnums + hdr->nsegmentby + hdr->norderby);
+	p += MAXALIGN(sizeof(int16) * (hdr->nsegmentby + hdr->norderby) + hdr->norderby);
+	footer->group_start = (uint32 *) p;
+	p += MAXALIGN(sizeof(uint32) * footer->ngroups);
 	footer->segments = (HyperstripeSegment *) p;
 	p += MAXALIGN(sizeof(HyperstripeSegment) * footer->nsegments);
 	footer->chunks = (HyperstripeChunk *) p;
+	footer->stats = (MinimalTuple) (buf + hdr->stats_offset);
 	footer->meta = buf + hdr->meta_offset;
+
+	settings->nsegmentby = hdr->nsegmentby;
+	settings->norderby = hdr->norderby;
+	settings->segmentby = palloc(sizeof(AttrNumber) * Max(hdr->nsegmentby, 1));
+	settings->orderby = palloc(sizeof(AttrNumber) * Max(hdr->norderby, 1));
+	settings->orderby_desc = palloc(sizeof(bool) * Max(hdr->norderby, 1));
+	settings->orderby_nullsfirst = palloc(sizeof(bool) * Max(hdr->norderby, 1));
+
+	for (int i = 0; i < hdr->nsegmentby; i++)
+	{
+		settings->segmentby[i] = attnums[i];
+	}
+
+	for (int i = 0; i < hdr->norderby; i++)
+	{
+		settings->orderby[i] = attnums[hdr->nsegmentby + i];
+		settings->orderby_desc[i] = (orderby_flags[i] & HS_ORDERBY_DESC) != 0;
+		settings->orderby_nullsfirst[i] = (orderby_flags[i] & HS_ORDERBY_NULLSFIRST) != 0;
+	}
 
 	footer->meta_desc = CreateTemplateTupleDesc(footer->natts);
 	footer->natts_table = natts_table;
@@ -688,7 +1039,6 @@ hs_footer_read(Relation rel, const HyperstripeDirEntry *entry, MemoryContext par
 		switch ((HyperstripeAttrRole) attr->role)
 		{
 			case HS_ROLE_DATA:
-				compressed_typid = attr->typid;
 				if (has_column)
 				{
 					footer->data_index[attoff] = ndata;
@@ -727,10 +1077,33 @@ hs_footer_read(Relation rel, const HyperstripeDirEntry *entry, MemoryContext par
 
 	TupleDescFinalize(footer->meta_desc);
 	Ensure(ndata == footer->ndata, "invalid number of data columns in stripe footer");
-	(void) compressed_typid;
 	MemoryContextSwitchTo(oldmcxt);
 
 	return footer;
+}
+
+/*
+ * The runs of the pages of a stripe. A stripe with one run is described by
+ * its directory entry, others by their footers.
+ */
+HyperstripeRun *
+hs_entry_runs(Relation rel, const HyperstripeDirEntry *entry, MemoryContext mcxt)
+{
+	HyperstripeRun *runs = MemoryContextAlloc(mcxt, sizeof(HyperstripeRun) * Max(entry->nruns, 1));
+
+	if (entry->nruns == 1)
+	{
+		runs[0] = entry->first_run;
+	}
+	else
+	{
+		HyperstripeFooter *footer = hs_footer_read(rel, entry, CurrentMemoryContext);
+
+		memcpy(runs, footer->runs, sizeof(HyperstripeRun) * footer->nruns);
+		hs_footer_unpin(footer);
+	}
+
+	return runs;
 }
 
 void
@@ -811,7 +1184,13 @@ hs_read_chunk(Relation rel, const HyperstripeFooter *footer, int segment, int da
 	}
 
 	data = MemoryContextAlloc(mcxt, chunk->len);
-	hs_read_stream(rel, &footer->entry, chunk->offset, chunk->len, data);
+	hs_read_stream(rel,
+				   footer->entry.stripe_id,
+				   footer->runs,
+				   footer->nruns,
+				   chunk->offset,
+				   chunk->len,
+				   data);
 	Assert(VARSIZE_ANY(data) == chunk->len);
 
 	return (struct varlena *) data;
@@ -831,6 +1210,12 @@ hs_stripe_is_visible(const HyperstripeDirEntry *entry, Snapshot snapshot)
 	{
 		/* Stripes are not removed yet */
 		elog(ERROR, "removed stripes are not supported");
+	}
+
+	/* Written by a transaction that aborted, whose status may be gone */
+	if ((entry->flags & HS_DIRENT_DEAD) != 0)
+	{
+		return false;
 	}
 
 	if (xmin == FrozenTransactionId || snapshot->snapshot_type == SNAPSHOT_ANY)
@@ -881,6 +1266,24 @@ hs_stripe_is_visible(const HyperstripeDirEntry *entry, Snapshot snapshot)
  * ------------------------------------------------------------------------
  */
 
+/* Types of orderby columns that get a summary in the directory entry */
+static bool
+hs_summary_type(Oid typid)
+{
+	switch (typid)
+	{
+		case INT2OID:
+		case INT4OID:
+		case INT8OID:
+		case DATEOID:
+		case TIMESTAMPOID:
+		case TIMESTAMPTZOID:
+			return true;
+		default:
+			return false;
+	}
+}
+
 typedef struct HyperstripePendingSegment
 {
 	uint32 nrows;
@@ -893,11 +1296,15 @@ struct HyperstripeWriter
 	Relation rel;
 	MemoryContext mcxt;		   /* Writer state */
 	MemoryContext stripe_mcxt; /* Pending segments, reset per stripe */
+	HyperstripeSettings settings;
 	TupleDesc compressed_desc;
 	int natts;
 	int ndata;
 	HyperstripeAttr *attrs;
-	int16 *data_attoffs; /* Attribute offsets of the data attributes */
+	FmgrInfo *cmp;			/* Comparison of min and max attributes, fn_oid 0 if none */
+	int summary_min_attoff; /* Min and max of the leading orderby column, */
+	int summary_max_attoff; /* or -1 if it has no summary */
+	int16 *data_attoffs;	/* Attribute offsets of the data attributes */
 	int count_attoff;
 	Datum *values;
 	bool *nulls;
@@ -910,7 +1317,8 @@ struct HyperstripeWriter
 };
 
 HyperstripeWriter *
-hs_writer_begin(Relation rel, TupleDesc compressed_desc, const HyperstripeAttr *attrs)
+hs_writer_begin(Relation rel, const HyperstripeSettings *settings, TupleDesc compressed_desc,
+				const HyperstripeAttr *attrs)
 {
 	MemoryContext mcxt =
 		AllocSetContextCreate(CurrentMemoryContext, "Hyperstripe writer", ALLOCSET_DEFAULT_SIZES);
@@ -927,6 +1335,52 @@ hs_writer_begin(Relation rel, TupleDesc compressed_desc, const HyperstripeAttr *
 	memcpy(writer->attrs, attrs, sizeof(HyperstripeAttr) * writer->natts);
 	writer->data_attoffs = palloc(sizeof(int16) * writer->natts);
 	writer->count_attoff = -1;
+	writer->summary_min_attoff = -1;
+	writer->summary_max_attoff = -1;
+	writer->cmp = palloc0(sizeof(FmgrInfo) * writer->natts);
+
+	writer->settings.nsegmentby = settings->nsegmentby;
+	writer->settings.norderby = settings->norderby;
+	writer->settings.segmentby = palloc(sizeof(AttrNumber) * Max(settings->nsegmentby, 1));
+	writer->settings.orderby = palloc(sizeof(AttrNumber) * Max(settings->norderby, 1));
+	writer->settings.orderby_desc = palloc(sizeof(bool) * Max(settings->norderby, 1));
+	writer->settings.orderby_nullsfirst = palloc(sizeof(bool) * Max(settings->norderby, 1));
+	memcpy(writer->settings.segmentby,
+		   settings->segmentby,
+		   sizeof(AttrNumber) * settings->nsegmentby);
+	memcpy(writer->settings.orderby, settings->orderby, sizeof(AttrNumber) * settings->norderby);
+	memcpy(writer->settings.orderby_desc,
+		   settings->orderby_desc,
+		   sizeof(bool) * settings->norderby);
+	memcpy(writer->settings.orderby_nullsfirst,
+		   settings->orderby_nullsfirst,
+		   sizeof(bool) * settings->norderby);
+
+	for (int i = 0; i < writer->natts; i++)
+	{
+		if (attrs[i].role == HS_ROLE_MIN || attrs[i].role == HS_ROLE_MAX)
+		{
+			TypeCacheEntry *tce = lookup_type_cache(attrs[i].typid, TYPECACHE_CMP_PROC_FINFO);
+
+			if (OidIsValid(tce->cmp_proc_finfo.fn_oid))
+			{
+				fmgr_info_copy(&writer->cmp[i], &tce->cmp_proc_finfo, mcxt);
+			}
+
+			if (settings->norderby > 0 && attrs[i].attnum == settings->orderby[0] &&
+				hs_summary_type(attrs[i].typid))
+			{
+				if (attrs[i].role == HS_ROLE_MIN)
+				{
+					writer->summary_min_attoff = i;
+				}
+				else
+				{
+					writer->summary_max_attoff = i;
+				}
+			}
+		}
+	}
 
 	for (int i = 0; i < writer->natts; i++)
 	{
@@ -960,28 +1414,213 @@ hs_writer_rows(const HyperstripeWriter *writer)
 }
 
 /*
- * Allocate the pages of a stripe. Pages are extended one at a time and
- * returned locked, so that heapam never takes one of them for rows.
+ * Allocate the pages of a stripe, adding runs to the given ones.
+ *
+ * The relation is extended in batches. An extension can give fewer pages
+ * than asked for, and others can extend the relation between batches, so
+ * each batch is a run of its own unless it follows the previous one. The
+ * pages are left zeroed and unpinned, to be written by the caller.
+ *
+ * TODO: before stripes can be written while others insert rows, the pages
+ * must be kept from VACUUM, which offers new pages to inserts.
  */
-static Buffer *
-hs_allocate_pages(Relation rel, uint32 npages)
+#define HS_EXTEND_BATCH 64
+
+static void
+hs_allocate_pages(Relation rel, uint32 npages, HyperstripeRun **runs, int *nruns, int *capacity)
 {
-	Buffer *buffers = palloc(sizeof(Buffer) * npages);
-
-	for (uint32 i = 0; i < npages; i++)
+	while (npages > 0)
 	{
-		buffers[i] = ExtendBufferedRel(BMR_REL(rel), MAIN_FORKNUM, NULL, EB_LOCK_FIRST);
+		Buffer buffers[HS_EXTEND_BATCH];
+		uint32 extended_by = 0;
+		BlockNumber first = ExtendBufferedRelBy(BMR_REL(rel),
+												MAIN_FORKNUM,
+												NULL,
+												0,
+												Min(npages, HS_EXTEND_BATCH),
+												buffers,
+												&extended_by);
 
-		if (i > 0 && BufferGetBlockNumber(buffers[i]) != BufferGetBlockNumber(buffers[i - 1]) + 1)
+		Ensure(extended_by > 0, "could not extend relation \"%s\"", RelationGetRelationName(rel));
+
+		for (uint32 i = 0; i < extended_by; i++)
 		{
-			/* Concurrent extensions are not possible during conversion */
-			elog(ERROR,
-				 "stripe pages of relation \"%s\" are not contiguous",
-				 RelationGetRelationName(rel));
+			ReleaseBuffer(buffers[i]);
+		}
+
+		if (*nruns > 0 && (*runs)[*nruns - 1].start + (*runs)[*nruns - 1].npages == first)
+		{
+			(*runs)[*nruns - 1].npages += extended_by;
+		}
+		else
+		{
+			if (*nruns == *capacity)
+			{
+				*capacity *= 2;
+				*runs = repalloc(*runs, sizeof(HyperstripeRun) * *capacity);
+			}
+
+			(*runs)[*nruns].start = first;
+			(*runs)[*nruns].npages = extended_by;
+			(*nruns)++;
+		}
+
+		npages -= extended_by;
+	}
+}
+
+static inline Size
+hs_footer_size(const HyperstripeWriter *writer, int nruns, int ngroups, Size stats_len,
+			   Size meta_len)
+{
+	return MAXALIGN(sizeof(HyperstripeFooterHeader)) +
+		   MAXALIGN(sizeof(HyperstripeAttr) * writer->natts) +
+		   MAXALIGN(sizeof(HyperstripeRun) * nruns) +
+		   MAXALIGN(sizeof(int16) * (writer->settings.nsegmentby + writer->settings.norderby) +
+					writer->settings.norderby) +
+		   MAXALIGN(sizeof(uint32) * ngroups) +
+		   MAXALIGN(sizeof(HyperstripeSegment) * writer->nsegments) +
+		   MAXALIGN(sizeof(HyperstripeChunk) * writer->nsegments * writer->ndata) +
+		   MAXALIGN(stats_len) + meta_len;
+}
+
+static void
+hs_deform_minimal(TupleDesc desc, MinimalTuple mtup, Datum *values, bool *nulls)
+{
+	HeapTupleData tuple;
+
+	tuple.t_len = mtup->t_len + MINIMAL_TUPLE_OFFSET;
+	tuple.t_data = (HeapTupleHeader) ((char *) mtup - MINIMAL_TUPLE_OFFSET);
+	ItemPointerSetInvalid(&tuple.t_self);
+	tuple.t_tableOid = InvalidOid;
+	heap_deform_tuple(&tuple, desc, values, nulls);
+}
+
+static int64
+hs_summary_value(Oid typid, Datum value)
+{
+	switch (typid)
+	{
+		case INT2OID:
+			return DatumGetInt16(value);
+		case INT4OID:
+		case DATEOID:
+			return DatumGetInt32(value);
+		default:
+			return DatumGetInt64(value);
+	}
+}
+
+/*
+ * Find the segmentby groups of the pending segments, and the stripe's
+ * metadata: the min and max over the segments, the total row count, and the
+ * segmentby values if they are the same in all segments.
+ */
+static MinimalTuple
+hs_writer_stripe_meta(HyperstripeWriter *writer, uint32 *group_start, int *ngroups)
+{
+	const int natts = writer->natts;
+	Datum *values = palloc(sizeof(Datum) * natts);
+	bool *nulls = palloc(sizeof(bool) * natts);
+	Datum *prev = palloc(sizeof(Datum) * natts);
+	bool *prevnulls = palloc(sizeof(bool) * natts);
+	Datum *stats = palloc(sizeof(Datum) * natts);
+	bool *statsnulls = palloc(sizeof(bool) * natts);
+	int64 count = 0;
+
+	*ngroups = 0;
+
+	for (int s = 0; s < writer->nsegments; s++)
+	{
+		bool new_group = (s == 0);
+
+		hs_deform_minimal(writer->compressed_desc, writer->segments[s].meta, values, nulls);
+		count += writer->segments[s].nrows;
+
+		for (int i = 0; i < natts; i++)
+		{
+			const HyperstripeAttr *attr = &writer->attrs[i];
+			const Form_pg_attribute fattr = TupleDescAttr(writer->compressed_desc, i);
+
+			if (s == 0)
+			{
+				stats[i] = values[i];
+				statsnulls[i] =
+					nulls[i] || (attr->role != HS_ROLE_MIN && attr->role != HS_ROLE_MAX &&
+								 attr->role != HS_ROLE_SEGMENTBY);
+				continue;
+			}
+
+			switch ((HyperstripeAttrRole) attr->role)
+			{
+				case HS_ROLE_SEGMENTBY:
+					if (nulls[i] != prevnulls[i] ||
+						(!nulls[i] &&
+						 !datumIsEqual(values[i], prev[i], fattr->attbyval, fattr->attlen)))
+					{
+						new_group = true;
+						/* Not the same in all segments */
+						statsnulls[i] = true;
+					}
+					break;
+				case HS_ROLE_MIN:
+				case HS_ROLE_MAX:
+					if (nulls[i] || !OidIsValid(writer->cmp[i].fn_oid))
+					{
+						break;
+					}
+
+					if (statsnulls[i])
+					{
+						stats[i] = values[i];
+						statsnulls[i] = false;
+					}
+					else
+					{
+						int32 cmp = DatumGetInt32(FunctionCall2Coll(&writer->cmp[i],
+																	attr->collation,
+																	values[i],
+																	stats[i]));
+
+						if ((attr->role == HS_ROLE_MIN && cmp < 0) ||
+							(attr->role == HS_ROLE_MAX && cmp > 0))
+						{
+							stats[i] = values[i];
+						}
+					}
+					break;
+				default:
+					break;
+			}
+		}
+
+		if (new_group)
+		{
+			group_start[(*ngroups)++] = s;
+		}
+
+		memcpy(prev, values, sizeof(Datum) * natts);
+		memcpy(prevnulls, nulls, sizeof(bool) * natts);
+	}
+
+	/* A min or max without a comparison is not known for the stripe */
+	for (int i = 0; i < natts; i++)
+	{
+		const HyperstripeAttr *attr = &writer->attrs[i];
+
+		if ((attr->role == HS_ROLE_MIN || attr->role == HS_ROLE_MAX) &&
+			!OidIsValid(writer->cmp[i].fn_oid))
+		{
+			statsnulls[i] = true;
+		}
+		else if (attr->role == HS_ROLE_COUNT)
+		{
+			stats[i] = Int32GetDatum((int32) Min(count, PG_INT32_MAX));
+			statsnulls[i] = false;
 		}
 	}
 
-	return buffers;
+	return heap_form_minimal_tuple(writer->compressed_desc, stats, statsnulls, 0);
 }
 
 static void
@@ -991,19 +1630,27 @@ hs_writer_flush_stripe(HyperstripeWriter *writer)
 	MemoryContext oldmcxt;
 	HyperstripeDirEntry entry = { 0 };
 	HyperstripeFooterHeader *hdr;
-	HyperstripeAttr *fattrs;
 	HyperstripeSegment *fsegs;
 	HyperstripeChunk *fchunks;
+	MinimalTuple stats;
+	uint32 *group_start;
+	int ngroups;
+	int16 *attnums;
+	uint8 *orderby_flags;
+	HyperstripeRun *runs;
+	int nruns = 0;
+	int runs_capacity = 4;
 	Size data_len = 0;
 	Size footer_len;
 	Size meta_len = 0;
 	Size stream_len;
 	char *stream;
+	char *footer;
 	char *p;
 	uint64 rowids = 0;
 	uint64 rowid;
-	uint32 npages;
-	Buffer *buffers;
+	uint32 npages = 0;
+	uint32 seqno;
 
 	if (writer->nsegments == 0)
 	{
@@ -1015,12 +1662,9 @@ hs_writer_flush_stripe(HyperstripeWriter *writer)
 	/* Row ids used by the stripe, with each segment 256-aligned */
 	for (int s = 0; s < writer->nsegments; s++)
 	{
-		rowids += TYPEALIGN(HS_ROWS_PER_BLOCK, writer->segments[s].nrows);
-	}
-
-	for (int s = 0; s < writer->nsegments; s++)
-	{
 		const HyperstripePendingSegment *seg = &writer->segments[s];
+
+		rowids += TYPEALIGN(HS_ROWS_PER_BLOCK, seg->nrows);
 
 		for (int d = 0; d < writer->ndata; d++)
 		{
@@ -1033,37 +1677,86 @@ hs_writer_flush_stripe(HyperstripeWriter *writer)
 		meta_len += MAXALIGN(seg->meta->t_len);
 	}
 
-	footer_len = MAXALIGN(sizeof(HyperstripeFooterHeader)) +
-				 MAXALIGN(sizeof(HyperstripeAttr) * writer->natts) +
-				 MAXALIGN(sizeof(HyperstripeSegment) * writer->nsegments) +
-				 MAXALIGN(sizeof(HyperstripeChunk) * writer->nsegments * writer->ndata) + meta_len;
-	stream_len = data_len + footer_len;
+	group_start = palloc(sizeof(uint32) * writer->nsegments);
+	stats = hs_writer_stripe_meta(writer, group_start, &ngroups);
 
-	if (stream_len > PG_UINT32_MAX)
+	/*
+	 * Allocate the pages. The footer lists the runs of the pages, so more
+	 * runs can need more pages, which can add runs.
+	 */
+	runs = palloc(sizeof(HyperstripeRun) * runs_capacity);
+
+	for (;;)
 	{
-		elog(ERROR, "stripe too large");
+		uint32 needed;
+
+		footer_len = hs_footer_size(writer, Max(nruns, 1), ngroups, stats->t_len, meta_len);
+		stream_len = data_len + footer_len;
+
+		if (stream_len > PG_UINT32_MAX)
+		{
+			elog(ERROR, "stripe too large");
+		}
+
+		needed = (stream_len + HS_PAYLOAD_SIZE - 1) / HS_PAYLOAD_SIZE;
+
+		if (needed <= npages)
+		{
+			break;
+		}
+
+		hs_allocate_pages(rel, needed - npages, &runs, &nruns, &runs_capacity);
+		npages = needed;
 	}
 
-	npages = (stream_len + HS_PAYLOAD_SIZE - 1) / HS_PAYLOAD_SIZE;
 	hs_reserve_rowids(rel, rowids, &entry.stripe_id, &entry.first_rowid);
 
 	/* Lay out the stream: column chunks, column by column, then the footer */
-	stream = palloc(stream_len);
-	p = stream + data_len;
-	hdr = (HyperstripeFooterHeader *) p;
+	stream = palloc0((Size) npages * HS_PAYLOAD_SIZE);
+	footer = stream + data_len;
+	hdr = (HyperstripeFooterHeader *) footer;
 	hdr->magic = HS_MAGIC_FOOTER;
+	hdr->version = HS_FOOTER_VERSION;
+	hdr->kind = HS_STRIPE_COLUMNAR;
 	hdr->nsegments = writer->nsegments;
 	hdr->natts = writer->natts;
 	hdr->ndata = writer->ndata;
-	p += MAXALIGN(sizeof(HyperstripeFooterHeader));
-	fattrs = (HyperstripeAttr *) p;
-	memcpy(fattrs, writer->attrs, sizeof(HyperstripeAttr) * writer->natts);
+	hdr->nruns = nruns;
+	hdr->nsegmentby = writer->settings.nsegmentby;
+	hdr->norderby = writer->settings.norderby;
+	hdr->ngroups = ngroups;
+	p = footer + MAXALIGN(sizeof(HyperstripeFooterHeader));
+	memcpy(p, writer->attrs, sizeof(HyperstripeAttr) * writer->natts);
 	p += MAXALIGN(sizeof(HyperstripeAttr) * writer->natts);
+	memcpy(p, runs, sizeof(HyperstripeRun) * nruns);
+	p += MAXALIGN(sizeof(HyperstripeRun) * nruns);
+	attnums = (int16 *) p;
+	orderby_flags = (uint8 *) (attnums + writer->settings.nsegmentby + writer->settings.norderby);
+
+	for (int i = 0; i < writer->settings.nsegmentby; i++)
+	{
+		attnums[i] = writer->settings.segmentby[i];
+	}
+
+	for (int i = 0; i < writer->settings.norderby; i++)
+	{
+		attnums[writer->settings.nsegmentby + i] = writer->settings.orderby[i];
+		orderby_flags[i] = (writer->settings.orderby_desc[i] ? HS_ORDERBY_DESC : 0) |
+						   (writer->settings.orderby_nullsfirst[i] ? HS_ORDERBY_NULLSFIRST : 0);
+	}
+
+	p += MAXALIGN(sizeof(int16) * (writer->settings.nsegmentby + writer->settings.norderby) +
+				  writer->settings.norderby);
+	memcpy(p, group_start, sizeof(uint32) * ngroups);
+	p += MAXALIGN(sizeof(uint32) * ngroups);
 	fsegs = (HyperstripeSegment *) p;
 	p += MAXALIGN(sizeof(HyperstripeSegment) * writer->nsegments);
 	fchunks = (HyperstripeChunk *) p;
 	p += MAXALIGN(sizeof(HyperstripeChunk) * writer->nsegments * writer->ndata);
-	hdr->meta_offset = p - (stream + data_len);
+	hdr->stats_offset = p - footer;
+	memcpy(p, stats, stats->t_len);
+	p += MAXALIGN(stats->t_len);
+	hdr->meta_offset = p - footer;
 
 	{
 		Size offset = 0;
@@ -1100,7 +1793,7 @@ hs_writer_flush_stripe(HyperstripeWriter *writer)
 
 		fsegs[s].first_rowid = rowid;
 		fsegs[s].nrows = seg->nrows;
-		fsegs[s].meta_offset = p - (stream + data_len) - hdr->meta_offset;
+		fsegs[s].meta_offset = p - footer - hdr->meta_offset;
 		memcpy(p, seg->meta, seg->meta->t_len);
 		p += MAXALIGN(seg->meta->t_len);
 		rowid += TYPEALIGN(HS_ROWS_PER_BLOCK, seg->nrows);
@@ -1108,39 +1801,86 @@ hs_writer_flush_stripe(HyperstripeWriter *writer)
 
 	Assert(p == stream + stream_len);
 
-	/* Write the pages */
-	buffers = hs_allocate_pages(rel, npages);
-	entry.first_block = BufferGetBlockNumber(buffers[0]);
+	/*
+	 * Write the pages, chained, each with the number of pages left in its
+	 * run for readers to prefetch.
+	 */
+	seqno = 0;
 
-	for (uint32 i = 0; i < npages; i++)
+	for (int r = 0; r < nruns; r++)
 	{
-		Page page = BufferGetPage(buffers[i]);
-		const Size offset = (Size) i * HS_PAYLOAD_SIZE;
-		const Size n = Min(stream_len - offset, HS_PAYLOAD_SIZE);
-
-		START_CRIT_SECTION();
-		hs_page_init(page, HS_MAGIC_DATA, entry.stripe_id, i);
-		memcpy(hs_page_payload(page), stream + offset, n);
-		hs_page_trailer(page)->used = n;
-		MarkBufferDirty(buffers[i]);
-
-		if (RelationNeedsWAL(rel))
+		for (uint32 i = 0; i < runs[r].npages; i++, seqno++)
 		{
-			log_newpage_buffer(buffers[i], true);
-		}
+			const BlockNumber blkno = runs[r].start + i;
+			const Size offset = (Size) seqno * HS_PAYLOAD_SIZE;
+			const Size n = offset < stream_len ? Min(stream_len - offset, HS_PAYLOAD_SIZE) : 0;
+			Buffer buf = ReadBufferExtended(rel, MAIN_FORKNUM, blkno, RBM_ZERO_AND_LOCK, NULL);
+			Page page = BufferGetPage(buf);
+			HyperstripePageTrailer *trailer;
 
-		END_CRIT_SECTION();
-		UnlockReleaseBuffer(buffers[i]);
+			if (offset <= data_len && data_len < offset + HS_PAYLOAD_SIZE)
+			{
+				entry.footer_block = blkno;
+			}
+
+			START_CRIT_SECTION();
+			hs_page_init(page, HS_MAGIC_DATA, entry.stripe_id, seqno);
+			memcpy(hs_page_payload(page), stream + offset, n);
+			trailer = hs_page_trailer(page);
+			trailer->used = n;
+			trailer->run_left = runs[r].npages - i - 1;
+
+			if (i + 1 < runs[r].npages)
+			{
+				trailer->next = blkno + 1;
+			}
+			else if (r + 1 < nruns)
+			{
+				trailer->next = runs[r + 1].start;
+			}
+
+			MarkBufferDirty(buf);
+
+			if (RelationNeedsWAL(rel))
+			{
+				log_newpage_buffer(buf, true);
+			}
+
+			END_CRIT_SECTION();
+			UnlockReleaseBuffer(buf);
+		}
 	}
 
+	entry.kind = HS_STRIPE_COLUMNAR;
 	entry.nsegments = writer->nsegments;
 	entry.xmin = GetCurrentTransactionId();
 	entry.xmax = InvalidTransactionId;
 	entry.end_rowid = entry.first_rowid + rowids;
 	entry.nrows = writer->stripe_rows;
+	entry.first_run = runs[0];
 	entry.npages = npages;
+	entry.nruns = nruns;
 	entry.footer_offset = data_len;
 	entry.footer_len = footer_len;
+
+	if (writer->summary_min_attoff >= 0 && writer->summary_max_attoff >= 0)
+	{
+		Datum *values = palloc(sizeof(Datum) * writer->natts);
+		bool *nulls = palloc(sizeof(bool) * writer->natts);
+		const int minoff = writer->summary_min_attoff;
+		const int maxoff = writer->summary_max_attoff;
+
+		hs_deform_minimal(writer->compressed_desc, stats, values, nulls);
+
+		if (!nulls[minoff] && !nulls[maxoff])
+		{
+			entry.flags |= HS_DIRENT_SUMMARY;
+			entry.summary_attno = writer->attrs[minoff].attnum;
+			entry.summary_min = hs_summary_value(writer->attrs[minoff].typid, values[minoff]);
+			entry.summary_max = hs_summary_value(writer->attrs[maxoff].typid, values[maxoff]);
+		}
+	}
+
 	hs_directory_append(rel, &entry);
 	CacheInvalidateRelcache(rel);
 

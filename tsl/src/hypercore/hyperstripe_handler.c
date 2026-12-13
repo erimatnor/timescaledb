@@ -495,6 +495,11 @@ hs_build_attrs(Relation rel, CompressionSettings *settings, TupleDesc cdesc)
 static bool
 hs_stripe_is_committed(const HyperstripeDirEntry *entry)
 {
+	if (entry->flags & HS_DIRENT_DEAD)
+	{
+		return false;
+	}
+
 	return entry->xmin == FrozenTransactionId || TransactionIdIsCurrentTransactionId(entry->xmin) ||
 		   (!TransactionIdIsInProgress(entry->xmin) && TransactionIdDidCommit(entry->xmin));
 }
@@ -632,6 +637,15 @@ hs_scan_claim_segment(HyperstripeScanDesc scan)
 	return true;
 }
 
+static int
+hs_run_cmp(const void *a, const void *b)
+{
+	const HyperstripeRun *ra = a;
+	const HyperstripeRun *rb = b;
+
+	return pg_cmp_u32(ra->start, rb->start);
+}
+
 /*
  * Compute the block ranges of the row pages: all pages after the metapage
  * that are not stripe pages. Directory pages are included, since heapam
@@ -643,27 +657,46 @@ hs_scan_compute_ranges(HyperstripeScanDesc scan)
 	Relation rel = scan->rs_base.rs_rd;
 	const BlockNumber nblocks = RelationGetNumberOfBlocks(rel);
 	BlockNumber next = HS_METAPAGE_BLKNO + 1;
-	int max = scan->dir->nentries + 1;
+	HyperstripeRun *runs;
+	int nruns = 0;
+	int max = 1;
+
+	for (int i = 0; i < scan->dir->nentries; i++)
+	{
+		max += scan->dir->entries[i].nruns;
+	}
+
+	runs = palloc(sizeof(HyperstripeRun) * max);
+
+	/* Stripes can be interleaved with each other and with row pages */
+	for (int i = 0; i < scan->dir->nentries; i++)
+	{
+		const HyperstripeDirEntry *entry = &scan->dir->entries[i];
+		HyperstripeRun *eruns = hs_entry_runs(rel, entry, CurrentMemoryContext);
+
+		memcpy(&runs[nruns], eruns, sizeof(HyperstripeRun) * entry->nruns);
+		nruns += entry->nruns;
+		pfree(eruns);
+	}
+
+	qsort(runs, nruns, sizeof(HyperstripeRun), hs_run_cmp);
 
 	scan->range_start = MemoryContextAlloc(scan->mcxt, sizeof(BlockNumber) * max);
 	scan->range_len = MemoryContextAlloc(scan->mcxt, sizeof(BlockNumber) * max);
 	scan->nranges = 0;
 
-	/* Stripes are in block order, since they are written in row id order */
-	for (int i = 0; i < scan->dir->nentries; i++)
+	for (int i = 0; i < nruns; i++)
 	{
-		const HyperstripeDirEntry *entry = &scan->dir->entries[i];
+		Assert(runs[i].start >= next);
 
-		Assert(entry->first_block >= next);
-
-		if (entry->first_block > next)
+		if (runs[i].start > next)
 		{
 			scan->range_start[scan->nranges] = next;
-			scan->range_len[scan->nranges] = entry->first_block - next;
+			scan->range_len[scan->nranges] = runs[i].start - next;
 			scan->nranges++;
 		}
 
-		next = entry->first_block + entry->npages;
+		next = runs[i].start + runs[i].npages;
 	}
 
 	if (nblocks > next)
@@ -672,6 +705,8 @@ hs_scan_compute_ranges(HyperstripeScanDesc scan)
 		scan->range_len[scan->nranges] = nblocks - next;
 		scan->nranges++;
 	}
+
+	pfree(runs);
 }
 
 /*
@@ -1642,7 +1677,7 @@ hs_conversion_finish(Relation rel)
 
 	tuplesort_performsort(conv->tuplesort);
 	hs_write_settings(rel, &conv->hs_settings);
-	hswriter = hs_writer_begin(rel, conv->cdesc, conv->attrs);
+	hswriter = hs_writer_begin(rel, &conv->hs_settings, conv->cdesc, conv->attrs);
 	writer.insert_func = hs_conversion_insert;
 	writer.insert_arg = hswriter;
 	row_compressor_init(&compressor, conv->settings, RelationGetDescr(rel), conv->cdesc);
@@ -1791,6 +1826,29 @@ hyperstripe_vacuum_rel(Relation rel, VacuumParams *params, BufferAccessStrategy 
 	memcpy(&hparams, params, sizeof(hparams));
 	hparams.truncate = VACOPTVALUE_DISABLED;
 	WITH_HEAPAM(rel, heapam->relation_vacuum(rel, &hparams, bstrategy));
+
+	/*
+	 * Freeze the stripes that all see, and mark aborted stripes dead, so that
+	 * their xmins need not be looked up after the commit log is truncated.
+	 * The heap vacuum set relfrozenxid from the row pages only, at most its
+	 * own horizon, which is not newer than the one here.
+	 *
+	 * TODO: a crash between the two, or a horizon that moves backwards, can
+	 * leave a stripe xmin older than relfrozenxid. Cap relfrozenxid by the
+	 * oldest unfrozen stripe xmin instead.
+	 */
+	hs_freeze_stripes(rel, GetOldestNonRemovableTransactionId(rel));
+}
+
+/*
+ * Values too large for a row page are toasted in a heap relation. Stripes
+ * do not need TOAST: a column chunk larger than a page continues on the
+ * next page of the stripe.
+ */
+static Oid
+hyperstripe_relation_toast_am(Relation rel)
+{
+	return HEAP_TABLE_AM_OID;
 }
 
 /*
@@ -2130,6 +2188,7 @@ hyperstripe_routine(void)
 		methods->finish_bulk_insert = hyperstripe_finish_bulk_insert;
 		methods->relation_copy_for_cluster = hyperstripe_relation_copy_for_cluster;
 		methods->relation_vacuum = hyperstripe_vacuum_rel;
+		methods->relation_toast_am = hyperstripe_relation_toast_am;
 		methods->scan_analyze_next_block = hyperstripe_scan_analyze_next_block;
 		methods->scan_analyze_next_tuple = hyperstripe_scan_analyze_next_tuple;
 		methods->index_build_range_scan = hyperstripe_index_build_range_scan;
