@@ -2319,7 +2319,8 @@ ts_sbtree_handler(PG_FUNCTION_ARGS)
 	IndexAmRoutine *amroutine = makeNode(IndexAmRoutine);
 
 	amroutine->amstrategies = 5;
-	amroutine->amsupport = 1;
+	/* Room for the equalimage function, which enables deduplication */
+	amroutine->amsupport = BTNProcs;
 	amroutine->amoptsprocnum = 0;
 	amroutine->amcanorder = true;
 	amroutine->amcanorderbyop = false;

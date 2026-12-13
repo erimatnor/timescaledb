@@ -669,7 +669,7 @@ DEBUG:  migrating table "_hyper_1_1_chunk" to hypercore
 DEBUG:  building index "_hyper_1_1_chunk_test2_device_id_created_at_idx" on table "_hyper_1_1_chunk" serially
 DEBUG:  index "_hyper_1_1_chunk_test2_device_id_created_at_idx" can safely use deduplication
 DEBUG:  building index "_hyper_1_1_chunk_test2_created_at_idx" on table "_hyper_1_1_chunk" serially
-DEBUG:  index "_hyper_1_1_chunk_test2_created_at_idx" cannot use deduplication
+DEBUG:  index "_hyper_1_1_chunk_test2_created_at_idx" can safely use deduplication
 select * from test_chunk_info where chunk = :'alter_chunk'::regclass;
 LOG:  statement: select * from test_chunk_info where chunk = '_timescaledb_internal._hyper_1_1_chunk'::regclass;
 -[ RECORD 1 ]---------+---------------------------------------

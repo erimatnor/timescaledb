@@ -482,7 +482,8 @@ DEFAULT FOR TYPE int2 USING sparse_btree AS
 	OPERATOR 3 = (int2, int2),
 	OPERATOR 4 >= (int2, int2),
 	OPERATOR 5 > (int2, int2),
-	FUNCTION 1 (int2, int2) btint2cmp(int2, int2);
+	FUNCTION 1 (int2, int2) btint2cmp(int2, int2),
+	FUNCTION 4 (int2, int2) btequalimage(oid);
 
 CREATE OPERATOR CLASS int4_sbtree_ops
 DEFAULT FOR TYPE int4 USING sparse_btree AS
@@ -491,7 +492,8 @@ DEFAULT FOR TYPE int4 USING sparse_btree AS
 	OPERATOR 3 = (int4, int4),
 	OPERATOR 4 >= (int4, int4),
 	OPERATOR 5 > (int4, int4),
-	FUNCTION 1 (int4, int4) btint4cmp(int4, int4);
+	FUNCTION 1 (int4, int4) btint4cmp(int4, int4),
+	FUNCTION 4 (int4, int4) btequalimage(oid);
 
 CREATE OPERATOR CLASS int8_sbtree_ops
 DEFAULT FOR TYPE int8 USING sparse_btree AS
@@ -500,7 +502,8 @@ DEFAULT FOR TYPE int8 USING sparse_btree AS
 	OPERATOR 3 = (int8, int8),
 	OPERATOR 4 >= (int8, int8),
 	OPERATOR 5 > (int8, int8),
-	FUNCTION 1 (int8, int8) btint8cmp(int8, int8);
+	FUNCTION 1 (int8, int8) btint8cmp(int8, int8),
+	FUNCTION 4 (int8, int8) btequalimage(oid);
 
 CREATE OPERATOR CLASS float4_sbtree_ops
 DEFAULT FOR TYPE float4 USING sparse_btree AS
@@ -527,7 +530,8 @@ DEFAULT FOR TYPE timestamptz USING sparse_btree AS
 	OPERATOR 3 = (timestamptz, timestamptz),
 	OPERATOR 4 >= (timestamptz, timestamptz),
 	OPERATOR 5 > (timestamptz, timestamptz),
-	FUNCTION 1 (timestamptz, timestamptz) timestamptz_cmp(timestamptz, timestamptz);
+	FUNCTION 1 (timestamptz, timestamptz) timestamptz_cmp(timestamptz, timestamptz),
+	FUNCTION 4 (timestamptz, timestamptz) btequalimage(oid);
 
 CREATE OPERATOR CLASS timestamp_sbtree_ops
 DEFAULT FOR TYPE timestamp USING sparse_btree AS
@@ -536,7 +540,8 @@ DEFAULT FOR TYPE timestamp USING sparse_btree AS
 	OPERATOR 3 = (timestamp, timestamp),
 	OPERATOR 4 >= (timestamp, timestamp),
 	OPERATOR 5 > (timestamp, timestamp),
-	FUNCTION 1 (timestamp, timestamp) timestamp_cmp(timestamp, timestamp);
+	FUNCTION 1 (timestamp, timestamp) timestamp_cmp(timestamp, timestamp),
+	FUNCTION 4 (timestamp, timestamp) btequalimage(oid);
 
 CREATE OPERATOR CLASS date_sbtree_ops
 DEFAULT FOR TYPE date USING sparse_btree AS
@@ -545,7 +550,8 @@ DEFAULT FOR TYPE date USING sparse_btree AS
 	OPERATOR 3 = (date, date),
 	OPERATOR 4 >= (date, date),
 	OPERATOR 5 > (date, date),
-	FUNCTION 1 (date, date) date_cmp(date, date);
+	FUNCTION 1 (date, date) date_cmp(date, date),
+	FUNCTION 4 (date, date) btequalimage(oid);
 
 CREATE OPERATOR CLASS text_sbtree_ops
 DEFAULT FOR TYPE text USING sparse_btree AS
@@ -554,7 +560,8 @@ DEFAULT FOR TYPE text USING sparse_btree AS
 	OPERATOR 3 = (text, text),
 	OPERATOR 4 >= (text, text),
 	OPERATOR 5 > (text, text),
-	FUNCTION 1 (text, text) bttextcmp(text, text);
+	FUNCTION 1 (text, text) bttextcmp(text, text),
+	FUNCTION 4 (text, text) btvarstrequalimage(oid);
 
 -- Default operator classes for the zonemap sparse index. Zonemap entries
 -- store min/max per column and only need a comparison function, so one
