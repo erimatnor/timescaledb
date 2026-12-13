@@ -500,3 +500,21 @@ from pg_class cl join pg_am am on (am.oid = cl.relam)
 where cl.oid = :'chunk'::regclass;
 
 select * from customam order by time;
+
+-- A BRIN index created before the chunk is converted to the Hypercore TAM
+-- is kept, but it only covers the non-compressed rows, since the TAM has no
+-- bitmap scans to use it. Covering the compressed rows would make it huge,
+-- since their TIDs have the highest bit of the block number set.
+create table brin_readings(time timestamptz not null, device int, temp float);
+select create_hypertable('brin_readings', 'time', create_default_indexes => false);
+alter table brin_readings set (timescaledb.compress, timescaledb.compress_segmentby = 'device');
+insert into brin_readings
+select t, d, d * 0.5 from generate_series('2022-06-01'::timestamptz, '2022-06-01 12:00', '1 min') t,
+       generate_series(1, 4) d;
+create index brin_readings_temp_idx on brin_readings using brin (temp);
+select count(compress_chunk(ch, hypercore_use_access_method => true))
+from show_chunks('brin_readings') ch;
+select indexrelid::regclass as brin_index, pg_relation_size(indexrelid) < 100000 as is_small
+from pg_index i join show_chunks('brin_readings') ch on i.indrelid = ch;
+select count(*) from brin_readings where temp = 1.5;
+drop table brin_readings;

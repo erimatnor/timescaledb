@@ -4,6 +4,7 @@
  * LICENSE-TIMESCALE for a copy of the license.
  */
 #include <postgres.h>
+#include <access/amapi.h>
 #include <access/attnum.h>
 #include <access/heapam.h>
 #include <access/hio.h>
@@ -3757,6 +3758,12 @@ hypercore_index_build_range_scan(Relation relation, Relation indexRelation, Inde
 		snapshot = scan->rs_snapshot;
 	}
 
+	/*
+	 * The heap index builds below scan the relations with the scans started
+	 * above, which already obey allow_sync. Heap asserts that allow_sync is
+	 * set when it gets a scan, as for a parallel build, so pass true. Index
+	 * AMs like BRIN build with allow_sync false.
+	 */
 	HypercoreScanDescData *hscan = (HypercoreScanDescData *) scan;
 	EState *estate = CreateExecutorState();
 	Relation crel = hscan->compressed_rel;
@@ -3959,27 +3966,40 @@ hypercore_index_build_range_scan(Relation relation, Relation indexRelation, Inde
 	icstate.sbtree_meta_base = sbtree_meta_base;
 	icstate.sbtree_meta_cols = distinct_cols;
 
-	/* Call heap's index_build_range_scan() on the compressed relation. The
-	 * custom callback we give it will "unwrap" the compressed segments into
-	 * individual tuples. Therefore, we cannot use the tuple count returned by
-	 * the function since it only represents the number of compressed
-	 * tuples. Instead, tuples are counted in the callback state. */
-	crel->rd_tableam->index_build_range_scan(crel,
-											 indexRelation,
-											 &compress_iinfo,
-											 allow_sync,
-											 anyvisible,
-											 progress,
-											 start_blockno,
-											 numblocks,
-											 hypercore_index_build_callback,
-											 &icstate,
-											 hscan->cscan_desc);
+	/*
+	 * An index that can only be scanned with bitmap scans, like BRIN, is
+	 * never used on Hypercore TAM chunks, which do not support bitmap heap
+	 * scans. Indexing the compressed rows would only cost time and space: a
+	 * BRIN index summarizes block ranges up to the highest block number of
+	 * the indexed TIDs, and compressed TIDs have the highest bit of the
+	 * block number set. Index only the non-compressed rows, as such an index
+	 * on an empty compressed chunk would.
+	 */
+	if (indexRelation->rd_indam->amgettuple != NULL)
+	{
+		/* Call heap's index_build_range_scan() on the compressed relation.
+		 * The custom callback we give it will "unwrap" the compressed
+		 * segments into individual tuples. Therefore, we cannot use the
+		 * tuple count returned by the function since it only represents the
+		 * number of compressed tuples. Instead, tuples are counted in the
+		 * callback state. */
+		crel->rd_tableam->index_build_range_scan(crel,
+												 indexRelation,
+												 &compress_iinfo,
+												 /* allow_sync = */ true,
+												 anyvisible,
+												 progress,
+												 start_blockno,
+												 numblocks,
+												 hypercore_index_build_callback,
+												 &icstate,
+												 hscan->cscan_desc);
 
-	/* Heap's index_build_range_scan() ended the scan, so set the scan
-	 * descriptor to NULL here in order to not try to close it again in our
-	 * own table_endscan(). */
-	hscan->cscan_desc = NULL;
+		/* Heap's index_build_range_scan() ended the scan, so set the scan
+		 * descriptor to NULL here in order to not try to close it again in
+		 * our own table_endscan(). */
+		hscan->cscan_desc = NULL;
+	}
 
 	FreeExecutorState(icstate.estate);
 	ExecDropSingleTupleTableSlot(icstate.slot);
@@ -3993,7 +4013,7 @@ hypercore_index_build_range_scan(Relation relation, Relation indexRelation, Inde
 	double ntuples = relation->rd_tableam->index_build_range_scan(relation,
 																  indexRelation,
 																  indexInfo,
-																  allow_sync,
+																  /* allow_sync = */ true,
 																  anyvisible,
 																  progress,
 																  start_blockno,
