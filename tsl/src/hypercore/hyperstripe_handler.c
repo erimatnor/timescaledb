@@ -242,6 +242,10 @@ typedef struct HyperstripeScanDescData
 	int segment;
 	bool reset;
 
+	/* Parallel scans: ordinal of the next segment and the claimed segment */
+	uint64 next_ordinal;
+	uint64 claimed;
+
 	/* Ranges of row pages */
 	int nranges;
 	int range;
@@ -264,6 +268,79 @@ typedef struct HyperstripeScanDescData
 } HyperstripeScanDescData;
 
 typedef HyperstripeScanDescData *HyperstripeScanDesc;
+
+/*
+ * Shared state of a parallel scan. Heapam scans the whole relation in
+ * parallel for the rows of row pages, since it finds no tuples on the other
+ * pages. The participants claim segments of stripes one at a time by their
+ * ordinal in the order of the directory, which they all see the same.
+ */
+typedef struct HyperstripeParallelScanDescData
+{
+	ParallelBlockTableScanDescData heap; /* Must be first */
+	pg_atomic_uint64 next_segment;
+} HyperstripeParallelScanDescData;
+
+typedef HyperstripeParallelScanDescData *HyperstripeParallelScanDesc;
+
+#define HS_NO_CLAIM PG_UINT64_MAX
+
+static Size
+hyperstripe_parallelscan_estimate(Relation rel)
+{
+	return sizeof(HyperstripeParallelScanDescData);
+}
+
+static Size
+hyperstripe_parallelscan_initialize(Relation rel, ParallelTableScanDesc pscan)
+{
+	HyperstripeParallelScanDesc hpscan = (HyperstripeParallelScanDesc) pscan;
+
+	table_block_parallelscan_initialize(rel, pscan);
+	pg_atomic_init_u64(&hpscan->next_segment, 0);
+
+	return sizeof(HyperstripeParallelScanDescData);
+}
+
+static void
+hyperstripe_parallelscan_reinitialize(Relation rel, ParallelTableScanDesc pscan)
+{
+	HyperstripeParallelScanDesc hpscan = (HyperstripeParallelScanDesc) pscan;
+
+	table_block_parallelscan_reinitialize(rel, pscan);
+	pg_atomic_write_u64(&hpscan->next_segment, 0);
+}
+
+/*
+ * Check if the next segment in the order of the scan is for this
+ * participant of the scan. Every segment of a visible stripe counts, also
+ * those that the scankeys exclude, so that all participants count the same.
+ */
+static bool
+hs_scan_claim_segment(HyperstripeScanDesc scan)
+{
+	HyperstripeParallelScanDesc hpscan = (HyperstripeParallelScanDesc) scan->rs_base.rs_parallel;
+	const uint64 ordinal = scan->next_ordinal++;
+
+	if (hpscan == NULL)
+	{
+		return true;
+	}
+
+	if (scan->claimed == HS_NO_CLAIM)
+	{
+		scan->claimed = pg_atomic_fetch_add_u64(&hpscan->next_segment, 1);
+	}
+
+	if (ordinal != scan->claimed)
+	{
+		Assert(ordinal < scan->claimed);
+		return false;
+	}
+
+	scan->claimed = HS_NO_CLAIM;
+	return true;
+}
 
 /*
  * Compute the block ranges of the row pages: all pages after the metapage
@@ -509,14 +586,6 @@ hyperstripe_beginscan(Relation rel, Snapshot snapshot, int nkeys, ScanKey keys,
 	MemoryContext oldmcxt;
 	const uint32 scan_types = SO_TYPE_SEQSCAN | SO_TYPE_ANALYZE;
 
-	if (pscan != NULL)
-	{
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("parallel scans of \"%s\" are not supported",
-						RelationGetRelationName(rel))));
-	}
-
 	if ((flags & (SO_TYPE_BITMAPSCAN | SO_TYPE_SAMPLESCAN | SO_TYPE_TIDRANGESCAN)) != 0 ||
 		((flags & scan_types) == 0 && (flags & SO_TYPE_TIDSCAN) == 0))
 	{
@@ -534,7 +603,7 @@ hyperstripe_beginscan(Relation rel, Snapshot snapshot, int nkeys, ScanKey keys,
 	scan->rs_base.rs_snapshot = snapshot;
 	scan->rs_base.rs_nkeys = nkeys;
 	scan->rs_base.rs_flags = flags;
-	scan->rs_base.rs_parallel = NULL;
+	scan->rs_base.rs_parallel = pscan;
 	scan->mcxt = mcxt;
 	scan->parent_mcxt = oldmcxt;
 
@@ -544,25 +613,41 @@ hyperstripe_beginscan(Relation rel, Snapshot snapshot, int nkeys, ScanKey keys,
 		memcpy(scan->rs_base.rs_key, keys, sizeof(ScanKeyData) * nkeys);
 	}
 
-	/*
-	 * The heap scan reads ranges of row pages, so it cannot start at a
-	 * synchronized position. It owns the snapshot of the scan.
-	 */
-	scan->heapscan = heapam->scan_begin(rel, snapshot, nkeys, keys, NULL, flags & ~SO_ALLOW_SYNC);
 	scan->dir = hs_directory_read(rel, mcxt);
 	scan->phase = HS_SCAN_STRIPES;
 	scan->stripe = -1;
 	scan->segment = -1;
+	scan->claimed = HS_NO_CLAIM;
 	scan->an_segment = scan->an_segment_end = 0;
 
-	if ((flags & SO_TYPE_ANALYZE) == 0)
+	if (pscan != NULL)
 	{
-		hs_scan_compute_ranges(scan);
+		/*
+		 * A parallel heap scan cannot be limited to ranges of blocks, so it
+		 * reads all pages as one range.
+		 */
+		scan->heapscan = heapam->scan_begin(rel, snapshot, nkeys, keys, pscan, flags);
+		scan->nranges = 1;
 		hs_scan_init_keys(scan);
+	}
+	else
+	{
+		/*
+		 * The heap scan reads ranges of row pages, so it cannot start at a
+		 * synchronized position. It owns the snapshot of the scan.
+		 */
+		scan->heapscan =
+			heapam->scan_begin(rel, snapshot, nkeys, keys, NULL, flags & ~SO_ALLOW_SYNC);
 
-		if (scan->nranges > 0)
+		if ((flags & SO_TYPE_ANALYZE) == 0)
 		{
-			hs_scan_start_range(scan);
+			hs_scan_compute_ranges(scan);
+			hs_scan_init_keys(scan);
+
+			if (scan->nranges > 0)
+			{
+				hs_scan_start_range(scan);
+			}
 		}
 	}
 
@@ -608,10 +693,12 @@ hyperstripe_rescan(TableScanDesc sscan, ScanKey key, bool set_params, bool allow
 	scan->phase = HS_SCAN_STRIPES;
 	scan->stripe = -1;
 	scan->segment = -1;
+	scan->next_ordinal = 0;
+	scan->claimed = HS_NO_CLAIM;
 	scan->range = 0;
 	scan->reset = true;
 
-	if (scan->nranges > 0)
+	if (scan->nranges > 0 && scan->rs_base.rs_parallel == NULL)
 	{
 		hs_scan_start_range(scan);
 	}
@@ -623,7 +710,12 @@ hyperstripe_endscan(TableScanDesc sscan)
 	HyperstripeScanDesc scan = (HyperstripeScanDesc) sscan;
 
 	hs_scan_release_footers(scan);
-	heapam->scan_end(scan->heapscan);
+
+	if (scan->heapscan != NULL)
+	{
+		heapam->scan_end(scan->heapscan);
+	}
+
 	MemoryContextDelete(scan->mcxt);
 }
 
@@ -666,7 +758,8 @@ hs_scan_next_segment(HyperstripeScanDesc scan, TupleTableSlot *slot)
 
 		CHECK_FOR_INTERRUPTS();
 
-		if (hs_segment_matches_keys(scan, scan->footer, scan->segment))
+		if (hs_scan_claim_segment(scan) &&
+			hs_segment_matches_keys(scan, scan->footer, scan->segment))
 		{
 			hs_slot_store_segment(slot, rel, scan->footer, scan->segment, 1);
 			return true;
@@ -691,6 +784,7 @@ hs_scan_next_row(HyperstripeScanDesc scan, TupleTableSlot *slot)
 
 		if (++scan->range < scan->nranges)
 		{
+			Assert(scan->rs_base.rs_parallel == NULL);
 			heapam->scan_rescan(scan->heapscan, NULL, false, false, false, false);
 			hs_scan_start_range(scan);
 		}
@@ -1536,9 +1630,11 @@ hyperstripe_index_build_range_scan(Relation rel, Relation index, IndexInfo *inde
 								   IndexBuildCallback callback, void *callback_state,
 								   TableScanDesc scan)
 {
+	HyperstripeScanDesc hscan = (HyperstripeScanDesc) scan;
+	TableScanDesc heapscan = NULL;
 	double ntuples = 0;
 
-	if (index->rd_rel->relam == BRIN_AM_OID || scan != NULL || start_blockno != 0 ||
+	if (index->rd_rel->relam == BRIN_AM_OID || start_blockno != 0 ||
 		numblocks != InvalidBlockNumber)
 	{
 		ereport(ERROR,
@@ -1547,20 +1643,32 @@ hyperstripe_index_build_range_scan(Relation rel, Relation index, IndexInfo *inde
 						RelationGetRelationName(rel))));
 	}
 
+	/*
+	 * A parallel build passes a parallel scan. Heapam takes its heap scan
+	 * and ends it, and the segments of the stripes are claimed through it.
+	 */
+	if (hscan != NULL)
+	{
+		Assert(hscan->rs_base.rs_parallel != NULL);
+		heapscan = hscan->heapscan;
+		hscan->heapscan = NULL;
+	}
+
 	WITH_HEAPAM(rel,
 				ntuples = heapam->index_build_range_scan(rel,
 														 index,
 														 indexInfo,
-														 false,
+														 hscan != NULL ? allow_sync : false,
 														 anyvisible,
 														 progress,
 														 0,
 														 InvalidBlockNumber,
 														 callback,
 														 callback_state,
-														 NULL));
+														 heapscan));
 
-	HyperstripeDirectory *dir = hs_directory_read(rel, CurrentMemoryContext);
+	HyperstripeDirectory *dir =
+		hscan != NULL ? hscan->dir : hs_directory_read(rel, CurrentMemoryContext);
 	EState *estate = CreateExecutorState();
 	ExprContext *econtext = GetPerTupleExprContext(estate);
 	TupleTableSlot *slot = MakeSingleTupleTableSlot(RelationGetDescr(rel), &TTSOpsArrowTuple);
@@ -1584,6 +1692,11 @@ hyperstripe_index_build_range_scan(Relation rel, Relation index, IndexInfo *inde
 
 		for (int s = 0; s < footer->nsegments; s++)
 		{
+			if (hscan != NULL && !hs_scan_claim_segment(hscan))
+			{
+				continue;
+			}
+
 			hs_slot_store_segment(slot, rel, footer, s, 1);
 
 			do
@@ -1608,6 +1721,12 @@ hyperstripe_index_build_range_scan(Relation rel, Relation index, IndexInfo *inde
 
 	ExecDropSingleTupleTableSlot(slot);
 	FreeExecutorState(estate);
+
+	/* The caller of a parallel build leaves the scan to end here */
+	if (hscan != NULL)
+	{
+		hyperstripe_endscan(scan);
+	}
 
 	return ntuples;
 }
@@ -1724,6 +1843,9 @@ hyperstripe_routine(void)
 		methods->index_build_range_scan = hyperstripe_index_build_range_scan;
 		methods->index_validate_scan = hyperstripe_index_validate_scan;
 		methods->relation_estimate_size = hyperstripe_relation_estimate_size;
+		methods->parallelscan_estimate = hyperstripe_parallelscan_estimate;
+		methods->parallelscan_initialize = hyperstripe_parallelscan_initialize;
+		methods->parallelscan_reinitialize = hyperstripe_parallelscan_reinitialize;
 		methods->scan_bitmap_next_tuple = NULL;
 		methods->scan_sample_next_block = hyperstripe_scan_sample_next_block;
 		methods->scan_sample_next_tuple = hyperstripe_scan_sample_next_tuple;

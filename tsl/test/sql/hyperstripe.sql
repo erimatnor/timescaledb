@@ -117,6 +117,32 @@ VACUUM readings;
 UNION ALL
 (SELECT * FROM actual EXCEPT SELECT * FROM expected);
 
+-- Parallel index build and parallel scans
+INSERT INTO readings SELECT '2024-01-01 13:00'::timestamptz + i * interval '1 ms', 51, i, 'y'
+FROM generate_series(1, 1000) i;
+DROP INDEX _timescaledb_internal.readings_device_time;
+ALTER TABLE :chunk SET (parallel_workers = 2);
+SET max_parallel_maintenance_workers = 2;
+CREATE UNIQUE INDEX readings_device_time ON :chunk (device, time);
+RESET max_parallel_maintenance_workers;
+ALTER TABLE :chunk RESET (parallel_workers);
+SET enable_seqscan = off;
+SET timescaledb.debug_enable_columnarscan = off;
+SELECT count(*) FROM readings WHERE device > 0;
+RESET enable_seqscan;
+RESET timescaledb.debug_enable_columnarscan;
+SET parallel_setup_cost = 0;
+SET parallel_tuple_cost = 0;
+SET min_parallel_table_scan_size = 0;
+SET max_parallel_workers_per_gather = 2;
+SELECT device, count(*), sum(temp) FROM readings GROUP BY device ORDER BY device;
+SELECT count(*) FROM readings WHERE device = 51;
+RESET parallel_setup_cost;
+RESET parallel_tuple_cost;
+RESET min_parallel_table_scan_size;
+RESET max_parallel_workers_per_gather;
+DELETE FROM readings WHERE device = 51;
+
 -- Conversion back to heap and decompress_chunk/compress_chunk
 ALTER TABLE :chunk SET ACCESS METHOD heap;
 SELECT count(*) FROM _timescaledb_catalog.compression_settings WHERE relid = :'chunk'::regclass;
