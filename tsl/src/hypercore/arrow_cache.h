@@ -99,7 +99,7 @@ typedef struct ArrowColumnCache
 	size_t maxsize;						 /* Current size limit */
 	size_t maxsize_limit;				 /* Limit that the size can grow to */
 	struct ArrowColumnCacheEntry *front[ARROW_CACHE_FRONT_SIZE]; /* Entries by TID hash */
-	ItemPointerData ghosts[ARROW_CACHE_GHOST_SIZE];				 /* Evicted segments by TID hash */
+	uint64 ghosts[ARROW_CACHE_GHOST_SIZE];						 /* Keys of evicted segments */
 	int refcount; /* Number of users of a shared cache, zero if not shared */
 } ArrowColumnCache;
 

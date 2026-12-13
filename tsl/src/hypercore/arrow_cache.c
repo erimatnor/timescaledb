@@ -29,7 +29,8 @@
 
 typedef struct ArrowColumnKey
 {
-	ItemPointerData ctid; /* Compressed TID for the compressed tuple. */
+	uint64 segment_key; /* The storage backend's key of the segment; 0 is
+						 * never a valid key */
 } ArrowColumnKey;
 
 /*
@@ -160,18 +161,17 @@ arrow_column_cache_unpin_entry(ArrowColumnCacheEntry *entry)
 }
 
 static inline uint32
-arrow_cache_front_index(const ItemPointerData *tid)
+arrow_cache_front_index(uint64 segment_key)
 {
-	const uint32 h = (ItemPointerGetBlockNumberNoCheck(tid) * 0x9E3779B1u) ^
-					 ItemPointerGetOffsetNumberNoCheck(tid);
+	const uint32 h = (uint32) ((segment_key * UINT64CONST(0x9E3779B97F4A7C15)) >> 32);
 
-	return (h ^ (h >> 16)) % ARROW_CACHE_FRONT_SIZE;
+	return h % ARROW_CACHE_FRONT_SIZE;
 }
 
 static inline uint32
-arrow_cache_ghost_index(const ItemPointerData *tid)
+arrow_cache_ghost_index(uint64 segment_key)
 {
-	return arrow_cache_front_index(tid) % ARROW_CACHE_GHOST_SIZE;
+	return arrow_cache_front_index(segment_key) % ARROW_CACHE_GHOST_SIZE;
 }
 
 void
@@ -238,12 +238,10 @@ release_decoding(ArrowColumnDecoding *decoding)
  */
 static void
 decompress_one_attr(ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *entry, AttrNumber attno,
-					AttrNumber cattno, uint32 nrows)
+					uint32 nrows)
 {
 	ArrowColumnCache *acache = aslot->acache;
 	const TupleDesc tupdesc = aslot->base.base.tts_tupleDescriptor;
-	const TupleDesc PG_USED_FOR_ASSERTS_ONLY compressed_tupdesc =
-		aslot->compressed_slot->tts_tupleDescriptor;
 	const int16 attoff = AttrNumberGetAttrOffset(attno);
 
 	Assert(!TupleDescAttr(tupdesc, attoff)->attisdropped &&
@@ -252,19 +250,14 @@ decompress_one_attr(ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *entry, At
 	/* Should never try to decompress a dropped attribute */
 	Ensure(!TupleDescAttr(tupdesc, attoff)->attisdropped,
 		   "cannot decompress dropped column %s",
-		   NameStr(TupleDescAttr(compressed_tupdesc, AttrNumberGetAttrOffset(cattno))->attname));
-
-	Assert(namestrcmp(&TupleDescAttr(tupdesc, attoff)->attname,
-					  NameStr(TupleDescAttr(compressed_tupdesc, AttrNumberGetAttrOffset(cattno))
-								  ->attname)) == 0);
+		   NameStr(TupleDescAttr(tupdesc, attoff)->attname));
 
 	/* Should not try to decompress something that is not compressed */
-	Assert(is_compressed_col(compressed_tupdesc, cattno));
+	Assert(!aslot->segmentby_attrs[attoff]);
 
-	TS_DEBUG_LOG("name: %s, attno: %d, cattno: %d, referenced: %s",
+	TS_DEBUG_LOG("name: %s, attno: %d, referenced: %s",
 				 NameStr(TupleDescAttr(tupdesc, attoff)->attname),
 				 attno,
-				 cattno,
 				 (!aslot->referenced_attrs || aslot->referenced_attrs[attoff]) ? "yes" : "no");
 
 	DECOMPRESS_CACHE_STATS_INCREMENT(decompress_calls);
@@ -280,7 +273,20 @@ decompress_one_attr(ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *entry, At
 	if (entry->arrow_arrays[attoff] == NULL)
 	{
 		bool isnull;
-		Datum value = slot_getattr(aslot->child_slot, cattno, &isnull);
+		bool copied;
+
+		/*
+		 * The storage backend returns the compressed value as a plain
+		 * varlena. If it has to copy it, for example to fetch it from TOAST,
+		 * the copy is in the entry's context and freed once the value is
+		 * decompressed, or with the context.
+		 */
+		Datum value = aslot->storage_ops->compressed_value(aslot,
+														   attoff,
+														   entry->mcxt,
+														   arrow_cache_decompression_mcxt(acache),
+														   &isnull,
+														   &copied);
 
 		/* Can this ever be NULL? */
 		if (!isnull)
@@ -288,42 +294,6 @@ decompress_one_attr(ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *entry, At
 			const Form_pg_attribute attr = TupleDescAttr(tupdesc, attoff);
 			ArrowChunkedDecoder *decoder = NULL;
 			void *compressed = NULL;
-
-			/*
-			 * Compressed data is almost always stored out of line. Fetch it
-			 * with the slot's detoaster, which keeps the TOAST index scan
-			 * open between segments, instead of starting a new index scan
-			 * for every value. The decompression functions reset their
-			 * temporary context, so the copy is in the entry's context and
-			 * freed once the value is decompressed, or with the context.
-			 */
-			struct varlena *detoasted = NULL;
-
-			if (VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(value)))
-			{
-				struct varatt_external toast_pointer;
-
-				/* The slot might have moved on to another relation */
-				VARATT_EXTERNAL_GET_POINTER(toast_pointer, DatumGetPointer(value));
-
-				if (aslot->detoaster.toastrel != NULL &&
-					RelationGetRelid(aslot->detoaster.toastrel) != toast_pointer.va_toastrelid)
-				{
-					detoaster_close(&aslot->detoaster);
-				}
-
-				/*
-				 * The index scan of the TOAST table allocates and frees in
-				 * the current context, which can be a bump context.
-				 */
-				MemoryContext oldmcxt =
-					MemoryContextSwitchTo(arrow_cache_decompression_mcxt(acache));
-				detoasted = detoaster_detoast_attr_copy((struct varlena *) DatumGetPointer(value),
-														&aslot->detoaster,
-														entry->mcxt);
-				MemoryContextSwitchTo(oldmcxt);
-				value = PointerGetDatum(detoasted);
-			}
 
 			if (nrows != UINT32_MAX)
 			{
@@ -364,9 +334,9 @@ decompress_one_attr(ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *entry, At
 			}
 
 			/* The chunked decoder reads a copy of its own */
-			if (detoasted != NULL && !entry->owns_mcxt)
+			if (copied && !entry->owns_mcxt)
 			{
-				pfree(detoasted);
+				pfree(DatumGetPointer(value));
 			}
 
 			DECOMPRESS_CACHE_STATS_INCREMENT(decompressions);
@@ -470,17 +440,16 @@ arrow_cache_clear_entry(ArrowColumnCacheEntry *restrict entry)
  * If the entry does not exist, a new entry is created via LRU eviction.
  */
 static ArrowColumnCacheEntry *
-arrow_cache_get_entry_resolve(ArrowColumnCache *acache, const TupleDesc tupdesc,
-							  const ItemPointer compressed_tid)
+arrow_cache_get_entry_resolve(ArrowColumnCache *acache, const TupleDesc tupdesc, uint64 segment_key)
 {
-	const ArrowColumnKey key = { .ctid = *compressed_tid };
-	const uint32 front_index = arrow_cache_front_index(compressed_tid);
+	const ArrowColumnKey key = { .segment_key = segment_key };
+	const uint32 front_index = arrow_cache_front_index(segment_key);
 	bool found;
 
 	/* Check the front table before the hash table */
 	ArrowColumnCacheEntry *restrict entry = acache->front[front_index];
 
-	if (entry != NULL && tid_equals(&entry->key.ctid, compressed_tid))
+	if (entry != NULL && entry->key.segment_key == segment_key)
 	{
 		DECOMPRESS_CACHE_STATS_INCREMENT(hits);
 		dlist_move_tail(&acache->arrow_column_cache_lru, &entry->node);
@@ -503,7 +472,7 @@ arrow_cache_get_entry_resolve(ArrowColumnCache *acache, const TupleDesc tupdesc,
 		 * segments that the reader moves between.
 		 */
 		if (acache->maxsize < acache->maxsize_limit &&
-			tid_equals(&acache->ghosts[arrow_cache_ghost_index(compressed_tid)], compressed_tid))
+			acache->ghosts[arrow_cache_ghost_index(segment_key)] == segment_key)
 		{
 			acache->maxsize = Min(acache->maxsize * 2, acache->maxsize_limit);
 		}
@@ -533,14 +502,15 @@ arrow_cache_get_entry_resolve(ArrowColumnCache *acache, const TupleDesc tupdesc,
 			dlist_delete(&entry->node);
 
 			/* The entry's memory is recycled, so remove it from the front table */
-			const uint32 evicted_index = arrow_cache_front_index(&entry->key.ctid);
+			const uint32 evicted_index = arrow_cache_front_index(entry->key.segment_key);
 
 			if (acache->front[evicted_index] == entry)
 			{
 				acache->front[evicted_index] = NULL;
 			}
 
-			acache->ghosts[arrow_cache_ghost_index(&entry->key.ctid)] = entry->key.ctid;
+			acache->ghosts[arrow_cache_ghost_index(entry->key.segment_key)] =
+				entry->key.segment_key;
 			if (!hash_search(arrow_cache_htab(acache), &entry->key, HASH_REMOVE, NULL))
 			{
 				elog(ERROR, "LRU cache for compressed rows corrupt");
@@ -600,10 +570,11 @@ arrow_cache_get_entry_resolve(ArrowColumnCache *acache, const TupleDesc tupdesc,
 static ArrowColumnCacheEntry *
 arrow_slot_get_segment(ArrowTupleTableSlot *aslot)
 {
-	const ItemPointer compressed_tid = &aslot->compressed_slot->tts_tid;
+	const uint64 segment_key = aslot->segment_key;
 	ArrowColumnCacheEntry *restrict segment = aslot->segment;
 
 	Assert(aslot->acache == &aslot->arrow_cache);
+	Assert(aslot->segment_stored && segment_key != 0);
 
 	if (segment == NULL)
 	{
@@ -622,7 +593,7 @@ arrow_slot_get_segment(ArrowTupleTableSlot *aslot)
 		segment->owns_mcxt = true;
 		aslot->segment = segment;
 	}
-	else if (tid_equals(&segment->key.ctid, compressed_tid))
+	else if (segment->key.segment_key == segment_key)
 	{
 		return segment;
 	}
@@ -632,7 +603,7 @@ arrow_slot_get_segment(ArrowTupleTableSlot *aslot)
 		arrow_cache_release_arrays(segment);
 	}
 
-	segment->key.ctid = *compressed_tid;
+	segment->key.segment_key = segment_key;
 
 	return segment;
 }
@@ -662,7 +633,7 @@ arrow_cache_get_entry(ArrowTupleTableSlot *aslot)
 			aslot->single_pass ? arrow_slot_get_segment(aslot) :
 								 arrow_cache_get_entry_resolve(aslot->acache,
 															   aslot->base.base.tts_tupleDescriptor,
-															   &aslot->compressed_slot->tts_tid);
+															   aslot->segment_key);
 		entry->pins++;
 		aslot->arrow_cache_entry = entry;
 	}
@@ -688,10 +659,6 @@ arrow_column_cache_get_entry(ArrowTupleTableSlot *aslot)
 static pg_attribute_always_inline ArrowArray **
 arrow_column_cache_read(ArrowTupleTableSlot *aslot, AttrNumber attno, uint32 nrows)
 {
-	const int16 *attrs_offset_map = arrow_slot_get_attribute_offset_map(&aslot->base.base);
-	const AttrNumber cattno =
-		AttrOffsetGetAttrNumber(attrs_offset_map[AttrNumberGetAttrOffset(attno)]);
-	const TupleDesc compressed_tupdesc = aslot->compressed_slot->tts_tupleDescriptor;
 	ArrowColumnCacheEntry *restrict entry = arrow_cache_get_entry(aslot);
 	const int16 attoff = AttrNumberGetAttrOffset(attno);
 
@@ -704,9 +671,12 @@ arrow_column_cache_read(ArrowTupleTableSlot *aslot, AttrNumber attno, uint32 nro
 		return entry->arrow_arrays;
 	}
 
-	if (is_compressed_col(compressed_tupdesc, cattno))
+	/* Segmentby values are not compressed, and dropped columns have no
+	 * data */
+	if (!aslot->segmentby_attrs[attoff] &&
+		!TupleDescAttr(aslot->base.base.tts_tupleDescriptor, attoff)->attisdropped)
 	{
-		decompress_one_attr(aslot, entry, attno, cattno, nrows);
+		decompress_one_attr(aslot, entry, attno, nrows);
 	}
 
 	return entry->arrow_arrays;

@@ -23,8 +23,6 @@
 #include "arrow_cache.h"
 #include "arrow_tts.h"
 #include "compression/compression.h"
-#include "compression/create.h"
-#include "custom_type_cache.h"
 #include "hypercore_handler.h"
 #include "utils/palloc.h"
 
@@ -32,55 +30,6 @@ Datum
 tsl_is_compressed_tid(PG_FUNCTION_ARGS)
 {
 	PG_RETURN_BOOL(is_compressed_tid((ItemPointer) PG_GETARG_POINTER(0)));
-}
-
-/*
- * Get a map of attribute offsets that maps non-compressed offsets to
- * compressed offsets.
- *
- * The map is needed since the compressed relation has additional metadata
- * columns that the non-compressed relation doesn't have. When adding new
- * columns, the new column's attribute number will be higher on the compressed
- * relation compared to the regular one.
- */
-const int16 *
-arrow_slot_get_attribute_offset_map_slow(TupleTableSlot *slot)
-{
-	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
-	const TupleDesc tupdesc = slot->tts_tupleDescriptor;
-	Oid relid =
-		OidIsValid(slot->tts_tableOid) ? slot->tts_tableOid : TupleDescAttr(tupdesc, 0)->attrelid;
-
-	Assert(aslot->attrs_offset_map == NULL);
-
-	Ensure(OidIsValid(relid), "invalid relation for ArrowTupleTableSlot");
-
-	aslot->attrs_offset_map =
-		MemoryContextAllocZero(slot->tts_mcxt, sizeof(int16) * tupdesc->natts);
-
-	/* Get the mappings from the relation cache, but put them in the slot's
-	 * memory context since the cache might become invalidated and rebuilt. */
-	const Relation rel = RelationIdGetRelation(relid);
-	const HypercoreInfo *hsinfo = RelationGetHypercoreInfo(rel);
-
-	for (int i = 0; i < hsinfo->num_columns; i++)
-	{
-		if (hsinfo->columns[i].is_dropped)
-		{
-			Assert(TupleDescAttr(tupdesc, i)->attisdropped);
-			aslot->attrs_offset_map[i] = -1;
-		}
-		else
-		{
-			Assert(hsinfo->columns[i].attnum == TupleDescAttr(tupdesc, i)->attnum);
-			Assert(hsinfo->columns[i].cattnum != InvalidAttrNumber);
-			aslot->attrs_offset_map[i] = AttrNumberGetAttrOffset(hsinfo->columns[i].cattnum);
-		}
-	}
-
-	RelationClose(rel);
-
-	return aslot->attrs_offset_map;
 }
 
 /*
@@ -121,9 +70,12 @@ tts_arrow_init(TupleTableSlot *slot)
 	aslot->single_pass = false;
 	aslot->segment = NULL;
 	aslot->segmentby_attrs = NULL;
-	aslot->attrs_offset_map = NULL;
 	aslot->tuple_index = InvalidTupleIndex;
 	aslot->total_row_count = 0;
+	aslot->segment_stored = false;
+	aslot->segment_key = 0;
+	aslot->tid_block = InvalidBlockNumber;
+	aslot->tid_row_bits = 0;
 	aslot->referenced_attrs = NULL;
 	aslot->referenced_attoffs = NULL;
 	aslot->num_referenced_attoffs = 0;
@@ -131,20 +83,13 @@ tts_arrow_init(TupleTableSlot *slot)
 	aslot->hcinfo = NULL;
 
 	/*
-	 * Set up child slots, one for the non-compressed relation and one for the
-	 * compressed relation.
-	 *
-	 * It is only possible to initialize the non-compressed child slot here
-	 * because its tuple descriptor matches the descriptor of the
-	 * slot. However, the compressed relation has a different tuple descriptor
-	 * that is unknown at this point, and therefore defer initialization of
-	 * the compressed child slot until the tuple descriptor is known.
+	 * Set up the child slot for non-compressed tuples, which have the same
+	 * tuple descriptor as the slot. The storage backend sets up what it
+	 * needs for compressed segments.
 	 */
-	aslot->compressed_slot = NULL;
 	MemoryContext oldmcxt = MemoryContextSwitchTo(slot->tts_mcxt);
 	aslot->noncompressed_slot =
 		MakeSingleTupleTableSlot(slot->tts_tupleDescriptor, &TTSOpsBufferHeapTuple);
-	aslot->child_slot = aslot->noncompressed_slot;
 	aslot->valid_attrs = palloc0(sizeof(bool) * slot->tts_tupleDescriptor->natts);
 	aslot->valid_attrs_set = false;
 	aslot->segmentby_attrs = palloc0(sizeof(bool) * slot->tts_tupleDescriptor->natts);
@@ -156,11 +101,10 @@ tts_arrow_init(TupleTableSlot *slot)
 	ItemPointerSetInvalid(&slot->tts_tid);
 
 	arrow_column_cache_init(&aslot->arrow_cache, slot->tts_mcxt);
-	/*
-	 * The detoaster keeps its scan in the cache's context: the slot's
-	 * context can be a bump context, which cannot free.
-	 */
-	detoaster_init(&aslot->detoaster, aslot->arrow_cache.mcxt);
+
+	aslot->storage_ops = &ArrowSlotHeapPairStorage;
+	aslot->storage = NULL;
+	aslot->storage_ops->init(aslot);
 
 	Assert(TTS_EMPTY(slot));
 	Assert(TTS_EMPTY(aslot->noncompressed_slot));
@@ -192,103 +136,14 @@ tts_arrow_release(TupleTableSlot *slot)
 		aslot->acache = &aslot->arrow_cache;
 	}
 
-	detoaster_close(&aslot->detoaster);
+	/* The backend's state can be in the memory of the slot's own cache */
+	aslot->storage_ops->release(aslot);
 	/* The segment is in the memory of the slot's own cache */
 	aslot->segment = NULL;
 	arrow_column_cache_release(&aslot->arrow_cache);
 
 	ExecDropSingleTupleTableSlot(aslot->noncompressed_slot);
-
-	/* compressed slot was lazily initialized */
-	if (NULL != aslot->compressed_slot)
-	{
-		ExecDropSingleTupleTableSlot(aslot->compressed_slot);
-	}
-
-	/* Do we need these? The slot is being released after all. */
-	aslot->compressed_slot = NULL;
 	aslot->noncompressed_slot = NULL;
-}
-
-static void
-fill_segmentby_attrs(TupleTableSlot *slot)
-{
-	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
-	const TupleDesc tupdesc = slot->tts_tupleDescriptor;
-	const TupleDesc ctupdesc = aslot->compressed_slot->tts_tupleDescriptor;
-	const int16 *attrs_offset_map = arrow_slot_get_attribute_offset_map(slot);
-
-	/*
-	 * Populate the segmentby map with information about *all* attributes in
-	 * the non-compressed version of the tuple. That way we do not have to
-	 * update this field if we start fetching more attributes.
-	 */
-	for (int i = 0; i < tupdesc->natts; i++)
-	{
-		if (!TupleDescAttr(tupdesc, i)->attisdropped)
-		{
-			const AttrNumber cattno = AttrOffsetGetAttrNumber(attrs_offset_map[i]);
-
-			if (!is_compressed_col(ctupdesc, cattno))
-			{
-				aslot->segmentby_attrs[i] = true;
-			}
-		}
-	}
-}
-
-/*
- * Get the child slot for compressed data.
- *
- * Since the tuple format (as provided by the tuple descriptor) is different
- * from that of the (non-compressed) parent slot it is necessary to provide a
- * tuple descriptor for the compressed relation if the slot has not yet been
- * initialized. The compressed tuple descriptor is, unfortunately, not known
- * at time of the initialization of the parent, so it needs lazy
- * initialization.
- */
-TupleTableSlot *
-arrow_slot_get_compressed_slot(TupleTableSlot *slot, const TupleDesc tupdesc)
-{
-	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
-
-	Assert(TTS_IS_ARROWTUPLE(slot));
-
-	if (NULL == aslot->compressed_slot)
-	{
-		MemoryContext oldmctx;
-
-		if (NULL == tupdesc)
-		{
-			elog(ERROR, "cannot make compressed table slot without tuple descriptor");
-		}
-
-		oldmctx = MemoryContextSwitchTo(slot->tts_mcxt);
-		aslot->compressed_slot = MakeSingleTupleTableSlot(tupdesc, &TTSOpsBufferHeapTuple);
-		/* Set total row count */
-
-		aslot->count_attnum = InvalidAttrNumber;
-
-		for (int i = 0; i < tupdesc->natts; i++)
-		{
-			const Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
-
-			if (namestrcmp(&attr->attname, COMPRESSION_COLUMN_METADATA_COUNT_NAME) == 0)
-			{
-				aslot->count_attnum = attr->attnum;
-				break;
-			}
-		}
-
-		Ensure(aslot->count_attnum != InvalidAttrNumber,
-			   "missing count metadata in compressed relation");
-
-		/* Build a bitmap for segmentby columns/attributes */
-		fill_segmentby_attrs(slot);
-		MemoryContextSwitchTo(oldmctx);
-	}
-
-	return aslot->compressed_slot;
 }
 
 /*
@@ -315,12 +170,9 @@ tts_arrow_clear(TupleTableSlot *slot)
 {
 	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
 
-	/* Clear child slots */
-	if (aslot->compressed_slot)
-	{
-		ExecClearTuple(aslot->compressed_slot);
-	}
-
+	/* Clear the segment and the non-compressed tuple */
+	aslot->storage_ops->clear(aslot);
+	aslot->segment_stored = false;
 	ExecClearTuple(aslot->noncompressed_slot);
 
 	/* Clear parent */
@@ -337,103 +189,17 @@ tts_arrow_clear(TupleTableSlot *slot)
 	}
 }
 
+/*
+ * Mark the slot as storing a tuple, with the given row of a segment as its
+ * current row.
+ */
 static inline void
-tts_arrow_store_tuple(TupleTableSlot *slot, TupleTableSlot *child_slot, uint16 tuple_index)
+arrow_slot_store_common(TupleTableSlot *slot, uint16 tuple_index)
 {
 	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
 
-	Assert(!TTS_EMPTY(child_slot));
-	Assert(OidIsValid(slot->tts_tableOid));
-
-	if (tuple_index == InvalidTupleIndex)
-	{
-		clear_arrow_parent(slot);
-		ItemPointerCopy(&child_slot->tts_tid, &slot->tts_tid);
-		/* Stored a non-compressed tuple so clear the compressed slot */
-		if (NULL != aslot->compressed_slot)
-		{
-			ExecClearTuple(aslot->compressed_slot);
-		}
-
-		/*
-		 * A non-compressed tuple is a "batch of one" that has not been
-		 * through any vectorized filtering, so clear any qual result bitmap
-		 * left over from a previously stored compressed batch.
-		 */
-		aslot->arrow_qual_result = NULL;
-
-		/* Total row count is always 1 for a regular (non-compressed) tuple */
-		aslot->total_row_count = 1;
-	}
-	else
-	{
-		bool isnull;
-		bool same_segment = false;
-
-		/* The slot could already hold the decompressed data for the index we
-		 * are storing, so only clear the decompressed data if this is truly a
-		 * new compressed tuple being stored. */
-		if (ItemPointerIsValid(&slot->tts_tid))
-		{
-			/* If the existing tuple is not a compressed tuple, then it cannot
-			 * be the same tuple */
-			if (!is_compressed_tid(&slot->tts_tid))
-			{
-				clear_arrow_parent(slot);
-			}
-			else
-			{
-				/* The existing tuple in the slot is a compressed tuple. Need
-				 * to compare TIDs to identify if we are storing the same
-				 * compressed tuple again, just with a new tuple index */
-				ItemPointerData decoded_tid;
-
-				hypercore_tid_decode(&decoded_tid, &slot->tts_tid);
-
-				if (!tid_equals(&decoded_tid, &child_slot->tts_tid))
-				{
-					clear_arrow_parent(slot);
-				}
-				else
-				{
-					same_segment = true;
-				}
-			}
-		}
-
-		/*
-		 * The filter result belongs to the segment, so a new segment starts
-		 * without one, also when no vectorized filters set it.
-		 */
-		if (!same_segment)
-		{
-			aslot->arrow_qual_result = NULL;
-		}
-
-		hypercore_tid_encode(&slot->tts_tid, &child_slot->tts_tid, tuple_index);
-
-		/* Stored a compressed tuple so clear the non-compressed slot */
-		if (!TTS_EMPTY(aslot->noncompressed_slot))
-		{
-			ExecClearTuple(aslot->noncompressed_slot);
-		}
-
-		/* Set total row count */
-		Datum d = slot_getattr(child_slot, aslot->count_attnum, &isnull);
-		Assert(!isnull);
-		aslot->total_row_count = DatumGetInt32(d);
-	}
-
-	/* MaxTupleIndex typically used for backwards scans, so store the index
-	 * pointing to the last value */
-	if (tuple_index == MaxTupleIndex)
-	{
-		tuple_index = aslot->total_row_count;
-	}
-
 	slot->tts_flags &= ~TTS_FLAG_EMPTY;
 	slot->tts_nvalid = 0;
-	aslot->child_slot = child_slot;
 	aslot->tuple_index = tuple_index;
 	arrow_slot_release_cache_entry(aslot);
 	/* Clear valid attributes */
@@ -449,50 +215,101 @@ tts_arrow_store_tuple(TupleTableSlot *slot, TupleTableSlot *child_slot, uint16 t
 }
 
 /*
- * Mark the slot as storing a tuple, returning the row at the given index in
- * case of storing multiple compressed rows.
- *
- * A tuple index of InvalidTupleIndex stores a non-compressed tuple.
- *
- * A tuple index of 1 or greater stores a compressed tuple pointing to the
- * row given by the index.
- *
- * A tuple index of MaxTupleIndex means the index of the "last" row in a
- * compressed tuple. In other words, when fetching the data, the arrow slot
- * will return the last row in the compressed tuple and is typically used for
- * backward scanning.
+ * Mark the slot as storing the non-compressed tuple that its non-compressed
+ * child slot holds.
  */
 TupleTableSlot *
-ExecStoreArrowTuple(TupleTableSlot *slot, uint16 tuple_index)
+arrow_slot_store_noncompressed(TupleTableSlot *slot)
 {
-	TupleTableSlot *child_slot;
+	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
 
-	Assert(slot != NULL);
-	Assert(slot->tts_tupleDescriptor != NULL);
+	Assert(TTS_IS_ARROWTUPLE(slot));
+	Assert(OidIsValid(slot->tts_tableOid));
 
-	if (unlikely(!TTS_IS_ARROWTUPLE(slot)))
-	{
-		elog(ERROR, "trying to store an on-disk arrow tuple into wrong type of slot");
-	}
-
-	if (tuple_index == InvalidTupleIndex)
-	{
-		child_slot = arrow_slot_get_noncompressed_slot(slot);
-	}
-	else
-	{
-		child_slot = arrow_slot_get_compressed_slot(slot, NULL);
-	}
-
-	if (unlikely(TTS_EMPTY(child_slot)))
+	if (unlikely(TTS_EMPTY(aslot->noncompressed_slot)))
 	{
 		elog(ERROR, "trying to store an empty tuple in an arrow slot");
 	}
 
-	/* A child slot already stores the data, so only clear the parent
-	 * metadata. The task here is only to mark the parent as storing a tuple,
-	 * which is already in one of the children. */
-	tts_arrow_store_tuple(slot, child_slot, tuple_index);
+	clear_arrow_parent(slot);
+	ItemPointerCopy(&aslot->noncompressed_slot->tts_tid, &slot->tts_tid);
+
+	/* Stored a non-compressed tuple so forget any segment */
+	aslot->storage_ops->clear(aslot);
+	aslot->segment_stored = false;
+
+	/*
+	 * A non-compressed tuple is a "batch of one" that has not been
+	 * through any vectorized filtering, so clear any qual result bitmap
+	 * left over from a previously stored compressed batch.
+	 */
+	aslot->arrow_qual_result = NULL;
+
+	/* Total row count is always 1 for a regular (non-compressed) tuple */
+	aslot->total_row_count = 1;
+
+	arrow_slot_store_common(slot, InvalidTupleIndex);
+	Assert(!TTS_EMPTY(slot));
+
+	return slot;
+}
+
+/*
+ * Mark the slot as storing a compressed segment that its storage backend
+ * holds, with the row at the given index as its current row.
+ *
+ * The key identifies the segment in the arrow cache, and the TID layout
+ * gives the TIDs of its rows (see ArrowTupleTableSlot). Storing the segment
+ * that the slot already holds keeps what the slot has computed for the
+ * segment, such as the result of vectorized filters.
+ *
+ * A tuple index of MaxTupleIndex means the index of the "last" row of the
+ * segment, which is typically used for backward scanning.
+ */
+TupleTableSlot *
+arrow_slot_store_segment(TupleTableSlot *slot, uint64 segment_key, BlockNumber tid_block,
+						 uint8 tid_row_bits, uint32 nrows, uint16 tuple_index)
+{
+	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
+	const bool same_segment = aslot->segment_stored && ItemPointerIsValid(&slot->tts_tid) &&
+							  aslot->segment_key == segment_key;
+
+	Assert(TTS_IS_ARROWTUPLE(slot));
+	Assert(OidIsValid(slot->tts_tableOid));
+	Assert(tuple_index != InvalidTupleIndex);
+	Assert(nrows > 0 && nrows <= UINT16_MAX);
+
+	/*
+	 * The filter result belongs to the segment, so a new segment starts
+	 * without one, also when no vectorized filters set it.
+	 */
+	if (!same_segment)
+	{
+		clear_arrow_parent(slot);
+		aslot->arrow_qual_result = NULL;
+	}
+
+	/* Stored a compressed tuple so clear the non-compressed slot */
+	if (!TTS_EMPTY(aslot->noncompressed_slot))
+	{
+		ExecClearTuple(aslot->noncompressed_slot);
+	}
+
+	aslot->segment_stored = true;
+	aslot->segment_key = segment_key;
+	aslot->tid_block = tid_block;
+	aslot->tid_row_bits = tid_row_bits;
+	aslot->total_row_count = nrows;
+
+	/* MaxTupleIndex typically used for backwards scans, so store the index
+	 * pointing to the last value */
+	if (tuple_index == MaxTupleIndex)
+	{
+		tuple_index = aslot->total_row_count;
+	}
+
+	arrow_slot_store_common(slot, tuple_index);
+	arrow_slot_set_row_tid(aslot);
 	Assert(!TTS_EMPTY(slot));
 
 	return slot;
@@ -516,19 +333,20 @@ copy_slot_values(const TupleTableSlot *from, TupleTableSlot *to, int natts)
 /*
  * Materialize an Arrow slot.
  *
- * The data to materialize can be stored in either the parent or a child,
- * i.e., there are three cases:
+ * The data to materialize can be stored in the parent, the non-compressed
+ * child slot or the storage backend, i.e., there are three cases:
  *
  * 1. Values stored in parent tts_values[]
  * 2. Values stored in non-compressed child slot
- * 3. Values stored in compressed child slot (note different tuple descriptor)
+ * 3. A compressed segment held by the storage backend
  *
- * If the child slots are empty, any data must be stored in the parent. This
- * can happen if the slot is used to store transient data, e.g., in an agg
- * node. In that case, the slot is used more as a VirtualTupleTableSlot.
+ * If the slot holds neither a non-compressed tuple nor a segment, any data
+ * must be stored in the parent. This can happen if the slot is used to store
+ * transient data, e.g., in an agg node. In that case, the slot is used more
+ * as a VirtualTupleTableSlot.
  *
- * In all cases above, keep the invariant that data is always materialized in
- * a child slot. So, if the source data is in the parent's tts_values[] array,
+ * In all cases above, keep the invariant that data is never materialized in
+ * the parent. So, if the source data is in the parent's tts_values[] array,
  * first copy it to the non-compressed child slot and materialize it there
  * instead.
  */
@@ -539,43 +357,26 @@ tts_arrow_materialize(TupleTableSlot *slot)
 
 	Assert(!TTS_EMPTY(slot));
 
-	/* Check if the source data is in the parent tts_values[] (i.e., both
-	 * children are empty). Copy it from the parent to the non-compressed
-	 * child and materialize it there. */
-	if (TTS_EMPTY(aslot->noncompressed_slot) &&
-		(aslot->compressed_slot == NULL || TTS_EMPTY(aslot->compressed_slot)))
+	if (aslot->segment_stored)
 	{
-		Assert(aslot->child_slot == aslot->noncompressed_slot);
-		copy_slot_values(slot, aslot->noncompressed_slot, slot->tts_nvalid);
+		aslot->storage_ops->materialize(aslot);
+	}
+	else
+	{
+		/* Check if the source data is in the parent tts_values[]. Copy it
+		 * from the parent to the non-compressed child and materialize it
+		 * there. */
+		if (TTS_EMPTY(aslot->noncompressed_slot))
+		{
+			copy_slot_values(slot, aslot->noncompressed_slot, slot->tts_nvalid);
+		}
+
+		ExecMaterializeSlot(aslot->noncompressed_slot);
 	}
 
-	Assert(!TTS_EMPTY(aslot->child_slot));
-	ExecMaterializeSlot(aslot->child_slot);
 	/* The data is now materialized in a child, so need to refetch it from
 	 * there into the parent tts_values[] via getsomeattrs() */
 	slot->tts_nvalid = 0;
-}
-
-bool
-is_compressed_col(const TupleDesc tupdesc, AttrNumber attno)
-{
-	static CustomTypeInfo *typinfo = NULL;
-	Oid coltypid;
-
-	/* Check if the column is, e.g., dropped */
-	if (attno == InvalidAttrNumber)
-	{
-		return false;
-	}
-
-	coltypid = TupleDescAttr(tupdesc, AttrNumberGetAttrOffset(attno))->atttypid;
-
-	if (typinfo == NULL)
-	{
-		typinfo = ts_custom_type_cache_get(CUSTOM_TYPE_COMPRESSED_DATA);
-	}
-
-	return coltypid == typinfo->type_oid;
 }
 
 /*
@@ -595,28 +396,23 @@ set_attr_value(TupleTableSlot *slot, const int16 attoff, uint32 nrows)
 				 aslot->valid_attrs[attoff] ? "yes" : "no",
 				 aslot->segmentby_attrs[attoff] ? "yes" : "no");
 
+	Assert(aslot->segment_stored);
+
 	if (aslot->segmentby_attrs[attoff])
 	{
-		const int16 *attrs_offset_map = arrow_slot_get_attribute_offset_map(slot);
-		const int16 cattoff = attrs_offset_map[attoff]; /* offset in compressed tuple */
-		const AttrNumber cattnum = AttrOffsetGetAttrNumber(cattoff);
-
-		/* Segment-by column. Value is not compressed so get directly from
-		 * child slot. */
+		/* Segment-by column. Value is not compressed so get it from the
+		 * storage backend. */
 		slot->tts_values[attoff] =
-			slot_getattr(aslot->child_slot, cattnum, &slot->tts_isnull[attoff]);
+			aslot->storage_ops->segmentby_value(aslot, attoff, &slot->tts_isnull[attoff]);
 
-		/* The value is the same for all rows of the compressed tuple */
-		if (aslot->tuple_index != InvalidTupleIndex)
-		{
-			ArrowAttrReader *reader = &aslot->readers[attoff];
+		/* The value is the same for all rows of the segment */
+		ArrowAttrReader *reader = &aslot->readers[attoff];
 
-			reader->constvalue = slot->tts_values[attoff];
-			reader->constisnull = slot->tts_isnull[attoff];
-			reader->typlen = 0;
-			reader->nrows = aslot->total_row_count;
-			aslot->readers_set = true;
-		}
+		reader->constvalue = slot->tts_values[attoff];
+		reader->constisnull = slot->tts_isnull[attoff];
+		reader->typlen = 0;
+		reader->nrows = aslot->total_row_count;
+		aslot->readers_set = true;
 	}
 	else
 	{
@@ -732,11 +528,11 @@ tts_arrow_getsomeattrs(TupleTableSlot *slot, int natts)
 
 	if (aslot->tuple_index == InvalidTupleIndex)
 	{
-		slot_getsomeattrs(aslot->child_slot, natts);
+		slot_getsomeattrs(aslot->noncompressed_slot, natts);
 
-		/* The child slot points to an non-compressed tuple, so just copy over
-		 * the values from the child. */
-		copy_slot_values(aslot->child_slot, slot, natts);
+		/* The slot holds a non-compressed tuple, so just copy over the
+		 * values from the child. */
+		copy_slot_values(aslot->noncompressed_slot, slot, natts);
 		return;
 	}
 
@@ -833,19 +629,18 @@ tts_arrow_getsysattr(TupleTableSlot *slot, int attnum, bool *isnull)
 
 	Assert(!TTS_EMPTY(slot));
 
-	/* System attributes are always negative. No need to use the attribute map
-	 * for compressed tuples since system attributes are neither compressed
-	 * nor mapped to different attribute numbers. */
+	/* System attributes are always negative. A compressed segment has the
+	 * system attributes of the storage that holds it. */
 	Assert(attnum < 0);
 
-	if (NULL == aslot->child_slot)
+	if (aslot->segment_stored)
 	{
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("cannot retrieve a system column in this context")));
+		return aslot->storage_ops->getsysattr(aslot, attnum, isnull);
 	}
 
-	return aslot->child_slot->tts_ops->getsysattr(aslot->child_slot, attnum, isnull);
+	return aslot->noncompressed_slot->tts_ops->getsysattr(aslot->noncompressed_slot,
+														  attnum,
+														  isnull);
 }
 
 /*
@@ -854,33 +649,31 @@ tts_arrow_getsysattr(TupleTableSlot *slot, int attnum, bool *isnull)
  * Note that the source slot could be another arrow slot or another slot
  * implementation altogether (e.g., virtual).
  *
- * If the source slot is also an arrow slot, just copy the child slots and
- * parent state.
+ * If the source slot is also an arrow slot, copy its non-compressed tuple,
+ * or let the storage backend copy its segment, and copy the parent state.
  *
  * If the source slot is not an arrow slot, then copy the source slot directly
- * into the matching child slot (either non-compressed or compressed child
- * slot) and update the parent slot metadata.
+ * into the non-compressed child slot and update the parent slot metadata.
  */
 static void
 tts_arrow_copyslot(TupleTableSlot *dstslot, TupleTableSlot *srcslot)
 {
 	ArrowTupleTableSlot *asrcslot = (ArrowTupleTableSlot *) srcslot;
 	ArrowTupleTableSlot *adstslot = (ArrowTupleTableSlot *) dstslot;
-	TupleTableSlot *child_dstslot = NULL;
-	TupleTableSlot *child_srcslot = NULL;
 
 	Assert(TTS_IS_ARROWTUPLE(dstslot));
 
 	/*
 	 * If the source and destination slots have the same implementation and
-	 * both child slots are empty, this is used as a virtual tuple and we just
-	 * forward the call to the virtual method and let it deal with the
-	 * copy. This can be the case for COPY FROM since it creates a slot with
-	 * the type of the table being copied to and uses ExecStoreVirtualTuple to
-	 * store the tuple data from the file.
+	 * the source holds neither a non-compressed tuple nor a segment, this is
+	 * used as a virtual tuple and we just forward the call to the virtual
+	 * method and let it deal with the copy. This can be the case for COPY
+	 * FROM since it creates a slot with the type of the table being copied
+	 * to and uses ExecStoreVirtualTuple to store the tuple data from the
+	 * file.
 	 */
 	if (dstslot->tts_ops == srcslot->tts_ops && TTS_EMPTY(asrcslot->noncompressed_slot) &&
-		(asrcslot->compressed_slot == NULL || TTS_EMPTY(asrcslot->compressed_slot)))
+		!asrcslot->segment_stored)
 	{
 		Assert(!TTS_EMPTY(srcslot));
 		TTSOpsVirtual.copyslot(dstslot, srcslot);
@@ -894,28 +687,21 @@ tts_arrow_copyslot(TupleTableSlot *dstslot, TupleTableSlot *srcslot)
 	{
 		/* If we are copying from another slot implementation to arrow slot,
 		   we always copy the data into the non-compressed slot. */
-		child_srcslot = srcslot;
-		child_dstslot = arrow_slot_get_noncompressed_slot(dstslot);
+		ExecCopySlot(adstslot->noncompressed_slot, srcslot);
 		adstslot->tuple_index = InvalidTupleIndex;
 	}
-	else
+	else if (!TTS_EMPTY(asrcslot->noncompressed_slot))
 	{
 		/* The source slot is also an arrow slot. */
 
 		/* NOTE: in practice, there might not be a case for copying one arrow
 		 * slot to another, so should consider just throwing en error. */
-		if (!TTS_EMPTY(asrcslot->noncompressed_slot))
-		{
-			child_srcslot = asrcslot->noncompressed_slot;
-			child_dstslot = arrow_slot_get_noncompressed_slot(dstslot);
-		}
-		else
-		{
-			Assert(!TTS_EMPTY(asrcslot->compressed_slot));
-			child_srcslot = asrcslot->compressed_slot;
-			child_dstslot = arrow_slot_get_compressed_slot(dstslot, srcslot->tts_tupleDescriptor);
-		}
-
+		ExecCopySlot(adstslot->noncompressed_slot, asrcslot->noncompressed_slot);
+		adstslot->tuple_index = asrcslot->tuple_index;
+		ItemPointerCopy(&srcslot->tts_tid, &dstslot->tts_tid);
+	}
+	else
+	{
 		/*
 		 * Since the lifetime of the new slot might be different from the
 		 * lifetime of the old slot, the new slot will have its own empty
@@ -923,14 +709,18 @@ tts_arrow_copyslot(TupleTableSlot *dstslot, TupleTableSlot *srcslot)
 		 * since the new slot copy might have to decompress again, but this
 		 * can be optimized further when necessary.
 		 */
-
+		Assert(asrcslot->segment_stored);
+		Assert(adstslot->storage_ops == asrcslot->storage_ops);
+		adstslot->storage_ops->copy_segment(adstslot, asrcslot);
+		adstslot->segment_stored = true;
+		adstslot->segment_key = asrcslot->segment_key;
+		adstslot->tid_block = asrcslot->tid_block;
+		adstslot->tid_row_bits = asrcslot->tid_row_bits;
+		adstslot->total_row_count = asrcslot->total_row_count;
 		adstslot->tuple_index = asrcslot->tuple_index;
 		ItemPointerCopy(&srcslot->tts_tid, &dstslot->tts_tid);
 	}
 
-	ExecClearTuple(child_dstslot);
-	ExecCopySlot(child_dstslot, child_srcslot);
-	adstslot->child_slot = child_dstslot;
 	dstslot->tts_flags &= ~TTS_FLAG_EMPTY;
 	dstslot->tts_nvalid = 0;
 }
@@ -949,7 +739,7 @@ tts_arrow_copy_heap_tuple(TupleTableSlot *slot)
 
 	Assert(!TTS_EMPTY(slot));
 
-	if (aslot->child_slot == aslot->compressed_slot)
+	if (aslot->segment_stored)
 	{
 		/* Make sure the child slot has the parent's datums or otherwise it won't
 		 * have any data to produce the tuple from */
@@ -982,26 +772,10 @@ tts_arrow_copy_heap_tuple(TupleTableSlot *slot)
 	tuple = ExecCopySlotHeapTuple(aslot->noncompressed_slot);
 	ItemPointerCopy(&slot->tts_tid, &tuple->t_self);
 
-	if (aslot->child_slot == aslot->compressed_slot)
+	if (aslot->segment_stored)
 	{
-		BufferHeapTupleTableSlot *hslot = (BufferHeapTupleTableSlot *) aslot->compressed_slot;
-		Assert(TTS_IS_BUFFERTUPLE(aslot->compressed_slot));
-
-#if PG19_GE
-		/*
-		 * The formed tuple is marked as a composite datum, but the header
-		 * fields are overwritten with visibility information below, so it is
-		 * no longer one.
-		 */
-		if (HeapTupleHeaderIsDatum(tuple->t_data))
-		{
-			HeapTupleHeaderClearDatum(tuple->t_data);
-		}
-#endif
-		/* Copy visibility information from the compressed relation tuple */
-		memcpy(&tuple->t_data->t_choice,
-			   &hslot->base.tuple->t_data->t_choice,
-			   sizeof(tuple->t_data->t_choice));
+		/* Copy visibility information from the segment */
+		aslot->storage_ops->copy_visibility(aslot, tuple);
 
 		/* Clean up the "borrowed" non-compressed slot */
 		ExecClearTuple(aslot->noncompressed_slot);
@@ -1016,14 +790,13 @@ tts_arrow_is_current_xact_tuple(TupleTableSlot *slot)
 {
 	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
 	Assert(!TTS_EMPTY(slot));
-	if (NULL == aslot->child_slot)
+
+	if (aslot->segment_stored)
 	{
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("don't have transaction information in this context")));
+		return aslot->storage_ops->is_current_xact_tuple(aslot);
 	}
 
-	return aslot->child_slot->tts_ops->is_current_xact_tuple(aslot->child_slot);
+	return aslot->noncompressed_slot->tts_ops->is_current_xact_tuple(aslot->noncompressed_slot);
 }
 #endif
 
@@ -1057,7 +830,7 @@ tts_arrow_copy_minimal_tuple(TupleTableSlot *slot
 #endif
 
 	/* Clean up if the non-compressed slot was "borrowed" */
-	if (aslot->child_slot == aslot->compressed_slot)
+	if (aslot->segment_stored)
 	{
 		ExecClearTuple(aslot->noncompressed_slot);
 	}
@@ -1257,7 +1030,7 @@ arrow_column_minmax(const ArrowArray *arr, Oid typid, Oid collation, Datum *minv
  * duration of the scan since the scan holds the relation (and its relcache
  * entry) open.
  */
-static const ColumnCompressionSettings *
+const ColumnCompressionSettings *
 arrow_slot_get_column_settings(TupleTableSlot *slot, AttrNumber attno)
 {
 	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
@@ -1296,20 +1069,10 @@ bool
 arrow_slot_get_column_bloom(TupleTableSlot *slot, AttrNumber attno, Datum *bloom)
 {
 	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
-	const ColumnCompressionSettings *column = arrow_slot_get_column_settings(slot, attno);
-	TupleTableSlot *cslot = aslot->compressed_slot;
-	bool isnull;
 
-	Assert(cslot != NULL && !TTS_EMPTY(cslot));
+	Assert(aslot->segment_stored);
 
-	if (!hypercore_column_has_bloom(column))
-	{
-		return false;
-	}
-
-	*bloom = slot_getattr(cslot, column->cattnum_bloom, &isnull);
-
-	return !isnull;
+	return aslot->storage_ops->column_bloom(aslot, attno, bloom);
 }
 
 /*
@@ -1332,32 +1095,27 @@ arrow_slot_get_column_minmax(TupleTableSlot *slot, AttrNumber attno, Oid collati
 {
 	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
 	const ColumnCompressionSettings *column = arrow_slot_get_column_settings(slot, attno);
-	TupleTableSlot *cslot = aslot->compressed_slot;
+	const int16 attoff = AttrNumberGetAttrOffset(attno);
 
-	Assert(cslot != NULL && !TTS_EMPTY(cslot));
+	Assert(aslot->segment_stored);
 
-	if (column->is_segmentby)
+	if (aslot->segmentby_attrs[attoff])
 	{
 		/* Segmentby columns have the same value for the whole segment */
-		*minval = *maxval = slot_getattr(cslot, column->cattnum, isnull);
+		*minval = *maxval = aslot->storage_ops->segmentby_value(aslot, attoff, isnull);
 		return;
 	}
 
-	const Oid attcollation =
-		TupleDescAttr(slot->tts_tupleDescriptor, AttrNumberGetAttrOffset(attno))->attcollation;
+	const Oid attcollation = TupleDescAttr(slot->tts_tupleDescriptor, attoff)->attcollation;
 
 	if (!OidIsValid(collation))
 	{
 		collation = attcollation;
 	}
 
-	if (hypercore_column_has_minmax(column) && collation == attcollation)
+	if (collation == attcollation &&
+		aslot->storage_ops->column_minmax(aslot, attno, minval, maxval, isnull))
 	{
-		bool maxnull;
-
-		*minval = slot_getattr(cslot, column->cattnum_min, isnull);
-		*maxval = slot_getattr(cslot, column->cattnum_max, &maxnull);
-		*isnull = *isnull || maxnull;
 		return;
 	}
 
@@ -1378,25 +1136,28 @@ arrow_slot_get_column_minmax(TupleTableSlot *slot, AttrNumber attno, Oid collati
 static inline void
 set_summary_attr(TupleTableSlot *slot, const int16 attoff, bool max)
 {
+	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
 	const AttrNumber attno = AttrOffsetGetAttrNumber(attoff);
-	const ColumnCompressionSettings *column = arrow_slot_get_column_settings(slot, attno);
 	Datum minval;
 	Datum maxval;
 
-	if (column->is_dropped || (!column->is_segmentby && !hypercore_column_has_minmax(column)))
+	if (aslot->segmentby_attrs[attoff])
+	{
+		/* Segmentby columns have the same value for the whole segment */
+		slot->tts_values[attoff] =
+			aslot->storage_ops->segmentby_value(aslot, attoff, &slot->tts_isnull[attoff]);
+		return;
+	}
+
+	if (TupleDescAttr(slot->tts_tupleDescriptor, attoff)->attisdropped ||
+		!aslot->storage_ops
+			 ->column_minmax(aslot, attno, &minval, &maxval, &slot->tts_isnull[attoff]))
 	{
 		slot->tts_values[attoff] = (Datum) 0;
 		slot->tts_isnull[attoff] = true;
 		return;
 	}
 
-	/* With the column's collation, the slot uses the metadata */
-	arrow_slot_get_column_minmax(slot,
-								 attno,
-								 InvalidOid,
-								 &minval,
-								 &maxval,
-								 &slot->tts_isnull[attoff]);
 	slot->tts_values[attoff] = max ? maxval : minval;
 }
 
@@ -1466,7 +1227,7 @@ arrow_slot_get_array(TupleTableSlot *slot, AttrNumber attno)
 	if (aslot->tuple_index == InvalidTupleIndex)
 	{
 		slot_getsomeattrs(slot, attno);
-		copy_slot_values(aslot->child_slot, slot, attno);
+		copy_slot_values(aslot->noncompressed_slot, slot, attno);
 		return NULL;
 	}
 

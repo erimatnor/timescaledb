@@ -26,35 +26,81 @@
 #include "compression/arrow_c_data_interface.h"
 #include "debug_assert.h"
 #include "nodes/columnar_scan/compressed_batch.h"
-#include "nodes/columnar_scan/detoaster.h"
 
 #include <limits.h>
 
 /*
- * An Arrow tuple slot is a meta-slot representing a compressed and columnar
- * relation that stores data in two separate child relations: one for
- * non-compressed data and one for compressed data.
+ * An Arrow tuple slot is a meta-slot representing a relation that stores
+ * rows both non-compressed and in compressed segments of columnar data.
  *
- * The Arrow tuple slot also gives an abstraction for vectorized data in arrow
- * format (in case of compressed reads), where value-by-value reads of
- * compressed data simply reads from the same compressed child slot until it
- * is completely consumed. Thus, when consuming a compressed child tuple, the
- * child is decompressed on the first read, while subsequent reads of values
- * in the same compressed tuple just increments the index into the
- * decompressed arrow array.
+ * The Arrow tuple slot gives an abstraction for vectorized data in arrow
+ * format (in case of compressed reads), where value-by-value reads of a
+ * compressed segment read from the same segment until it is completely
+ * consumed. Thus, a column of a segment is decompressed on the first read,
+ * while subsequent reads of values in the same segment just increment the
+ * index into the decompressed arrow array.
  *
  * Since an Arrow slot contains a reference to the whole decompressed arrow
  * array, it is possible to consume all the Arrow slot's values (rows) in one
  * vectorized read.
  *
- * To enable the abstraction of a single slot and relation, two child slots
- * are needed that match the expected slot type (BufferHeapTupletableslot) and
- * tuple descriptor of the corresponding child relations.
- *
- * The LRU list is sorted in reverse order so the head element is the LRU
- * element. This is because there is a dlist_pop_head, but no dlist_pop_tail.
- *
+ * The slot itself does not know where a segment is stored. A storage backend
+ * (ArrowSlotStorageOps) provides the segment's compressed columns, segmentby
+ * values, metadata and transaction information, while the slot holds the
+ * decompressed arrays and steps through the rows. Non-compressed rows are
+ * stored as heap tuples in the slot's non-compressed child slot, whatever
+ * the backend.
  */
+
+typedef struct ArrowTupleTableSlot ArrowTupleTableSlot;
+
+/*
+ * Storage backend of an arrow slot: where the compressed segment that the
+ * slot holds comes from. The callbacks are called at most once per segment
+ * and column, not per row.
+ */
+typedef struct ArrowSlotStorageOps
+{
+	/* Set up and free the backend's state in the slot */
+	void (*init)(ArrowTupleTableSlot *aslot);
+	void (*release)(ArrowTupleTableSlot *aslot);
+
+	/* Forget the segment that the slot holds */
+	void (*clear)(ArrowTupleTableSlot *aslot);
+
+	/* Value of a segmentby column, which is the same for all rows */
+	Datum (*segmentby_value)(ArrowTupleTableSlot *aslot, int16 attoff, bool *isnull);
+
+	/*
+	 * Compressed data of a non-segmentby column, as a plain (not external)
+	 * varlena, or NULL if the column has no data in the segment. A copy that
+	 * the backend makes is allocated in mcxt and "copied" is set; temporary
+	 * allocations go in tmpcxt.
+	 */
+	Datum (*compressed_value)(ArrowTupleTableSlot *aslot, int16 attoff, MemoryContext mcxt,
+							  MemoryContext tmpcxt, bool *isnull, bool *copied);
+
+	/*
+	 * Min and max of a column from the segment's metadata, with the column's
+	 * collation. Return false if the column has no such metadata.
+	 */
+	bool (*column_minmax)(ArrowTupleTableSlot *aslot, AttrNumber attno, Datum *minval,
+						  Datum *maxval, bool *isnull);
+
+	/* Bloom filter of a column, or false if the segment has none */
+	bool (*column_bloom)(ArrowTupleTableSlot *aslot, AttrNumber attno, Datum *bloom);
+
+	/* Transaction information of the segment */
+	Datum (*getsysattr)(ArrowTupleTableSlot *aslot, int attnum, bool *isnull);
+	bool (*is_current_xact_tuple)(ArrowTupleTableSlot *aslot);
+	void (*copy_visibility)(ArrowTupleTableSlot *aslot, HeapTuple tuple);
+
+	/* Make the segment independent of buffers and other storage */
+	void (*materialize)(ArrowTupleTableSlot *aslot);
+
+	/* Make dst hold the segment that src holds */
+	void (*copy_segment)(ArrowTupleTableSlot *dst, ArrowTupleTableSlot *src);
+} ArrowSlotStorageOps;
 /*
  * Reader of a column of the slot's compressed tuple. A reader of a
  * fixed-width by-value column reads the value and validity buffers of the
@@ -76,34 +122,40 @@ typedef struct ArrowAttrReader
 typedef struct ArrowTupleTableSlot
 {
 	VirtualTupleTableSlot base;
-	/* child slot: points to either noncompressed_slot or compressed_slot,
-	 * depending on which slot is currently the "active" child */
-	TupleTableSlot *child_slot;
-	/* non-compressed slot: used when reading from the non-compressed child relation */
+	/* non-compressed slot: holds the slot's non-compressed tuple */
 	TupleTableSlot *noncompressed_slot;
-	/* compressed slot: used when reading from the compressed child relation */
-	TupleTableSlot *compressed_slot;
-	AttrNumber count_attnum; /* Attribute number of the count metadata in compressed slot */
-	uint16 tuple_index;		 /* Index of this particular tuple in the compressed
-							  * (columnar data) child tuple. Note that the first
-							  * value has index 1. If the index is 0 it means the
-							  * child slot points to a non-compressed tuple. */
+	uint16 tuple_index; /* Index of this particular tuple in the compressed
+						 * segment. Note that the first value has index
+						 * 1. If the index is 0 the slot holds a
+						 * non-compressed tuple. */
 	uint16 total_row_count;
+
+	/* Storage backend of compressed segments, and its state */
+	const ArrowSlotStorageOps *storage_ops;
+	void *storage;
+
+	/*
+	 * The compressed segment that the slot holds: a key that identifies it
+	 * in the arrow cache, and the layout of the TIDs of its rows. Row i
+	 * (0-based) has the TID (tid_block + (i >> tid_row_bits), (i & mask) + 1)
+	 * with a mask of the low tid_row_bits bits.
+	 */
+	uint64 segment_key;
+	BlockNumber tid_block;
+	uint8 tid_row_bits;
+	bool segment_stored; /* The backend holds a segment for the slot */
+
 	ArrowColumnCache arrow_cache;			  /* The slot's own cache */
 	ArrowColumnCache *acache;				  /* The cache in use: own or shared */
 	ArrowColumnCacheEntry *arrow_cache_entry; /* Pinned entry of the current tuple */
-	Detoaster detoaster;					  /* Keeps the TOAST index scan open between segments */
 	bool *referenced_attrs;
 	int16 *referenced_attoffs; /* Offsets of referenced attributes, ascending */
 	int16 num_referenced_attoffs;
-	bool *segmentby_attrs;
-	bool *valid_attrs;		 /* Per-column validity up to "tts_nvalid" */
-	bool valid_attrs_set;	 /* Some entry of valid_attrs is set */
-	Bitmapset *index_attrs;	 /* Columns in index during index scan */
-	bool index_is_segment;	 /* Index entries reference whole segments (e.g., zonemap) */
-	int16 *attrs_offset_map; /* Offset number mappings between the
-							  * non-compressed and compressed
-							  * relation */
+	bool *segmentby_attrs;	/* Set by the storage backend */
+	bool *valid_attrs;		/* Per-column validity up to "tts_nvalid" */
+	bool valid_attrs_set;	/* Some entry of valid_attrs is set */
+	Bitmapset *index_attrs; /* Columns in index during index scan */
+	bool index_is_segment;	/* Index entries reference whole segments (e.g., zonemap) */
 
 	/* Per-segment data. The following data is allocated on the per-segment
 	 * memory context which is reset for every new segment stored and
@@ -148,8 +200,12 @@ typedef struct ArrowTupleTableSlot
 } ArrowTupleTableSlot;
 
 struct HypercoreInfo;
+struct ColumnCompressionSettings;
 
 extern const TupleTableSlotOps TTSOpsArrowTuple;
+
+/* Storage backend of the Hypercore TAM: a heap and a compressed heap */
+extern const ArrowSlotStorageOps ArrowSlotHeapPairStorage;
 
 extern void arrow_column_minmax(const ArrowArray *arr, Oid typid, Oid collation, Datum *minval,
 								Datum *maxval, bool *allnull);
@@ -157,14 +213,16 @@ extern void arrow_slot_get_column_minmax(TupleTableSlot *slot, AttrNumber attno,
 										 Datum *minval, Datum *maxval, bool *isnull);
 extern bool arrow_slot_get_column_bloom(TupleTableSlot *slot, AttrNumber attno, Datum *bloom);
 extern void arrow_slot_store_segment_summary(TupleTableSlot *slot, bool max);
+extern const struct ColumnCompressionSettings *arrow_slot_get_column_settings(TupleTableSlot *slot,
+																			  AttrNumber attno);
 
-extern const int16 *arrow_slot_get_attribute_offset_map_slow(TupleTableSlot *slot);
+/* Interface of storage backends */
+extern TupleTableSlot *arrow_slot_store_noncompressed(TupleTableSlot *slot);
+extern TupleTableSlot *arrow_slot_store_segment(TupleTableSlot *slot, uint64 segment_key,
+												BlockNumber tid_block, uint8 tid_row_bits,
+												uint32 nrows, uint16 tuple_index);
 
-#define arrow_slot_get_attribute_offset_map(slot)                                                  \
-	((ArrowTupleTableSlot *) slot)->attrs_offset_map ?                                             \
-		((ArrowTupleTableSlot *) slot)->attrs_offset_map :                                         \
-		arrow_slot_get_attribute_offset_map_slow(slot)
-
+/* Interface of the heap-pair storage backend */
 extern TupleTableSlot *ExecStoreArrowTuple(TupleTableSlot *slot, uint16 tuple_index);
 extern void arrow_slot_set_arrow_cache(TupleTableSlot *slot, ArrowColumnCache *acache);
 extern bool arrow_slot_exec_segmentby_qual(TupleTableSlot *slot, ExprState *qual,
@@ -389,6 +447,24 @@ arrow_slot_get_qual_result(const TupleTableSlot *slot)
 }
 
 /*
+ * Set the slot's TID to the TID of its current row in the compressed
+ * segment, from the segment's TID layout.
+ */
+static pg_attribute_always_inline void
+arrow_slot_set_row_tid(ArrowTupleTableSlot *aslot)
+{
+	const uint32 row = aslot->tuple_index - 1;
+	const uint32 mask = (UINT32_C(1) << aslot->tid_row_bits) - 1;
+
+	Assert(aslot->tuple_index != InvalidTupleIndex);
+	Assert(aslot->tid_row_bits > 0 && aslot->tid_row_bits <= 16);
+
+	ItemPointerSet(&aslot->base.base.tts_tid,
+				   aslot->tid_block + (row >> aslot->tid_row_bits),
+				   (OffsetNumber) ((row & mask) + 1));
+}
+
+/*
  * Read the value of a row through a reader. Return false if the reader
  * cannot read the row.
  */
@@ -500,7 +576,6 @@ ExecIncrOrDecrArrowTuple(TupleTableSlot *slot, int32 amount)
 
 	if (aslot->tuple_index == InvalidTupleIndex)
 	{
-		Assert(aslot->noncompressed_slot);
 		ExecClearTuple(slot);
 		return slot;
 	}
@@ -509,14 +584,13 @@ ExecIncrOrDecrArrowTuple(TupleTableSlot *slot, int32 amount)
 
 	if (tuple_index > aslot->total_row_count || tuple_index < 1)
 	{
-		Assert(aslot->compressed_slot);
 		ExecClearTuple(slot);
 		return slot;
 	}
 
 	Assert(tuple_index > 0 && tuple_index <= aslot->total_row_count);
-	hypercore_tid_set_tuple_index(&slot->tts_tid, tuple_index);
 	aslot->tuple_index = (uint16) tuple_index;
+	arrow_slot_set_row_tid(aslot);
 	slot->tts_flags &= ~TTS_FLAG_EMPTY;
 	arrow_slot_set_attrs_from_readers(slot);
 
@@ -568,7 +642,7 @@ arrow_slot_project_next(TupleTableSlot *slot, const int16 *attoffs, int nattrs, 
 	}
 
 	aslot->tuple_index++;
-	hypercore_tid_set_tuple_index(&slot->tts_tid, aslot->tuple_index);
+	arrow_slot_set_row_tid(aslot);
 	slot->tts_nvalid = 0;
 
 	if (aslot->valid_attrs_set)
