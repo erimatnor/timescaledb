@@ -194,6 +194,7 @@ typedef enum UseAccessMethod
 extern TSDLLEXPORT bool ts_guc_enable_hypercore_scankey_pushdown;
 extern TSDLLEXPORT bool ts_guc_enable_hypercore_sparse_btree;
 extern TSDLLEXPORT bool ts_guc_enable_arrow_index_scan;
+extern TSDLLEXPORT bool ts_guc_enable_arrow_scan_segment_summary;
 extern TSDLLEXPORT int ts_guc_hypercore_arrow_cache_max_entries;
 extern TSDLLEXPORT int ts_guc_hypercore_direct_compress_min_rows;
 extern TSDLLEXPORT int ts_guc_enable_transparent_decompression;

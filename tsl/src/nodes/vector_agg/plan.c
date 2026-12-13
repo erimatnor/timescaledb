@@ -559,6 +559,15 @@ vectoragg_plan_possible(Plan *childplan, List *rtable, VectorQualInfo *vqinfo)
 		return true;
 	}
 
+	/*
+	 * An ArrowScan that outputs the summary rows of segments has already
+	 * reduced the segments for the aggregation.
+	 */
+	if (is_arrow_scan_segment_summary(childplan))
+	{
+		return false;
+	}
+
 	if (is_arrow_scan(childplan) || is_arrow_index_scan(childplan))
 	{
 		/* Hypercore TAM scan (ArrowScan/ArrowIndexScan) producing ArrowTupleTableSlots */

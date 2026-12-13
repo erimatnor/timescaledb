@@ -1347,6 +1347,74 @@ arrow_slot_get_column_minmax(TupleTableSlot *slot, AttrNumber attno, Oid collati
 	arrow_column_minmax(arr, column->typid, collation, minval, maxval, isnull);
 }
 
+/*
+ * Set an attribute of the slot to the min or max of its column in the
+ * segment, or NULL if the column has no min and max.
+ */
+static inline void
+set_summary_attr(TupleTableSlot *slot, const int16 attoff, bool max)
+{
+	const AttrNumber attno = AttrOffsetGetAttrNumber(attoff);
+	const ColumnCompressionSettings *column = arrow_slot_get_column_settings(slot, attno);
+	Datum minval;
+	Datum maxval;
+
+	if (column->is_dropped || (!column->is_segmentby && !hypercore_column_has_minmax(column)))
+	{
+		slot->tts_values[attoff] = (Datum) 0;
+		slot->tts_isnull[attoff] = true;
+		return;
+	}
+
+	/* With the column's collation, the slot uses the metadata */
+	arrow_slot_get_column_minmax(slot,
+								 attno,
+								 InvalidOid,
+								 &minval,
+								 &maxval,
+								 &slot->tts_isnull[attoff]);
+	slot->tts_values[attoff] = max ? maxval : minval;
+}
+
+/*
+ * Store the min or max row of the segment in the slot, as the values of its
+ * current tuple.
+ *
+ * The row has the min (or max) of every column that has min/max metadata,
+ * and the values of the segmentby columns, all from the segment without
+ * decoding it. The other columns are NULL, and only the columns that the
+ * plan uses are set. A consumer that only computes the min and max of such
+ * columns, grouped by segmentby columns, gets the same result from the min
+ * and max rows of a segment as from all its rows.
+ *
+ * The values stay until the slot moves to another row or segment.
+ */
+void
+arrow_slot_store_segment_summary(TupleTableSlot *slot, bool max)
+{
+	const ArrowTupleTableSlot *aslot = (const ArrowTupleTableSlot *) slot;
+
+	Assert(arrow_slot_is_compressed(slot) && !arrow_slot_is_consumed(slot));
+
+	/* Like getsomeattrs(), skip the attributes that are never read */
+	if (aslot->referenced_attoffs != NULL)
+	{
+		for (int i = 0; i < aslot->num_referenced_attoffs; i++)
+		{
+			set_summary_attr(slot, aslot->referenced_attoffs[i], max);
+		}
+	}
+	else
+	{
+		for (int attoff = 0; attoff < slot->tts_tupleDescriptor->natts; attoff++)
+		{
+			set_summary_attr(slot, attoff, max);
+		}
+	}
+
+	slot->tts_nvalid = slot->tts_tupleDescriptor->natts;
+}
+
 const ArrowArray *
 arrow_slot_get_array(TupleTableSlot *slot, AttrNumber attno)
 {

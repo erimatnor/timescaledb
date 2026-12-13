@@ -147,6 +147,7 @@ extern void arrow_column_minmax(const ArrowArray *arr, Oid typid, Oid collation,
 extern void arrow_slot_get_column_minmax(TupleTableSlot *slot, AttrNumber attno, Oid collation,
 										 Datum *minval, Datum *maxval, bool *isnull);
 extern bool arrow_slot_get_column_bloom(TupleTableSlot *slot, AttrNumber attno, Datum *bloom);
+extern void arrow_slot_store_segment_summary(TupleTableSlot *slot, bool max);
 
 extern const int16 *arrow_slot_get_attribute_offset_map_slow(TupleTableSlot *slot);
 

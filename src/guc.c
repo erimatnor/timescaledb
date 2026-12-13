@@ -291,6 +291,7 @@ TSDLLEXPORT HypercoreCopyToBehavior ts_guc_hypercore_copy_to_behavior =
 TSDLLEXPORT bool ts_guc_enable_hypercore_scankey_pushdown = true;
 TSDLLEXPORT bool ts_guc_enable_hypercore_sparse_btree = true;
 TSDLLEXPORT bool ts_guc_enable_arrow_index_scan = true;
+TSDLLEXPORT bool ts_guc_enable_arrow_scan_segment_summary = true;
 TSDLLEXPORT int ts_guc_hypercore_arrow_cache_max_entries;
 TSDLLEXPORT int ts_guc_hypercore_direct_compress_min_rows = 10;
 TSDLLEXPORT int ts_guc_enable_transparent_decompression = 1;
@@ -1864,6 +1865,21 @@ _guc_init(void)
 							 "Enable the ArrowIndexScan node, which scans hypercore "
 							 "chunks using zonemap and sparse btree indexes",
 							 /* valueAddr= */ &ts_guc_enable_arrow_index_scan,
+							 /* bootValue= */ true,
+							 /* context= */ PGC_USERSET,
+							 /* flags= */ 0,
+							 /* check_hook= */ NULL,
+							 /* assign_hook= */ NULL,
+							 /* show_hook= */ NULL);
+
+	DefineCustomBoolVariable(/* name= */ MAKE_EXTOPTION("enable_arrow_scan_segment_summary"),
+							 /* short_desc= */
+							 "Enable segment summaries in ArrowScan",
+							 /* long_desc= */
+							 "Enable ArrowScan to output the min and max rows of the "
+							 "segments of Hypercore TAM chunks, from their metadata, to an "
+							 "aggregation that only needs the min and max of columns",
+							 /* valueAddr= */ &ts_guc_enable_arrow_scan_segment_summary,
 							 /* bootValue= */ true,
 							 /* context= */ PGC_USERSET,
 							 /* flags= */ 0,
