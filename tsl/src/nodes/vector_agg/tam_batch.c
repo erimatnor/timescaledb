@@ -199,6 +199,9 @@ tam_batch_get_next_slot(TamBatchState *state, List *pg_quals, struct expr_cache_
 		 * should not be consumed here. */
 		Assert(TTS_IS_ARROWTUPLE(slot));
 
+		/* The rows before the current one were filtered by the scan */
+		const uint16 skipped_rows = arrow_slot_arrow_offset(slot);
+
 		state->arrow_slot = slot;
 		tam_batch_set_arrow_slot(state, slot);
 
@@ -217,20 +220,35 @@ tam_batch_get_next_slot(TamBatchState *state, List *pg_quals, struct expr_cache_
 											   pg_quals,
 											   expr_cache);
 		}
-	} while (state->batch_state->next_batch_row >= state->batch_state->total_batch_rows);
 
-	/*
-	 * Update the EXPLAIN instrumentation of the child scan, since we are
-	 * driving it manually and not as a normal Postgres node. This follows
-	 * compressed_batch_get_next_slot().
-	 */
-	if (state->dcontext.ps->instrument)
-	{
-		const int not_filtered_rows = arrow_num_valid(state->batch_state->vector_qual_result,
-													  state->batch_state->total_batch_rows);
-		state->dcontext.ps->instrument->running = true;
-		state->dcontext.ps->instrument->tuplecount += not_filtered_rows;
-	}
+		/*
+		 * Update the EXPLAIN instrumentation of the child scan for the rows
+		 * of the batch. The scan counted the slot as one returned row, and
+		 * the rows before it as filtered, but the batch is aggregated as a
+		 * whole: count all the rows that pass the filters as returned, and
+		 * the others as filtered. A batch that the quals above discarded is
+		 * already counted as filtered.
+		 */
+		if (state->dcontext.ps->instrument)
+		{
+			const DecompressBatchState *batch_state = state->batch_state;
+			const int total_rows = batch_state->total_batch_rows;
+
+			if (batch_state->next_batch_row >= total_rows)
+			{
+				state->dcontext.ps->instrument->tuplecount -= 1;
+				InstrCountFiltered1(state->dcontext.ps, -skipped_rows);
+			}
+			else
+			{
+				const int passed_rows =
+					arrow_num_valid(batch_state->vector_qual_result, total_rows);
+
+				state->dcontext.ps->instrument->tuplecount += passed_rows - 1;
+				InstrCountFiltered1(state->dcontext.ps, total_rows - passed_rows - skipped_rows);
+			}
+		}
+	} while (state->batch_state->next_batch_row >= state->batch_state->total_batch_rows);
 
 	return &state->batch_state->decompressed_scan_slot_data.base;
 }

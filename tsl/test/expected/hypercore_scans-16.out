@@ -458,7 +458,7 @@ select count(*) from :chunk where device = 1;
 --- QUERY PLAN ---
  Finalize Aggregate (actual rows=1.00 loops=1)
    ->  Custom Scan (VectorAgg) (actual rows=1.00 loops=1)
-         ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk (actual rows=25.00 loops=1)
+         ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk (actual rows=17.00 loops=1)
                Scankey: (device = 1)
 
 explain (analyze, buffers off, costs off, timing off, summary off, decompress_cache_stats)
@@ -473,10 +473,10 @@ select count(*) from :chunk where location = 1::text;
 --- QUERY PLAN ---
  Finalize Aggregate (actual rows=1.00 loops=1)
    ->  Custom Scan (VectorAgg) (actual rows=1.00 loops=1)
-         ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk (actual rows=131.00 loops=1)
+         ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk (actual rows=89.00 loops=1)
                Scankey: (location = '1'::text)
                Vectorized Filter: (location = '1'::text)
-               Rows Removed by Filter: 29
+               Rows Removed by Filter: 113
  Array: cache misses=27 evictions=19, decompress count=27 calls=54
 
 -- Testing same thing with SeqScan. It still decompresses in the
