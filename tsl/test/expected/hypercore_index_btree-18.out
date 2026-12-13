@@ -409,7 +409,7 @@ $$, :'hypertable'));
          Scankey: ((location_id >= 5) AND (location_id <= 10))
    ->  Custom Scan (ArrowScan) on _hyper_I_N_chunk (actual rows=N loops=N)
          Scankey: ((location_id >= 5) AND (location_id <= 10))
- Array: cache misses=N evictions=132, decompress count=N calls=N
+ Array: cache misses=N evictions=22, decompress count=N calls=N
 
 select explain_analyze_anonymize(format($$
     select created_at, location_id, temp from %s where location_id between 5 and 10
@@ -510,7 +510,7 @@ $$, :'hypertable'));
    ->  Index Only Scan using _hyper_I_N_chunk_hypertable_device_id_idx on _hyper_I_N_chunk (actual rows=N loops=N)
          Index Cond: ((device_id >= 5) AND (device_id <= 10))
          Heap Fetches: N
- Array: cache misses=N evictions=84, decompress count=N calls=N
+ Array: decompress count=N calls=N
 
 select explain_analyze_anonymize(format($$
     select location_id from %s where location_id between 5 and 10

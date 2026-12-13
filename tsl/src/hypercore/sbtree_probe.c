@@ -93,6 +93,7 @@ struct SBTreeProbe
 	Oid collation;
 	RegProcedure ge_proc;
 	int16 typlen;
+	bool typbyval;
 	Oid typid;
 	Oid crelid;
 	AttrNumber cattno;
@@ -236,6 +237,7 @@ sbtree_probe_create(Relation index, Relation heaprel, IndexScanDesc btree_scan)
 		TupleDescAttr(RelationGetDescr(heaprel), AttrNumberGetAttrOffset(attno));
 
 	probe->typid = attr->atttypid;
+	probe->typbyval = attr->attbyval;
 	probe->typlen = attr->attlen;
 	probe->crelid = hcinfo->compressed_relid;
 	probe->cattno = hcinfo->columns[AttrNumberGetAttrOffset(attno)].cattnum;
@@ -446,7 +448,8 @@ decode_segment(SBTreeProbe *probe, HeapTuple tuple, ProbeCacheEntry *entry)
 	MemoryContext arraycxt = AllocSetContextCreate(CurrentMemoryContext,
 												   "Sparse btree probe array",
 												   ALLOCSET_DEFAULT_SIZES);
-	ArrowArray *arrow = arrow_from_compressed(cdatum, probe->typid, arraycxt, tmpcxt);
+	ArrowArray *arrow =
+		arrow_from_compressed(cdatum, probe->typid, probe->typbyval, arraycxt, tmpcxt);
 
 	if (arrow != NULL)
 	{

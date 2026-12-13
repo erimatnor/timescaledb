@@ -136,6 +136,15 @@ typedef struct ArrowTupleTableSlot
 	 */
 	ArrowAttrReader *readers;
 	bool readers_set; /* Some reader is set up */
+
+	/*
+	 * A slot that reads the segments of a relation in a single pass, such as
+	 * the slot of a sequential scan, never comes back to a segment that it
+	 * has left, so it decompresses into a segment of its own instead of the
+	 * cache, and frees the arrays when it moves on to the next segment.
+	 */
+	bool single_pass;
+	struct ArrowColumnCacheEntry *segment; /* Arrays of the current segment */
 } ArrowTupleTableSlot;
 
 struct HypercoreInfo;

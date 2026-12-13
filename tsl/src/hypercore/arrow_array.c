@@ -55,14 +55,14 @@ arrow_private_cstring_to_text_datum(ArrowPrivate *ap, const uint8 *data, size_t 
 }
 
 static ArrowPrivate *
-arrow_private_create(ArrowArray *array, Oid typid)
+arrow_private_create(ArrowArray *array, bool typbyval)
 {
 	ArrowPrivate *private = array->private_data;
 
 	Assert(NULL == array->private_data);
 	private = palloc0(sizeof(ArrowPrivate));
 	private->mcxt = CurrentMemoryContext;
-	private->typbyval = get_typbyval(typid);
+	private->typbyval = typbyval;
 	array->private_data = private;
 
 	return private;
@@ -411,7 +411,7 @@ verify_offsets(const ArrowArray *array)
  * frees it after releasing the decoder.
  */
 ArrowChunkedDecoder *
-arrow_chunked_decoder_begin(Datum compressed, Oid typid, MemoryContext dest_mcxt,
+arrow_chunked_decoder_begin(Datum compressed, Oid typid, bool typbyval, MemoryContext dest_mcxt,
 							MemoryContext tmp_mcxt, void **compressed_copy)
 {
 	/* Detoast in the temporary memory context, as in arrow_from_compressed() */
@@ -442,7 +442,7 @@ arrow_chunked_decoder_begin(Datum compressed, Oid typid, MemoryContext dest_mcxt
 	ArrowArray *array = decoder->array;
 
 	array->release = arrow_release_buffers;
-	arrow_private_create(array, typid);
+	arrow_private_create(array, typbyval);
 
 	MemoryContextSwitchTo(oldcxt);
 	MemoryContextReset(tmp_mcxt);
@@ -452,7 +452,8 @@ arrow_chunked_decoder_begin(Datum compressed, Oid typid, MemoryContext dest_mcxt
 }
 
 ArrowArray *
-arrow_from_compressed(Datum compressed, Oid typid, MemoryContext dest_mcxt, MemoryContext tmp_mcxt)
+arrow_from_compressed(Datum compressed, Oid typid, bool typbyval, MemoryContext dest_mcxt,
+					  MemoryContext tmp_mcxt)
 {
 	/*
 	 * Need to detoast on our temporary memory context because
@@ -492,7 +493,7 @@ arrow_from_compressed(Datum compressed, Oid typid, MemoryContext dest_mcxt, Memo
 
 	MemoryContextSwitchTo(dest_mcxt);
 	/* Create private arrow info on the same memory context as the array itself */
-	arrow_private_create(array, typid);
+	arrow_private_create(array, typbyval);
 
 	/*
 	 * Not sure how necessary this reset is, but keeping it for now.

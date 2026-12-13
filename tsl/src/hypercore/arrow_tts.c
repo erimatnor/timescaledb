@@ -118,6 +118,8 @@ tts_arrow_init(TupleTableSlot *slot)
 
 	aslot->arrow_cache_entry = NULL;
 	aslot->acache = &aslot->arrow_cache;
+	aslot->single_pass = false;
+	aslot->segment = NULL;
 	aslot->segmentby_attrs = NULL;
 	aslot->attrs_offset_map = NULL;
 	aslot->tuple_index = InvalidTupleIndex;
@@ -191,6 +193,8 @@ tts_arrow_release(TupleTableSlot *slot)
 	}
 
 	detoaster_close(&aslot->detoaster);
+	/* The segment is in the memory of the slot's own cache */
+	aslot->segment = NULL;
 	arrow_column_cache_release(&aslot->arrow_cache);
 
 	ExecDropSingleTupleTableSlot(aslot->noncompressed_slot);
@@ -1548,6 +1552,9 @@ arrow_slot_set_arrow_cache(TupleTableSlot *slot, ArrowColumnCache *acache)
 	ExecClearTuple(slot);
 	Assert(aslot->arrow_cache_entry == NULL);
 
+	/* A slot that uses a shared cache reads its segments from the cache */
+	arrow_slot_set_single_pass(slot, false);
+
 	if (aslot->acache != &aslot->arrow_cache)
 	{
 		arrow_column_cache_unref(aslot->acache);
@@ -1562,9 +1569,11 @@ arrow_slot_set_arrow_cache(TupleTableSlot *slot, ArrowColumnCache *acache)
 }
 
 /*
- * Size the slot's own cache for reading segments in a single pass, or let it
- * grow for coming back to them, as on a rescan. A shared cache keeps its
- * size, since its other users can come back to the segments.
+ * Make the slot read segments in a single pass, without the cache, or read
+ * them through the cache, which can keep segments that the slot comes back
+ * to, as on a rescan. A slot that uses a shared cache always reads through
+ * the cache, since the other users of the cache can come back to the
+ * segments.
  */
 void
 arrow_slot_set_single_pass(TupleTableSlot *slot, bool single_pass)
@@ -1572,23 +1581,19 @@ arrow_slot_set_single_pass(TupleTableSlot *slot, bool single_pass)
 	Assert(TTS_IS_ARROWTUPLE(slot));
 
 	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
-	const size_t maxsize = ts_guc_hypercore_arrow_cache_max_entries;
 
 	if (aslot->acache != &aslot->arrow_cache)
 	{
 		return;
 	}
 
-	if (single_pass)
+	aslot->single_pass = single_pass;
+
+	/* Free the segment unless the slot holds a row of it */
+	if (!single_pass && aslot->segment != NULL && aslot->arrow_cache_entry != aslot->segment)
 	{
-		aslot->arrow_cache.maxsize = Min(maxsize, ARROW_CACHE_SINGLE_PASS_ENTRIES);
-		aslot->arrow_cache.maxsize_limit = aslot->arrow_cache.maxsize;
-	}
-	else
-	{
-		aslot->arrow_cache.maxsize_limit = maxsize;
-		aslot->arrow_cache.maxsize =
-			Min(Max(aslot->arrow_cache.maxsize, ARROW_CACHE_INITIAL_ENTRIES), maxsize);
+		arrow_column_cache_free_segment(aslot->segment);
+		aslot->segment = NULL;
 	}
 }
 

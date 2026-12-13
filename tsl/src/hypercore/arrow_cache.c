@@ -53,8 +53,10 @@ typedef struct ArrowColumnCacheEntry
 	ArrowColumnKey key;
 	dlist_node node; /* List link in LRU list. */
 	ArrowArray **arrow_arrays;
-	int16 num_arrays; /* Number of entries in arrow_arrays */
-	int32 pins;		  /* Number of users that prevent eviction */
+	int16 *decoded_attoffs; /* Offsets of the arrays that are set */
+	int16 num_arrays;		/* Number of entries in arrow_arrays */
+	int16 num_decoded;		/* Number of entries in decoded_attoffs */
+	int32 pins;				/* Number of users that prevent eviction */
 
 	/*
 	 * Columns that are decoded in chunks, allocated on first use. An array
@@ -320,6 +322,7 @@ decompress_one_attr(ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *entry, At
 			{
 				decoder = arrow_chunked_decoder_begin(value,
 													  attr->atttypid,
+													  attr->attbyval,
 													  acache->mcxt,
 													  arrow_cache_decompression_mcxt(acache),
 													  &compressed);
@@ -343,8 +346,14 @@ decompress_one_attr(ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *entry, At
 				entry->arrow_arrays[attoff] =
 					arrow_from_compressed(value,
 										  attr->atttypid,
+										  attr->attbyval,
 										  acache->mcxt,
 										  arrow_cache_decompression_mcxt(acache));
+			}
+
+			if (entry->arrow_arrays[attoff] != NULL)
+			{
+				entry->decoded_attoffs[entry->num_decoded++] = attoff;
 			}
 
 			/* The chunked decoder reads a copy of its own */
@@ -370,37 +379,67 @@ decompress_one_attr(ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *entry, At
 	}
 }
 
+/*
+ * Set up a new entry with no arrays.
+ */
 static void
-arrow_cache_clear_entry(ArrowColumnCacheEntry *restrict entry)
+arrow_cache_init_entry(ArrowColumnCache *acache, ArrowColumnCacheEntry *restrict entry,
+					   const TupleDesc tupdesc)
 {
-	if (entry->decodings != NULL)
+	const int natts = tupdesc->natts;
+
+	entry->num_arrays = natts;
+	entry->num_decoded = 0;
+	entry->pins = 0;
+	entry->decodings = NULL;
+	entry->arrow_arrays =
+		MemoryContextAllocZero(acache->mcxt, (sizeof(ArrowArray *) + sizeof(int16)) * natts);
+	entry->decoded_attoffs = (int16 *) &entry->arrow_arrays[natts];
+}
+
+/*
+ * Free the arrays of an entry, so that the entry can hold the arrays of
+ * another segment. Only the arrays that are set are visited, since a query
+ * usually reads a few of the columns.
+ */
+static void
+arrow_cache_release_arrays(ArrowColumnCacheEntry *restrict entry)
+{
+	for (int i = 0; i < entry->num_decoded; ++i)
 	{
-		for (int i = 0; i < entry->num_arrays; ++i)
+		const int16 attoff = entry->decoded_attoffs[i];
+		ArrowArray *array = entry->arrow_arrays[attoff];
+
+		if (entry->decodings != NULL)
 		{
-			release_decoding(&entry->decodings[i]);
+			release_decoding(&entry->decodings[attoff]);
 		}
 
+		if (array->release)
+		{
+			array->release(array);
+			array->release = NULL;
+		}
+		pfree(array);
+		entry->arrow_arrays[attoff] = NULL;
+	}
+
+	entry->num_decoded = 0;
+
+	if (entry->decodings != NULL)
+	{
 		pfree(entry->decodings);
 		entry->decodings = NULL;
 	}
+}
 
-	for (int i = 0; i < entry->num_arrays; ++i)
-	{
-		if (entry->arrow_arrays[i])
-		{
-			ArrowArray *array = entry->arrow_arrays[i];
-
-			if (array->release)
-			{
-				array->release(array);
-				array->release = NULL;
-			}
-			pfree(array);
-			entry->arrow_arrays[i] = NULL;
-		}
-	}
+static void
+arrow_cache_clear_entry(ArrowColumnCacheEntry *restrict entry)
+{
+	arrow_cache_release_arrays(entry);
 	pfree((void *) entry->arrow_arrays);
 	entry->arrow_arrays = NULL;
+	entry->decoded_attoffs = NULL;
 }
 
 /*
@@ -519,12 +558,7 @@ arrow_cache_get_entry_resolve(ArrowColumnCache *acache, const TupleDesc tupdesc,
 	 */
 	if (!found)
 	{
-		entry->num_arrays = tupdesc->natts;
-		entry->pins = 0;
-		entry->decodings = NULL;
-		entry->arrow_arrays =
-			(ArrowArray **) MemoryContextAllocZero(acache->mcxt,
-												   sizeof(ArrowArray *) * entry->num_arrays);
+		arrow_cache_init_entry(acache, entry, tupdesc);
 	}
 	else
 	{
@@ -537,6 +571,51 @@ arrow_cache_get_entry_resolve(ArrowColumnCache *acache, const TupleDesc tupdesc,
 }
 
 /*
+ * Get the arrays of the current segment of a slot that reads segments in a
+ * single pass. The slot keeps the arrays of one segment and frees them when
+ * it moves on to another segment, without involving the cache.
+ */
+static ArrowColumnCacheEntry *
+arrow_slot_get_segment(ArrowTupleTableSlot *aslot)
+{
+	const ItemPointer compressed_tid = &aslot->compressed_slot->tts_tid;
+	ArrowColumnCacheEntry *restrict segment = aslot->segment;
+
+	Assert(aslot->acache == &aslot->arrow_cache);
+
+	if (segment == NULL)
+	{
+		segment = MemoryContextAlloc(aslot->arrow_cache.mcxt, sizeof(ArrowColumnCacheEntry));
+		arrow_cache_init_entry(&aslot->arrow_cache, segment, aslot->base.base.tts_tupleDescriptor);
+		aslot->segment = segment;
+	}
+	else if (tid_equals(&segment->key.ctid, compressed_tid))
+	{
+		return segment;
+	}
+	else
+	{
+		Assert(segment->pins == 0);
+		arrow_cache_release_arrays(segment);
+	}
+
+	segment->key.ctid = *compressed_tid;
+
+	return segment;
+}
+
+/*
+ * Free the segment of a slot.
+ */
+void
+arrow_column_cache_free_segment(ArrowColumnCacheEntry *segment)
+{
+	Assert(segment->pins == 0);
+	arrow_cache_clear_entry(segment);
+	pfree(segment);
+}
+
+/*
  * Get the cache entry of the segment of the slot's current tuple. The entry
  * stays pinned until the slot stores another tuple or is cleared.
  */
@@ -546,9 +625,10 @@ arrow_cache_get_entry(ArrowTupleTableSlot *aslot)
 	if (aslot->arrow_cache_entry == NULL)
 	{
 		ArrowColumnCacheEntry *entry =
-			arrow_cache_get_entry_resolve(aslot->acache,
-										  aslot->base.base.tts_tupleDescriptor,
-										  &aslot->compressed_slot->tts_tid);
+			aslot->single_pass ? arrow_slot_get_segment(aslot) :
+								 arrow_cache_get_entry_resolve(aslot->acache,
+															   aslot->base.base.tts_tupleDescriptor,
+															   &aslot->compressed_slot->tts_tid);
 		entry->pins++;
 		aslot->arrow_cache_entry = entry;
 	}

@@ -86,8 +86,8 @@ INSERT INTO queries VALUES
        ($$SELECT * FROM weather WHERE element = 'SNOW' AND note = 'note 37'$$),
        ($$SELECT * FROM weather WHERE element = 'SNOW' AND note > 'note 98'$$),
        ($$SELECT * FROM weather WHERE element = 'SNOW' AND note IS NULL$$),
-       ($$SELECT * FROM weather WHERE element = 'TMIN' ORDER BY note LIMIT 10$$),
-       ($$SELECT * FROM weather WHERE element = 'TMIN' ORDER BY note DESC NULLS LAST LIMIT 10$$),
+       ($$SELECT * FROM weather WHERE element = 'TMIN' ORDER BY note, station, day LIMIT 10$$),
+       ($$SELECT * FROM weather WHERE element = 'TMIN' ORDER BY note DESC NULLS LAST, station, day LIMIT 10$$),
        ($$SELECT * FROM weather WHERE day = '2024-01-03' AND element = 'PRCP' ORDER BY station LIMIT 10$$);
 
 SELECT q, s.* FROM queries, LATERAL compare_scans(q) s;

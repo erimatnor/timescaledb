@@ -111,7 +111,8 @@ explain_decompression(Query *query, int cursorOptions, IntoClause *into, Explain
 				append_if_positive(es->str, "evictions", decompress_cache_stats.evictions);
 				if (has_decompress_data)
 				{
-					appendStringInfoString(es->str, ", decompress");
+					appendStringInfoString(es->str,
+										   has_cache_data ? ", decompress" : " decompress");
 				}
 				append_if_positive(es->str, "count", decompress_cache_stats.decompressions);
 				append_if_positive(es->str, "calls", decompress_cache_stats.decompress_calls);

@@ -3366,6 +3366,7 @@ hypercore_index_build_callback(Relation index, ItemPointer tid, Datum *values, b
 
 					icstate->arrow_columns[i] = arrow_from_compressed(values[i],
 																	  attr->atttypid,
+																	  attr->attbyval,
 																	  icstate->batch_mcxt,
 																	  icstate->decompression_mcxt);
 				}
@@ -3408,6 +3409,7 @@ hypercore_index_build_callback(Relation index, ItemPointer tid, Datum *values, b
 					TupleDescAttr(tupdesc, AttrNumberGetAttrOffset(attno));
 				icstate->arrow_columns[i] = arrow_from_compressed(values[i],
 																  attr->atttypid,
+																  attr->attbyval,
 																  icstate->batch_mcxt,
 																  icstate->decompression_mcxt);
 

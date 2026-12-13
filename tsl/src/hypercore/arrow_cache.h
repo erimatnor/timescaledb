@@ -55,15 +55,6 @@
 #define ARROW_CACHE_FRONT_SIZE 512
 
 /*
- * Size of the cache of a slot that reads the segments of a relation in a
- * single pass, such as a sequential scan, which never comes back to a
- * segment it has left. A small cache recycles the memory of the decompressed
- * data instead of filling a large one with segments that are never read
- * again, which costs page faults on fresh memory for every segment.
- */
-#define ARROW_CACHE_SINGLE_PASS_ENTRIES 8
-
-/*
  * Initial size of a cache that can grow. The cache doubles in size, up to
  * the limit set by timescaledb.hypercore_arrow_cache_max_entries, when it
  * misses a segment that it recently evicted: the reader comes back to
@@ -125,6 +116,7 @@ extern ArrowColumnCache *arrow_column_cache_create_shared(void);
 extern void arrow_column_cache_ref(ArrowColumnCache *acache);
 extern void arrow_column_cache_unref(ArrowColumnCache *acache);
 extern ArrowColumnCacheEntry *arrow_column_cache_get_entry(ArrowTupleTableSlot *aslot);
+extern void arrow_column_cache_free_segment(ArrowColumnCacheEntry *segment);
 extern void arrow_column_cache_pin_entry(ArrowColumnCacheEntry *entry);
 extern void arrow_column_cache_unpin_entry(ArrowColumnCacheEntry *entry);
 extern uint32 arrow_column_cache_entry_decoded_rows(const ArrowColumnCacheEntry *entry,

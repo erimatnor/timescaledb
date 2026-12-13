@@ -88,26 +88,26 @@ INSERT INTO queries VALUES
        ($$SELECT * FROM weather WHERE element = 'SNOW' AND note = 'note 37'$$),
        ($$SELECT * FROM weather WHERE element = 'SNOW' AND note > 'note 98'$$),
        ($$SELECT * FROM weather WHERE element = 'SNOW' AND note IS NULL$$),
-       ($$SELECT * FROM weather WHERE element = 'TMIN' ORDER BY note LIMIT 10$$),
-       ($$SELECT * FROM weather WHERE element = 'TMIN' ORDER BY note DESC NULLS LAST LIMIT 10$$),
+       ($$SELECT * FROM weather WHERE element = 'TMIN' ORDER BY note, station, day LIMIT 10$$),
+       ($$SELECT * FROM weather WHERE element = 'TMIN' ORDER BY note DESC NULLS LAST, station, day LIMIT 10$$),
        ($$SELECT * FROM weather WHERE day = '2024-01-03' AND element = 'PRCP' ORDER BY station LIMIT 10$$);
 SELECT q, s.* FROM queries, LATERAL compare_scans(q) s;
-                                               q                                               | rows | differences 
------------------------------------------------------------------------------------------------+------+-------------
- SELECT * FROM weather WHERE station = 'ST00042'                                               |   80 |           0
- SELECT * FROM weather WHERE station = 'ST00042' AND day = '2024-01-05' AND element = 'TMAX'   |    1 |           0
- SELECT * FROM weather WHERE station = 'nothing'                                               |    0 |           0
- SELECT * FROM weather WHERE station < 'ST00010'                                               |  720 |           0
- SELECT * FROM weather WHERE station <= 'ST00010'                                              |  800 |           0
- SELECT * FROM weather WHERE station > 'ST00290'                                               |  800 |           0
- SELECT * FROM weather WHERE station BETWEEN 'ST00100' AND 'ST00105'                           |  480 |           0
- SELECT * FROM weather WHERE station LIKE 'ST0001%'                                            |  800 |           0
- SELECT * FROM weather WHERE element = 'SNOW' AND note = 'note 37'                             |   40 |           0
- SELECT * FROM weather WHERE element = 'SNOW' AND note > 'note 98'                             |   40 |           0
- SELECT * FROM weather WHERE element = 'SNOW' AND note IS NULL                                 |  840 |           0
- SELECT * FROM weather WHERE element = 'TMIN' ORDER BY note LIMIT 10                           |   10 |           0
- SELECT * FROM weather WHERE element = 'TMIN' ORDER BY note DESC NULLS LAST LIMIT 10           |   10 |           0
- SELECT * FROM weather WHERE day = '2024-01-03' AND element = 'PRCP' ORDER BY station LIMIT 10 |   10 |           0
+                                                 q                                                 | rows | differences 
+---------------------------------------------------------------------------------------------------+------+-------------
+ SELECT * FROM weather WHERE station = 'ST00042'                                                   |   80 |           0
+ SELECT * FROM weather WHERE station = 'ST00042' AND day = '2024-01-05' AND element = 'TMAX'       |    1 |           0
+ SELECT * FROM weather WHERE station = 'nothing'                                                   |    0 |           0
+ SELECT * FROM weather WHERE station < 'ST00010'                                                   |  720 |           0
+ SELECT * FROM weather WHERE station <= 'ST00010'                                                  |  800 |           0
+ SELECT * FROM weather WHERE station > 'ST00290'                                                   |  800 |           0
+ SELECT * FROM weather WHERE station BETWEEN 'ST00100' AND 'ST00105'                               |  480 |           0
+ SELECT * FROM weather WHERE station LIKE 'ST0001%'                                                |  800 |           0
+ SELECT * FROM weather WHERE element = 'SNOW' AND note = 'note 37'                                 |   40 |           0
+ SELECT * FROM weather WHERE element = 'SNOW' AND note > 'note 98'                                 |   40 |           0
+ SELECT * FROM weather WHERE element = 'SNOW' AND note IS NULL                                     |  840 |           0
+ SELECT * FROM weather WHERE element = 'TMIN' ORDER BY note, station, day LIMIT 10                 |   10 |           0
+ SELECT * FROM weather WHERE element = 'TMIN' ORDER BY note DESC NULLS LAST, station, day LIMIT 10 |   10 |           0
+ SELECT * FROM weather WHERE day = '2024-01-03' AND element = 'PRCP' ORDER BY station LIMIT 10     |   10 |           0
 
 -- The plans use the sparse btrees
 SET enable_seqscan = off;
@@ -194,22 +194,22 @@ CREATE UNIQUE INDEX weather_element_station ON weather (day, element, note);
 ERROR:  could not create unique index "_hyper_1_1_chunk_weather_element_station"
 \set ON_ERROR_STOP 1
 SELECT q, s.* FROM queries, LATERAL compare_scans(q) s;
-                                               q                                               | rows | differences 
------------------------------------------------------------------------------------------------+------+-------------
- SELECT * FROM weather WHERE station = 'ST00042'                                               |   80 |           0
- SELECT * FROM weather WHERE station = 'ST00042' AND day = '2024-01-05' AND element = 'TMAX'   |    1 |           0
- SELECT * FROM weather WHERE station = 'nothing'                                               |    0 |           0
- SELECT * FROM weather WHERE station < 'ST00010'                                               |  720 |           0
- SELECT * FROM weather WHERE station <= 'ST00010'                                              |  800 |           0
- SELECT * FROM weather WHERE station > 'ST00290'                                               |  802 |           0
- SELECT * FROM weather WHERE station BETWEEN 'ST00100' AND 'ST00105'                           |  480 |           0
- SELECT * FROM weather WHERE station LIKE 'ST0001%'                                            |  800 |           0
- SELECT * FROM weather WHERE element = 'SNOW' AND note = 'note 37'                             |   40 |           0
- SELECT * FROM weather WHERE element = 'SNOW' AND note > 'note 98'                             |   40 |           0
- SELECT * FROM weather WHERE element = 'SNOW' AND note IS NULL                                 |  840 |           0
- SELECT * FROM weather WHERE element = 'TMIN' ORDER BY note LIMIT 10                           |   10 |           0
- SELECT * FROM weather WHERE element = 'TMIN' ORDER BY note DESC NULLS LAST LIMIT 10           |   10 |           0
- SELECT * FROM weather WHERE day = '2024-01-03' AND element = 'PRCP' ORDER BY station LIMIT 10 |   10 |           0
+                                                 q                                                 | rows | differences 
+---------------------------------------------------------------------------------------------------+------+-------------
+ SELECT * FROM weather WHERE station = 'ST00042'                                                   |   80 |           0
+ SELECT * FROM weather WHERE station = 'ST00042' AND day = '2024-01-05' AND element = 'TMAX'       |    1 |           0
+ SELECT * FROM weather WHERE station = 'nothing'                                                   |    0 |           0
+ SELECT * FROM weather WHERE station < 'ST00010'                                                   |  720 |           0
+ SELECT * FROM weather WHERE station <= 'ST00010'                                                  |  800 |           0
+ SELECT * FROM weather WHERE station > 'ST00290'                                                   |  802 |           0
+ SELECT * FROM weather WHERE station BETWEEN 'ST00100' AND 'ST00105'                               |  480 |           0
+ SELECT * FROM weather WHERE station LIKE 'ST0001%'                                                |  800 |           0
+ SELECT * FROM weather WHERE element = 'SNOW' AND note = 'note 37'                                 |   40 |           0
+ SELECT * FROM weather WHERE element = 'SNOW' AND note > 'note 98'                                 |   40 |           0
+ SELECT * FROM weather WHERE element = 'SNOW' AND note IS NULL                                     |  840 |           0
+ SELECT * FROM weather WHERE element = 'TMIN' ORDER BY note, station, day LIMIT 10                 |   10 |           0
+ SELECT * FROM weather WHERE element = 'TMIN' ORDER BY note DESC NULLS LAST, station, day LIMIT 10 |   10 |           0
+ SELECT * FROM weather WHERE day = '2024-01-03' AND element = 'PRCP' ORDER BY station LIMIT 10     |   10 |           0
 
 -- An index with another collation than the column computes the segments'
 -- min and max with its collation instead of using the metadata

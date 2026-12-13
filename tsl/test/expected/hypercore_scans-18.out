@@ -420,7 +420,7 @@ order by time desc;
          Scankey: (location = '1'::text)
          Vectorized Filter: (location = '1'::text)
          Rows Removed by Filter: 113
- Array: cache misses=27 evictions=19, decompress count=81 calls=145
+ Array: decompress count=81 calls=145
 
 --  Save the data for comparison with seqscan
 create temp table chunk_saved as
@@ -491,7 +491,7 @@ select count(*) from :chunk where location = 1::text;
                Scankey: (location = '1'::text)
                Vectorized Filter: (location = '1'::text)
                Rows Removed by Filter: 113
- Array: cache misses=27 evictions=19, decompress count=27 calls=27
+ Array: decompress count=27 calls=27
 
 -- Testing same thing with SeqScan. It still decompresses in the
 -- count(*) case, although it shouldn't have to. So, probably an
