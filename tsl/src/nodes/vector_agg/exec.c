@@ -32,7 +32,6 @@
 #include "nodes/vector_agg.h"
 #include "nodes/vector_agg/filter_word_iterator.h"
 #include "nodes/vector_agg/plan.h"
-#include "nodes/vector_agg/tam_batch.h"
 #include "nodes/vector_agg/vector_slot.h"
 
 /*
@@ -69,6 +68,8 @@ typedef struct ExprCacheEntry
 
 static CompressedBatchVectorQualState
 compressed_batch_init_vector_quals(DecompressContext *dcontext, List *quals, TupleTableSlot *slot);
+static VectorSlotQualState vector_slot_init_vector_quals(DecompressContext *dcontext, List *quals,
+														 TupleTableSlot *slot);
 
 static int
 get_input_offset(const DecompressContext *dcontext, const Var *var)
@@ -112,7 +113,8 @@ typedef struct
 } ColumnarResult;
 
 static void
-columnar_result_init_for_type(ColumnarResult *columnar_result, TupleTableSlot *slot, Oid typeoid)
+columnar_result_init_for_type(ColumnarResult *columnar_result, VectorSlotBatch const *batch_state,
+							  Oid typeoid)
 {
 	int16 typlen;
 	bool typbyval;
@@ -131,7 +133,7 @@ columnar_result_init_for_type(ColumnarResult *columnar_result, TupleTableSlot *s
 		columnar_result->type = typlen;
 	}
 
-	const int nrows = vector_slot_total_row_count(slot);
+	const int nrows = batch_state->total_batch_rows;
 	const size_t num_validity_words = (nrows + 63) / 64;
 	if (columnar_result->type == DT_ArrowBits)
 	{
@@ -144,7 +146,7 @@ columnar_result_init_for_type(ColumnarResult *columnar_result, TupleTableSlot *s
 		 * position of the last element. Pad to 64 bytes per Arrow spec.
 		 */
 		columnar_result->offset_buffer =
-			MemoryContextAllocZero(vector_slot_per_batch_mcxt(slot),
+			MemoryContextAllocZero(batch_state->per_batch_context,
 								   pad_to_multiple(64,
 												   sizeof(*columnar_result->offset_buffer) *
 													   (nrows + 1)));
@@ -157,15 +159,15 @@ columnar_result_init_for_type(ColumnarResult *columnar_result, TupleTableSlot *s
 			pad_to_multiple(64, sizeof(Datum) + columnar_result->type * nrows);
 	}
 
-	columnar_result->body_buffer = MemoryContextAllocZero(vector_slot_per_batch_mcxt(slot),
+	columnar_result->body_buffer = MemoryContextAllocZero(batch_state->per_batch_context,
 														  columnar_result->allocated_body_bytes);
 }
 
 static pg_attribute_always_inline void
-columnar_result_set_row(ColumnarResult *columnar_result, TupleTableSlot *slot, int row, Datum datum,
-						bool isnull)
+columnar_result_set_row(ColumnarResult *columnar_result, VectorSlotBatch const *batch_state,
+						int row, Datum datum, bool isnull)
 {
-	const int nrows = vector_slot_total_row_count(slot);
+	const int nrows = batch_state->total_batch_rows;
 	Assert(row < nrows);
 
 	if (isnull)
@@ -174,7 +176,7 @@ columnar_result_set_row(ColumnarResult *columnar_result, TupleTableSlot *slot, i
 		{
 			const int num_validity_words = (nrows + 63) / 64;
 			columnar_result->validity =
-				MemoryContextAlloc(vector_slot_per_batch_mcxt(slot),
+				MemoryContextAlloc(batch_state->per_batch_context,
 								   num_validity_words * sizeof(*columnar_result->validity));
 			memset(columnar_result->validity,
 				   -1,
@@ -265,14 +267,14 @@ columnar_result_set_row(ColumnarResult *columnar_result, TupleTableSlot *slot, i
 }
 
 static CompressedColumnValues
-columnar_result_finalize(ColumnarResult *columnar_result, TupleTableSlot *slot)
+columnar_result_finalize(ColumnarResult *columnar_result, VectorSlotBatch const *batch_state)
 {
-	const int nrows = vector_slot_total_row_count(slot);
+	const int nrows = batch_state->total_batch_rows;
 
 	ArrowArray *arrow_result = NULL;
 	if (columnar_result->type == DT_ArrowBits)
 	{
-		arrow_result = MemoryContextAllocZero(vector_slot_per_batch_mcxt(slot),
+		arrow_result = MemoryContextAllocZero(batch_state->per_batch_context,
 											  sizeof(ArrowArray) + 2 * sizeof(void *));
 		arrow_result->buffers = (void *) &arrow_result[1];
 		arrow_result->buffers[1] = columnar_result->body_buffer;
@@ -283,7 +285,7 @@ columnar_result_finalize(ColumnarResult *columnar_result, TupleTableSlot *slot)
 		Assert(columnar_result->offset_buffer != NULL);
 		columnar_result->offset_buffer[nrows] = columnar_result->current_offset;
 
-		arrow_result = MemoryContextAllocZero(vector_slot_per_batch_mcxt(slot),
+		arrow_result = MemoryContextAllocZero(batch_state->per_batch_context,
 											  sizeof(ArrowArray) + 3 * sizeof(void *));
 		arrow_result->buffers = (void *) &arrow_result[1];
 		arrow_result->buffers[1] = columnar_result->offset_buffer;
@@ -293,7 +295,7 @@ columnar_result_finalize(ColumnarResult *columnar_result, TupleTableSlot *slot)
 	{
 		Assert(columnar_result->type > 0);
 
-		arrow_result = MemoryContextAllocZero(vector_slot_per_batch_mcxt(slot),
+		arrow_result = MemoryContextAllocZero(batch_state->per_batch_context,
 											  sizeof(ArrowArray) + 2 * sizeof(void *));
 		arrow_result->buffers = (void *) &arrow_result[1];
 		arrow_result->buffers[1] = columnar_result->body_buffer;
@@ -321,7 +323,7 @@ vector_slot_evaluate_function(DecompressContext *dcontext, TupleTableSlot *slot,
 							  uint64 const *filter, Node *expr, List *args, Oid funcoid,
 							  Oid resulttype, Oid inputcollid, struct expr_cache_hash *expr_cache)
 {
-	const DecompressBatchState *batch_state = (const DecompressBatchState *) slot;
+	const VectorSlotBatch batch = vector_slot_batch(slot), *batch_state = &batch;
 
 	const int nargs = list_length(args);
 
@@ -418,7 +420,7 @@ vector_slot_evaluate_function(DecompressContext *dcontext, TupleTableSlot *slot,
 	 * consecutive ranges of filtered out rows, to improve the performance.
 	 */
 	ColumnarResult columnar_result = { 0 };
-	columnar_result_init_for_type(&columnar_result, slot, resulttype);
+	columnar_result_init_for_type(&columnar_result, batch_state, resulttype);
 	MemoryContext function_call_context =
 		AllocSetContextCreate(CurrentMemoryContext, "bulk function call", ALLOCSET_DEFAULT_SIZES);
 	MemoryContext old = MemoryContextSwitchTo(function_call_context);
@@ -471,7 +473,7 @@ vector_slot_evaluate_function(DecompressContext *dcontext, TupleTableSlot *slot,
 			 */
 			const bool isnull = fcinfo->isnull;
 
-			columnar_result_set_row(&columnar_result, slot, row, datum, isnull);
+			columnar_result_set_row(&columnar_result, batch_state, row, datum, isnull);
 
 			MemoryContextReset(function_call_context);
 		}
@@ -498,7 +500,7 @@ vector_slot_evaluate_function(DecompressContext *dcontext, TupleTableSlot *slot,
 	pfree(fcinfo);
 	pfree(arg_values);
 
-	return columnar_result_finalize(&columnar_result, slot);
+	return columnar_result_finalize(&columnar_result, batch_state);
 }
 
 static pg_noinline CompressedColumnValues
@@ -506,7 +508,7 @@ vector_slot_evaluate_case(DecompressContext *dcontext, TupleTableSlot *slot,
 						  uint64 const *top_filter, CaseExpr const *case_expr,
 						  struct expr_cache_hash *expr_cache)
 {
-	const DecompressBatchState *batch_state = (const DecompressBatchState *) slot;
+	const VectorSlotBatch batch = vector_slot_batch(slot), *batch_state = &batch;
 	const int nrows = batch_state->total_batch_rows;
 	const int num_validity_words = (nrows + 63) / 64;
 	Ensure(case_expr->arg == NULL,
@@ -551,8 +553,8 @@ vector_slot_evaluate_case(DecompressContext *dcontext, TupleTableSlot *slot,
 		uint64 const *branch_filter = top_filter;
 		if (filter_expression != NULL)
 		{
-			CompressedBatchVectorQualState vqstate =
-				compressed_batch_init_vector_quals(dcontext, list_make1(filter_expression), slot);
+			VectorSlotQualState vqstate =
+				vector_slot_init_vector_quals(dcontext, list_make1(filter_expression), slot);
 			vector_qual_compute(&vqstate.vqstate);
 			uint64 const *qual_result = vqstate.vqstate.vector_qual_result;
 			if (qual_result != NULL)
@@ -603,7 +605,7 @@ vector_slot_evaluate_case(DecompressContext *dcontext, TupleTableSlot *slot,
 	}
 
 	ColumnarResult columnar_result = { 0 };
-	columnar_result_init_for_type(&columnar_result, slot, case_expr->casetype);
+	columnar_result_init_for_type(&columnar_result, batch_state, case_expr->casetype);
 	for (int row = 0; row < nrows; row++)
 	{
 		/*
@@ -638,7 +640,7 @@ vector_slot_evaluate_case(DecompressContext *dcontext, TupleTableSlot *slot,
 		const bool isnull = *branch_values[branch_index].output_isnull;
 		const Datum result = isnull ? 0 : *branch_values[branch_index].output_value;
 
-		columnar_result_set_row(&columnar_result, slot, row, result, isnull);
+		columnar_result_set_row(&columnar_result, batch_state, row, result, isnull);
 	}
 
 	if (columnar_result.validity != NULL)
@@ -655,7 +657,7 @@ vector_slot_evaluate_case(DecompressContext *dcontext, TupleTableSlot *slot,
 	pfree(branch_data);
 	pfree(branch_isnull);
 
-	return columnar_result_finalize(&columnar_result, slot);
+	return columnar_result_finalize(&columnar_result, batch_state);
 }
 
 /*
@@ -716,6 +718,11 @@ vector_slot_evaluate_expression(DecompressContext *dcontext, TupleTableSlot *slo
 		case T_Var:
 		{
 			const Var *var = (const Var *) argument;
+			if (TTS_IS_ARROWTUPLE(slot))
+			{
+				result = *vector_slot_get_arrow_column_values(slot, var);
+				break;
+			}
 			const uint16 offset = get_input_offset(dcontext, var);
 			const CompressedColumnValues *values = &batch_state->compressed_columns[offset];
 			Ensure(values->decompression_type != DT_Invalid,
@@ -981,31 +988,21 @@ static void
 vector_agg_begin(CustomScanState *node, EState *estate, int eflags)
 {
 	CustomScan *cscan = castNode(CustomScan, node->ss.ps.plan);
-	PlanState *child_ps = ExecInitNode(linitial(cscan->custom_plans), estate, eflags);
-	node->custom_ps = lappend(node->custom_ps, child_ps);
+	node->custom_ps =
+		lappend(node->custom_ps, ExecInitNode(linitial(cscan->custom_plans), estate, eflags));
 
 	VectorAggState *vector_agg_state = (VectorAggState *) node;
 	vector_agg_state->input_ended = false;
 
 	/*
-	 * When the child is a Hypercore TAM scan (ArrowScan), the slot it
-	 * produces is an ArrowTupleTableSlot with the data already in Arrow
-	 * format, so create the adapter that presents these slots as compressed
-	 * batches to the aggregation machinery.
+	 * A Hypercore TAM scan (ArrowScan or ArrowIndexScan) returns arrow slots
+	 * with the rows of a segment, which have no decompression context.
 	 */
-	if (is_arrow_scan(linitial(cscan->custom_plans)) ||
-		is_arrow_index_scan(linitial(cscan->custom_plans)))
-	{
-		/*
-		 * The ArrowScan/ArrowIndexScan returns raw (non-projected) slots with the base
-		 * relation's rowtype, so use the scan slot's tuple descriptor and
-		 * not the (possibly projected) result tuple descriptor.
-		 */
-		TupleDesc tupdesc =
-			castNode(CustomScanState, child_ps)->ss.ss_ScanTupleSlot->tts_tupleDescriptor;
-
-		vector_agg_state->tam_batch = tam_batch_state_create(child_ps, tupdesc);
-	}
+	vector_agg_state->arrow_slot = NULL;
+	vector_agg_state->dcontext =
+		ts_is_columnar_scan_plan(linitial(cscan->custom_plans)) ?
+			&((ColumnarScanState *) linitial(node->custom_ps))->decompress_context :
+			NULL;
 
 	/*
 	 * Set up the helper structures used to evaluate stable expressions in
@@ -1252,14 +1249,6 @@ vector_agg_begin(CustomScanState *node, EState *estate, int eflags)
 static void
 vector_agg_end(CustomScanState *node)
 {
-	VectorAggState *state = (VectorAggState *) node;
-
-	if (state->tam_batch != NULL)
-	{
-		tam_batch_state_destroy(state->tam_batch);
-		state->tam_batch = NULL;
-	}
-
 	ExecEndNode(linitial(node->custom_ps));
 }
 
@@ -1275,16 +1264,12 @@ vector_agg_rescan(CustomScanState *node)
 
 	VectorAggState *state = (VectorAggState *) node;
 	state->input_ended = false;
-
-	if (state->tam_batch != NULL)
-	{
-		state->tam_batch->arrow_slot = NULL;
-	}
+	state->arrow_slot = NULL;
 
 	state->grouping->gp_reset(state->grouping);
 }
 
-void
+static void
 vector_agg_evaluate_postgres_quals(DecompressContext *dcontext, DecompressBatchState *batch_state,
 								   List *quals, struct expr_cache_hash *expr_cache)
 {
@@ -1533,15 +1518,33 @@ compressed_batch_init_vector_quals(DecompressContext *dcontext, List *quals, Tup
 			};
 }
 
+/*
+ * Initialize vector quals for the rows of an arrow slot or a compressed
+ * batch.
+ */
+static VectorSlotQualState
+vector_slot_init_vector_quals(DecompressContext *dcontext, List *quals, TupleTableSlot *slot)
+{
+	VectorSlotQualState state;
+
+	if (TTS_IS_ARROWTUPLE(slot))
+	{
+		vector_qual_state_init(&state.arrow, quals, slot);
+	}
+	else
+	{
+		state.batch = compressed_batch_init_vector_quals(dcontext, quals, slot);
+	}
+
+	return state;
+}
+
 static TupleTableSlot *
 vector_agg_exec(CustomScanState *node)
 {
 	VectorAggState *vector_agg_state = (VectorAggState *) node;
-	DecompressContext *dcontext =
-		vector_agg_state->tam_batch != NULL ?
-			&vector_agg_state->tam_batch->dcontext :
-			&((ColumnarScanState *) linitial(vector_agg_state->custom.custom_ps))
-				 ->decompress_context;
+
+	DecompressContext *dcontext = vector_agg_state->dcontext;
 
 	ExprContext *econtext = node->ss.ps.ps_ExprContext;
 	ResetExprContext(econtext);
@@ -1615,15 +1618,15 @@ vector_agg_exec(CustomScanState *node)
 			uint64 *filter_clause_result = NULL;
 			if (agg_def->filter_clauses != NIL)
 			{
-				CompressedBatchVectorQualState vqstate =
-					compressed_batch_init_vector_quals(dcontext, agg_def->filter_clauses, slot);
+				VectorSlotQualState vqstate =
+					vector_slot_init_vector_quals(dcontext, agg_def->filter_clauses, slot);
 				if (vector_qual_compute(&vqstate.vqstate) != AllRowsPass)
 				{
 					filter_clause_result = vqstate.vqstate.vector_qual_result;
 				}
 			}
 
-			DecompressBatchState *batch_state = (DecompressBatchState *) slot;
+			const VectorSlotBatch batch = vector_slot_batch(slot), *batch_state = &batch;
 			if (filter_clause_result != NULL)
 			{
 				const int num_validity_words = (batch_state->total_batch_rows + 63) / 64;
@@ -1722,24 +1725,195 @@ static struct CustomExecMethods exec_methods = {
 };
 
 /*
+ * Evaluate the Postgres quals that VectorAgg took over from a Hypercore TAM
+ * scan over the rows of an arrow slot, like
+ * vector_agg_evaluate_postgres_quals() does for a compressed batch. Returns
+ * false if no rows pass.
+ */
+static bool
+arrow_evaluate_postgres_quals(TupleTableSlot *slot, List *quals, struct expr_cache_hash *expr_cache)
+{
+	const uint16 total_batch_rows = arrow_slot_total_row_count(slot);
+	const int num_words = (total_batch_rows + 63) / 64;
+
+	uint64 *restrict combined_qual_result = NULL;
+
+	ListCell *lc;
+	foreach (lc, quals)
+	{
+		const CompressedColumnValues single_qual_result =
+			vector_slot_evaluate_expression(NULL,
+											slot,
+											combined_qual_result != NULL ?
+												combined_qual_result :
+												arrow_slot_get_qual_result(slot),
+											/* argument = */ lfirst(lc),
+											expr_cache);
+
+		/*
+		 * The result is a nullable bool. We are checking a qualifier, so both
+		 * false and null mean "doesn't pass".
+		 *
+		 * Typically we expect to get the standard DT_ArrowBits representation
+		 * of bools there, but we can also get a DT_Scalar. In this case, the
+		 * entire batch either passes or is filtered out.
+		 *
+		 * First, determine if the qual filtered something out.
+		 */
+		bool some_rows_are_filtered_out_by_this_qual = false;
+		if (single_qual_result.decompression_type == DT_ArrowBits)
+		{
+			some_rows_are_filtered_out_by_this_qual |=
+				(get_vector_qual_summary(single_qual_result.storage.buffers[0], total_batch_rows) !=
+				 AllRowsPass);
+			some_rows_are_filtered_out_by_this_qual |=
+				(get_vector_qual_summary(single_qual_result.storage.buffers[1], total_batch_rows) !=
+				 AllRowsPass);
+		}
+		else if (single_qual_result.decompression_type == DT_Scalar)
+		{
+			const bool isnull = single_qual_result.storage.scalar.isnull;
+			const bool value = DatumGetBool(single_qual_result.storage.scalar.value);
+			some_rows_are_filtered_out_by_this_qual |= isnull;
+			some_rows_are_filtered_out_by_this_qual |= !value;
+		}
+		else
+		{
+			Ensure(false,
+				   "unexpected decompression type %d for postgres qual result",
+				   single_qual_result.decompression_type);
+		}
+
+		if (!some_rows_are_filtered_out_by_this_qual)
+		{
+			continue;
+		}
+
+		/*
+		 * Some rows were filtered out by this qual, we might need to allocate
+		 * the qual result storage.
+		 */
+		const int bitmap_bytes = num_words * sizeof(*combined_qual_result);
+		if (combined_qual_result == NULL)
+		{
+			combined_qual_result =
+				MemoryContextAlloc(arrow_slot_per_segment_memory_context(slot), bitmap_bytes);
+			memset(combined_qual_result, 0xFF, bitmap_bytes);
+		}
+
+		/*
+		 * Integrate the results of this qual into the current results for the
+		 * batch using bool AND.
+		 */
+		if (single_qual_result.decompression_type == DT_ArrowBits)
+		{
+			arrow_validity_and(num_words,
+							   combined_qual_result,
+							   single_qual_result.storage.buffers[0]);
+			arrow_validity_and(num_words,
+							   combined_qual_result,
+							   single_qual_result.storage.buffers[1]);
+		}
+		else
+		{
+			/* The other option is scalar bool as we have checked above. */
+			Assert(single_qual_result.decompression_type == DT_Scalar);
+			const bool isnull = single_qual_result.storage.scalar.isnull;
+			const bool value = DatumGetBool(single_qual_result.storage.scalar.value);
+			if (isnull || !value)
+			{
+				memset(combined_qual_result, 0x0, bitmap_bytes);
+			}
+		}
+
+		/* Early exit when all rows are already filtered out. */
+		if (get_vector_qual_summary(combined_qual_result, total_batch_rows) == NoRowsPass)
+		{
+			break;
+		}
+	}
+
+	if (combined_qual_result == NULL)
+	{
+		return true;
+	}
+
+	arrow_slot_set_qual_result(slot, combined_qual_result);
+
+	return get_vector_qual_summary(combined_qual_result, total_batch_rows) != NoRowsPass;
+}
+
+/*
  * Get the next slot from a Hypercore TAM scan child. Implements
  * "get next slot" on top of ArrowScan (or any node producing
  * ArrowTupleTableSlots).
  */
 static TupleTableSlot *
-tam_get_next_slot(VectorAggState *vector_agg_state)
+arrow_get_next_slot(VectorAggState *vector_agg_state)
 {
-	/*
-	 * Reset the common subexpression cache before starting with the new
-	 * batch, since the cached results point into per-batch memory. This
-	 * mirrors compressed_batch_get_next_slot().
-	 */
-	reset_expr_cache(vector_agg_state->expr_cache);
+	PlanState *child_ps = linitial(vector_agg_state->custom.custom_ps);
+	TupleTableSlot *slot = vector_agg_state->arrow_slot;
 
-	return tam_batch_get_next_slot(vector_agg_state->tam_batch,
-								   vector_agg_state->pg_quals,
-								   vector_agg_state->expr_cache,
-								   &vector_agg_state->input_ended);
+	for (;;)
+	{
+		/*
+		 * The previous segment has been aggregated as a whole, so mark it as
+		 * consumed to read the next one.
+		 */
+		if (slot != NULL && !TTS_EMPTY(slot))
+		{
+			arrow_slot_mark_consumed(slot);
+		}
+
+		/* The cached results point into the memory of the previous segment */
+		reset_expr_cache(vector_agg_state->expr_cache);
+
+		slot = ExecProcNode(child_ps);
+
+		if (TupIsNull(slot))
+		{
+			vector_agg_state->arrow_slot = NULL;
+			vector_agg_state->input_ended = true;
+			return NULL;
+		}
+
+		/* The scan filters the rows, so the slot is at its first passing row */
+		Assert(TTS_IS_ARROWTUPLE(slot));
+		Assert(!arrow_slot_is_consumed(slot));
+		vector_agg_state->arrow_slot = slot;
+
+		const bool passes = vector_agg_state->pg_quals == NIL ||
+							arrow_evaluate_postgres_quals(slot,
+														  vector_agg_state->pg_quals,
+														  vector_agg_state->expr_cache);
+
+		/*
+		 * Update the EXPLAIN instrumentation of the scan for the rows of the
+		 * segment. The scan counted the slot as one returned row, and the
+		 * rows before it as filtered, but the segment is aggregated as a
+		 * whole: count all the rows that pass the filters as returned, and
+		 * the others as filtered.
+		 */
+		if (child_ps->instrument)
+		{
+			uint16 total_rows;
+			const uint64 *qual_result = vector_slot_get_qual_result(slot, &total_rows);
+			const int passed_rows = passes ? arrow_num_valid(qual_result, total_rows) : 0;
+
+			child_ps->instrument->tuplecount += passed_rows - 1;
+			InstrCountFiltered1(child_ps, total_rows - passed_rows - arrow_slot_arrow_offset(slot));
+
+			if (!passes)
+			{
+				InstrCountTuples2(child_ps, 1);
+			}
+		}
+
+		if (passes)
+		{
+			return slot;
+		}
+	}
 }
 
 Node *
@@ -1747,7 +1921,6 @@ vector_agg_state_create(CustomScan *cscan)
 {
 	VectorAggState *state = (VectorAggState *) newNode(sizeof(VectorAggState), T_CustomScanState);
 	Plan *childplan = (Plan *) linitial(cscan->custom_plans);
-
 	Assert(ts_is_columnar_scan_plan(childplan) || is_arrow_scan(childplan) ||
 		   is_arrow_index_scan(childplan));
 
@@ -1763,16 +1936,16 @@ vector_agg_state_create(CustomScan *cscan)
 	 * handle batch decompression and vectorized qual filtering itself, in its
 	 * own "get next slot" implementation.
 	 *
-	 * When the child is a Hypercore TAM scan (ArrowScan), the slot it
-	 * produces is an ArrowTupleTableSlot that already holds arrow arrays, so
-	 * the slot is consumed directly through the TAM batch adapter.
+	 * When the child is a Hypercore TAM scan, VectorAgg reads the arrow slots
+	 * that the scan returns, with the rows of a segment that pass the
+	 * vectorized filters of the scan.
 	 *
 	 * The vector qual init functions are needed to implement vectorized
 	 * aggregate function FILTER clauses for arrow tuple table slots and
 	 * compressed batches, respectively.
 	 */
 	state->get_next_slot = is_arrow_scan(childplan) || is_arrow_index_scan(childplan) ?
-							   tam_get_next_slot :
+							   arrow_get_next_slot :
 							   compressed_batch_get_next_slot;
 
 	return (Node *) state;

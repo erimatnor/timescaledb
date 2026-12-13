@@ -79,13 +79,17 @@ typedef struct VectorAggState
 	TupleTableSlot *(*get_next_slot)(struct VectorAggState *vector_agg_state);
 
 	/*
-	 * Adapter for consuming ArrowTupleTableSlots from a Hypercore TAM scan
-	 * (ArrowScan) child node. NULL when the child is a ColumnarScan.
+	 * The decompression context of a ColumnarScan child, which maps the
+	 * columns of its compressed batches. NULL when the child is a Hypercore
+	 * TAM scan, whose arrow slots are read by attribute number.
 	 */
-	struct TamBatchState *tam_batch;
+	DecompressContext *dcontext;
+
+	/*
+	 * The arrow slot that a Hypercore TAM scan child returned last, which
+	 * is consumed when reading the next one.
+	 */
+	TupleTableSlot *arrow_slot;
 } VectorAggState;
 
 extern Node *vector_agg_state_create(CustomScan *cscan);
-extern void vector_agg_evaluate_postgres_quals(DecompressContext *dcontext,
-											   DecompressBatchState *batch_state, List *quals,
-											   struct expr_cache_hash *expr_cache);

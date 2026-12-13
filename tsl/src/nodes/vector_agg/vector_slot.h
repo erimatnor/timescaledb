@@ -10,6 +10,7 @@
 #include <access/tupdesc.h>
 
 #include "hypercore/arrow_tts.h"
+#include "hypercore/vector_quals.h"
 #include <nodes/columnar_scan/compressed_batch.h>
 
 /*
@@ -38,138 +39,127 @@ vector_slot_get_qual_result(const TupleTableSlot *slot, uint16 *num_rows)
 }
 
 /*
- * Get the per-batch memory context for allocating batch-scoped results
- * (used by the columnar result machinery and qual evaluation). For arrow
- * slots, this is the slot's per-segment memory context.
+ * The rows of a slot as a batch: the number of rows, the memory context for
+ * results that live as long as the batch, and the result of the vectorized
+ * filters. The fields are named as in DecompressBatchState, so that code
+ * written for compressed batches reads arrow slots too.
  */
-static inline MemoryContext
-vector_slot_per_batch_mcxt(TupleTableSlot *slot)
+typedef struct VectorSlotBatch
+{
+	uint16 total_batch_rows;
+	MemoryContext per_batch_context;
+	const uint64 *vector_qual_result;
+} VectorSlotBatch;
+
+static inline VectorSlotBatch
+vector_slot_batch(const TupleTableSlot *slot)
 {
 	if (TTS_IS_ARROWTUPLE(slot))
 	{
-		return arrow_slot_per_segment_memory_context(slot);
+		return (VectorSlotBatch){
+			.total_batch_rows = arrow_slot_total_row_count(slot),
+			.per_batch_context = arrow_slot_per_segment_memory_context((TupleTableSlot *) slot),
+			.vector_qual_result = arrow_slot_get_qual_result(slot),
+		};
 	}
 
 	const DecompressBatchState *batch_state = (const DecompressBatchState *) slot;
-	return batch_state->per_batch_context;
+	return (VectorSlotBatch){
+		.total_batch_rows = batch_state->total_batch_rows,
+		.per_batch_context = batch_state->per_batch_context,
+		.vector_qual_result = batch_state->vector_qual_result,
+	};
 }
 
 /*
- * Get the number of rows in the batch.
- */
-static inline uint16
-vector_slot_total_row_count(const TupleTableSlot *slot)
-{
-	if (TTS_IS_ARROWTUPLE(slot))
-	{
-		return arrow_slot_total_row_count(slot);
-	}
-
-	const DecompressBatchState *batch_state = (const DecompressBatchState *) slot;
-	return batch_state->total_batch_rows;
-}
-
-/*
- * Set the qual result bitmap on the slot.
- */
-static inline void
-vector_slot_set_qual_result(TupleTableSlot *slot, const uint64 *qual_result)
-{
-	if (TTS_IS_ARROWTUPLE(slot))
-	{
-		arrow_slot_set_qual_result(slot, qual_result);
-		return;
-	}
-
-	DecompressBatchState *batch_state = (DecompressBatchState *) slot;
-	batch_state->vector_qual_result = qual_result;
-}
-
-/*
- * Get the slot to use for expression evaluation (the batch's embedded slot
- * for a DecompressBatchState, or the slot itself for an arrow slot).
- */
-static inline TupleTableSlot *
-vector_slot_expr_slot(TupleTableSlot *slot)
-{
-	if (TTS_IS_ARROWTUPLE(slot))
-	{
-		return slot;
-	}
-
-	DecompressBatchState *batch_state = (DecompressBatchState *) slot;
-	return &batch_state->decompressed_scan_slot_data.base;
-}
-
-/*
- * Return the arrow array or the datum (in case of a single scalar value) for
- * a given attribute as a CompressedColumnValues struct. For arrow slots, the
- * value is filled into the slot's embedded ccvalues struct on demand.
+ * Return the arrow array or the datum (in case of a single scalar value) of
+ * a column of an arrow slot as a CompressedColumnValues struct, without
+ * copying the array.
+ *
+ * A column without an arrow array has a single value for the slot: a
+ * segmentby column, a row of the rowstore, or a column whose values in the
+ * segment are all NULL.
  */
 static inline const CompressedColumnValues *
-vector_slot_get_compressed_column_values(TupleTableSlot *slot, const AttrNumber attnum)
+vector_slot_get_arrow_column_values(TupleTableSlot *slot, const Var *var)
 {
-	const uint16 offset = AttrNumberGetAttrOffset(attnum);
+	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
+	const uint16 offset = AttrNumberGetAttrOffset(var->varattno);
+	const Form_pg_attribute attr = TupleDescAttr(slot->tts_tupleDescriptor, offset);
+	const ArrowArray *arrow = arrow_slot_get_array(slot, var->varattno);
 
-	if (TTS_IS_ARROWTUPLE(slot))
+	Assert(TTS_IS_ARROWTUPLE(slot));
+
+	/* One struct per column, so that several columns can be read at once */
+	if (aslot->ccvalues == NULL)
 	{
-		ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
-		const ArrowArray *arrow = arrow_slot_get_array(slot, attnum);
-
-		/* Allocate the per-column ccvalues array lazily on first use. */
-		if (aslot->ccvalues == NULL)
-		{
-			aslot->ccvalues = MemoryContextAllocZero(slot->tts_mcxt,
-													 sizeof(CompressedColumnValues) *
-														 slot->tts_tupleDescriptor->natts);
-		}
-
-		CompressedColumnValues *values = &aslot->ccvalues[offset];
-		int16 attlen = TupleDescAttr(slot->tts_tupleDescriptor, offset)->attlen;
-
-		MemSet(values, 0, sizeof(CompressedColumnValues));
-
-		if (arrow == NULL)
-		{
-			bool isnull;
-			Datum value = slot_getattr(slot, attnum, &isnull);
-
-			values->decompression_type = DT_Scalar;
-			values->storage.scalar.isnull = isnull;
-			values->storage.scalar.value = value;
-		}
-		else if (attlen > 0)
-		{
-			Assert(arrow->dictionary == NULL);
-			values->decompression_type = attlen;
-			values->arrow = (ArrowArray *) arrow;
-			values->storage.buffers[0] = arrow->buffers[0];
-			values->storage.buffers[1] = arrow->buffers[1];
-		}
-		else if (arrow->dictionary)
-		{
-			values->decompression_type = DT_ArrowTextDict;
-			values->storage.buffers[0] = arrow->buffers[0];
-			values->storage.buffers[1] = arrow->dictionary->buffers[1];
-			values->storage.buffers[2] = arrow->dictionary->buffers[2];
-			values->storage.buffers[3] = arrow->buffers[1];
-		}
-		else
-		{
-			values->decompression_type = DT_ArrowText;
-			values->storage.buffers[0] = arrow->buffers[0];
-			values->storage.buffers[1] = arrow->buffers[1];
-			values->storage.buffers[2] = arrow->buffers[2];
-			values->storage.buffers[3] = NULL;
-		}
-
-		return values;
+		aslot->ccvalues = MemoryContextAllocZero(slot->tts_mcxt,
+												 sizeof(CompressedColumnValues) *
+													 slot->tts_tupleDescriptor->natts);
 	}
 
-	const DecompressBatchState *batch_state = (const DecompressBatchState *) slot;
-	const CompressedColumnValues *values = &batch_state->compressed_columns[offset];
+	CompressedColumnValues *values = &aslot->ccvalues[offset];
+
+	MemSet(values, 0, sizeof(CompressedColumnValues));
+
+	if (arrow == NULL)
+	{
+		bool isnull;
+		Datum value = slot_getattr(slot, var->varattno, &isnull);
+
+		values->decompression_type = DT_Scalar;
+		values->storage.scalar.isnull = isnull;
+		values->storage.scalar.value = value;
+	}
+	else if (arrow->dictionary != NULL)
+	{
+		/* Dictionary-compressed (text) column */
+		values->decompression_type = DT_ArrowTextDict;
+		values->storage.buffers[0] = arrow->buffers[0];				/* validity */
+		values->storage.buffers[1] = arrow->dictionary->buffers[1]; /* dict offsets */
+		values->storage.buffers[2] = arrow->dictionary->buffers[2]; /* dict bodies */
+		values->storage.buffers[3] = arrow->buffers[1];				/* indices */
+		values->arrow = (ArrowArray *) arrow;
+	}
+	else if (attr->attlen < 0)
+	{
+		/* Variable-length (text) column */
+		values->decompression_type = DT_ArrowText;
+		values->storage.buffers[0] = arrow->buffers[0]; /* validity */
+		values->storage.buffers[1] = arrow->buffers[1]; /* offsets */
+		values->storage.buffers[2] = arrow->buffers[2]; /* bodies */
+		values->arrow = (ArrowArray *) arrow;
+	}
+	else if (attr->attbyval && attr->attlen == 1)
+	{
+		/* Boolean column stored as a bitmap */
+		values->decompression_type = DT_ArrowBits;
+		values->storage.buffers[0] = arrow->buffers[0]; /* validity */
+		values->storage.buffers[1] = arrow->buffers[1]; /* bits */
+		values->arrow = (ArrowArray *) arrow;
+	}
+	else
+	{
+		/* Fixed-size by-value column, type is the size in bytes */
+		values->decompression_type = attr->attlen;
+		values->storage.buffers[0] = arrow->buffers[0]; /* validity */
+		values->storage.buffers[1] = arrow->buffers[1]; /* values */
+		values->arrow = (ArrowArray *) arrow;
+	}
+
 	return values;
 }
+
+/*
+ * State for computing vectorized quals over the rows of either kind of
+ * slot. The VectorQualState is first in all of them.
+ */
+typedef union VectorSlotQualState
+{
+	VectorQualState vqstate;
+	CompressedBatchVectorQualState batch;
+	ArrowVectorQualState arrow;
+} VectorSlotQualState;
 
 struct expr_cache_hash;
 

@@ -162,7 +162,7 @@ compute_single_aggregate(GroupingPolicyBatch *policy, DecompressContext *dcontex
 	/*
 	 * Compute the combined validity bitmap that includes the argument validity.
 	 */
-	DecompressBatchState *batch_state = (DecompressBatchState *) vector_slot;
+	const VectorSlotBatch batch = vector_slot_batch(vector_slot), *batch_state = &batch;
 	const size_t num_words = (batch_state->total_batch_rows + 63) / 64;
 	const uint64 *combined_validity = arrow_combine_validity(num_words,
 															 policy->tmp_filter,

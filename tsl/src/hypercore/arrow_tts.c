@@ -364,6 +364,7 @@ tts_arrow_store_tuple(TupleTableSlot *slot, TupleTableSlot *child_slot, uint16 t
 	else
 	{
 		bool isnull;
+		bool same_segment = false;
 
 		/* The slot could already hold the decompressed data for the index we
 		 * are storing, so only clear the decompressed data if this is truly a
@@ -389,13 +390,29 @@ tts_arrow_store_tuple(TupleTableSlot *slot, TupleTableSlot *child_slot, uint16 t
 				{
 					clear_arrow_parent(slot);
 				}
+				else
+				{
+					same_segment = true;
+				}
 			}
+		}
+
+		/*
+		 * The filter result belongs to the segment, so a new segment starts
+		 * without one, also when no vectorized filters set it.
+		 */
+		if (!same_segment)
+		{
+			aslot->arrow_qual_result = NULL;
 		}
 
 		hypercore_tid_encode(&slot->tts_tid, &child_slot->tts_tid, tuple_index);
 
 		/* Stored a compressed tuple so clear the non-compressed slot */
-		ExecClearTuple(aslot->noncompressed_slot);
+		if (!TTS_EMPTY(aslot->noncompressed_slot))
+		{
+			ExecClearTuple(aslot->noncompressed_slot);
+		}
 
 		/* Set total row count */
 		Datum d = slot_getattr(child_slot, aslot->count_attnum, &isnull);
@@ -416,8 +433,11 @@ tts_arrow_store_tuple(TupleTableSlot *slot, TupleTableSlot *child_slot, uint16 t
 	aslot->tuple_index = tuple_index;
 	arrow_slot_release_cache_entry(aslot);
 	/* Clear valid attributes */
-	memset(aslot->valid_attrs, 0, sizeof(bool) * slot->tts_tupleDescriptor->natts);
-	aslot->valid_attrs_set = false;
+	if (aslot->valid_attrs_set)
+	{
+		memset(aslot->valid_attrs, 0, sizeof(bool) * slot->tts_tupleDescriptor->natts);
+		aslot->valid_attrs_set = false;
+	}
 	if (aslot->per_segment_mcxt != NULL)
 	{
 		MemoryContextReset(aslot->per_segment_mcxt);
