@@ -129,6 +129,39 @@ typedef struct HyperstripeMeta
 	BlockNumber stripe_pages; /* Stripe and directory pages */
 } HyperstripeMeta;
 
+/*
+ * Compression settings of the relation, kept in the metapage after
+ * HyperstripeMeta so that the relation needs no catalog entries. Columns are
+ * identified by attribute number, which survives renames.
+ *
+ * Followed by int16 segmentby[nsegmentby], int16 orderby[norderby] and
+ * uint8 orderby_flags[norderby].
+ */
+#define HS_SETTINGS_VERSION 1
+#define HS_ORDERBY_DESC 0x01
+#define HS_ORDERBY_NULLSFIRST 0x02
+
+typedef struct HyperstripeSettingsHeader
+{
+	uint16 version; /* 0 if the relation has no settings */
+	uint16 nsegmentby;
+	uint16 norderby;
+	uint16 pad;
+} HyperstripeSettingsHeader;
+
+#define HS_SETTINGS_OFFSET MAXALIGN(sizeof(HyperstripeMeta))
+
+/* Settings in memory */
+typedef struct HyperstripeSettings
+{
+	int nsegmentby;
+	int norderby;
+	AttrNumber *segmentby;
+	AttrNumber *orderby;
+	bool *orderby_desc;
+	bool *orderby_nullsfirst;
+} HyperstripeSettings;
+
 /* Totals of the stripes of a relation */
 typedef struct HyperstripeTotals
 {
@@ -263,6 +296,8 @@ extern bool hs_relation_has_metapage(Relation rel);
 extern void hs_ensure_metapage(Relation rel);
 extern HyperstripeDirectory *hs_directory_read(Relation rel, MemoryContext mcxt);
 extern void hs_read_totals(Relation rel, HyperstripeTotals *totals);
+extern bool hs_read_settings(Relation rel, HyperstripeSettings *settings);
+extern void hs_write_settings(Relation rel, const HyperstripeSettings *settings);
 extern const HyperstripeDirEntry *hs_directory_find(const HyperstripeDirectory *dir, uint64 rowid);
 extern HyperstripeFooter *hs_footer_read(Relation rel, const HyperstripeDirEntry *entry,
 										 MemoryContext mcxt);

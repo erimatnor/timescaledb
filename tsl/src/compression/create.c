@@ -1273,42 +1273,6 @@ create_compress_chunk(Chunk *src_chunk, Oid table_id, bool skip_segmentby_defaul
 }
 
 /*
- * Compression settings of a chunk that keeps its compressed data in its own
- * relation instead of a compressed chunk. The settings are materialized for
- * the chunk the first time, with no compressed relation, so that they stay
- * the same when the hypertable's settings change.
- */
-CompressionSettings *
-compression_settings_get_or_create_for_chunk(const Chunk *chunk)
-{
-	CompressionSettings *settings = ts_compression_settings_get(chunk->fd.relid);
-
-	if (settings != NULL)
-	{
-		return settings;
-	}
-
-	settings = ts_compression_settings_get(chunk->hypertable_relid);
-
-	if (settings == NULL)
-	{
-		settings = ts_compression_settings_create(chunk->hypertable_relid,
-												  InvalidOid,
-												  NULL,
-												  NULL,
-												  NULL,
-												  NULL,
-												  NULL);
-	}
-
-	Hypertable *ht = ts_hypertable_get_by_id(chunk->fd.hypertable_id);
-
-	compression_settings_set_defaults(ht, settings, ts_alter_table_with_clause_parse(NIL), false);
-
-	return ts_compression_settings_materialize(settings, chunk->fd.relid, InvalidOid);
-}
-
-/*
  * Tuple descriptor of the compressed schema of a relation: the columns that
  * a compressed chunk of the relation would have.
  */

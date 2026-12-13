@@ -34,6 +34,9 @@
 #include <access/xact.h>
 #include <catalog/index.h>
 #include <catalog/pg_am.h>
+#include <catalog/pg_class.h>
+#include <catalog/pg_statistic.h>
+#include <catalog/pg_type.h>
 #include <commands/vacuum.h>
 #include <executor/executor.h>
 #include <executor/tuptable.h>
@@ -46,10 +49,12 @@
 #include <storage/procarray.h>
 #include <storage/read_stream.h>
 #include <utils/builtins.h>
+#include <utils/inval.h>
 #include <utils/lsyscache.h>
 #include <utils/memutils.h>
 #include <utils/rel.h>
 #include <utils/snapmgr.h>
+#include <utils/syscache.h>
 #include <utils/tuplesort.h>
 #include <utils/typcache.h>
 
@@ -62,6 +67,7 @@
 #include "debug_assert.h"
 #include "hypercore_handler.h"
 #include "hyperstripe.h"
+#include "ts_catalog/array_utils.h"
 #include "ts_catalog/compression_settings.h"
 
 #if PG18_GE
@@ -109,33 +115,317 @@ hs_ensure_metapage_cached(Relation rel)
 }
 
 /*
- * Build the HypercoreInfo of a hyperstripe relation from its compression
- * settings and compressed schema.
+ * Make compression settings for the compressor and the HypercoreInfo from
+ * the settings of a hyperstripe relation. They live only in memory: the
+ * relation has no catalog entries.
+ */
+static CompressionSettings *
+hs_make_compression_settings(Relation rel, const HyperstripeSettings *hs)
+{
+	const TupleDesc tupdesc = RelationGetDescr(rel);
+	CompressionSettings *settings = palloc0(sizeof(CompressionSettings));
+
+	settings->fd.relid = RelationGetRelid(rel);
+	settings->fd.compress_relid = InvalidOid;
+
+	for (int i = 0; i < hs->nsegmentby; i++)
+	{
+		const Form_pg_attribute attr =
+			TupleDescAttr(tupdesc, AttrNumberGetAttrOffset(hs->segmentby[i]));
+
+		settings->fd.segmentby =
+			ts_array_add_element_text(settings->fd.segmentby, pstrdup(NameStr(attr->attname)));
+	}
+
+	for (int i = 0; i < hs->norderby; i++)
+	{
+		const Form_pg_attribute attr =
+			TupleDescAttr(tupdesc, AttrNumberGetAttrOffset(hs->orderby[i]));
+
+		settings->fd.orderby =
+			ts_array_add_element_text(settings->fd.orderby, pstrdup(NameStr(attr->attname)));
+		settings->fd.orderby_desc =
+			ts_array_add_element_bool(settings->fd.orderby_desc, hs->orderby_desc[i]);
+		settings->fd.orderby_nullsfirst =
+			ts_array_add_element_bool(settings->fd.orderby_nullsfirst, hs->orderby_nullsfirst[i]);
+	}
+
+	/* Min and max of the orderby columns */
+	settings->fd.index = ts_add_orderby_sparse_index(settings);
+
+	return settings;
+}
+
+/*
+ * Build the HypercoreInfo of a hyperstripe relation from the settings in its
+ * metapage. A relation without settings, which has no stripes, compresses no
+ * columns.
  */
 HypercoreInfo *
 hyperstripe_build_info(Relation rel)
 {
+	HyperstripeSettings hs;
 	CompressionSettings *settings;
 	HypercoreInfo *hcinfo;
 	TupleDesc cdesc;
 
-	PushActiveSnapshot(GetTransactionSnapshot());
-	settings = ts_compression_settings_get(RelationGetRelid(rel));
-
-	if (settings == NULL)
-	{
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("relation \"%s\" has no compression settings",
-						RelationGetRelationName(rel))));
-	}
-
+	hs_read_settings(rel, &hs);
+	settings = hs_make_compression_settings(rel, &hs);
 	cdesc = compression_build_compressed_desc(settings, RelationGetRelid(rel));
 	hcinfo = hypercore_info_build(rel, settings, cdesc);
 	hcinfo->hs_has_metapage = hs_relation_has_metapage(rel);
-	PopActiveSnapshot();
 
 	return hcinfo;
+}
+
+/* ------------------------------------------------------------------------
+ * Inferring settings
+ * ------------------------------------------------------------------------
+ */
+
+/* Segments are full only if each segmentby value has this many rows */
+#define HS_MIN_ROWS_PER_SEGMENTBY_VALUE 1000.0
+
+typedef struct HyperstripeColumnStats
+{
+	bool valid;
+	double ndistinct;	/* Estimated number of distinct values */
+	double correlation; /* Of the values with the physical order, 0 if unknown */
+} HyperstripeColumnStats;
+
+static bool
+hs_get_column_stats(Oid relid, AttrNumber attnum, double reltuples, HyperstripeColumnStats *stats)
+{
+	HeapTuple tuple = SearchSysCache3(STATRELATTINH,
+									  ObjectIdGetDatum(relid),
+									  Int16GetDatum(attnum),
+									  BoolGetDatum(false));
+	AttStatsSlot sslot;
+
+	memset(stats, 0, sizeof(HyperstripeColumnStats));
+
+	if (!HeapTupleIsValid(tuple))
+	{
+		return false;
+	}
+
+	const Form_pg_statistic form = (Form_pg_statistic) GETSTRUCT(tuple);
+
+	stats->valid = true;
+	stats->ndistinct = form->stadistinct >= 0 ? form->stadistinct : -form->stadistinct * reltuples;
+
+	if (get_attstatsslot(&sslot,
+						 tuple,
+						 STATISTIC_KIND_CORRELATION,
+						 InvalidOid,
+						 ATTSTATSSLOT_NUMBERS))
+	{
+		if (sslot.nnumbers > 0)
+		{
+			stats->correlation = sslot.numbers[0];
+		}
+
+		free_attstatsslot(&sslot);
+	}
+
+	ReleaseSysCache(tuple);
+	return true;
+}
+
+static bool
+hs_is_time_type(Oid typid)
+{
+	return typid == TIMESTAMPTZOID || typid == TIMESTAMPOID || typid == DATEOID;
+}
+
+static bool
+hs_is_integer_type(Oid typid)
+{
+	return typid == INT2OID || typid == INT4OID || typid == INT8OID;
+}
+
+/*
+ * Types that make good segmentby columns: discrete values that compare
+ * cheaply. Floats and times rarely repeat.
+ */
+static bool
+hs_is_segmentby_type(Oid typid)
+{
+	switch (typid)
+	{
+		case INT2OID:
+		case INT4OID:
+		case INT8OID:
+		case TEXTOID:
+		case VARCHAROID:
+		case BPCHAROID:
+		case NAMEOID:
+		case CHAROID:
+		case UUIDOID:
+		case BOOLOID:
+		case OIDOID:
+			return true;
+		default:
+			return type_is_enum(typid);
+	}
+}
+
+/*
+ * Make sure the relation has statistics, by analyzing it if not.
+ */
+static void
+hs_ensure_stats(Relation rel)
+{
+	const TupleDesc tupdesc = RelationGetDescr(rel);
+	bool has_stats = true;
+
+	for (int i = 0; i < tupdesc->natts && has_stats; i++)
+	{
+		const Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
+		HyperstripeColumnStats stats;
+
+		if (!attr->attisdropped)
+		{
+			has_stats = hs_get_column_stats(RelationGetRelid(rel), attr->attnum, 0, &stats);
+		}
+	}
+
+	if (!has_stats)
+	{
+		VacuumParams params = { 0 };
+
+		params.options = VACOPT_ANALYZE;
+		params.freeze_min_age = -1;
+		params.freeze_table_age = -1;
+		params.multixact_freeze_min_age = -1;
+		params.multixact_freeze_table_age = -1;
+#if PG19_GE
+		params.log_vacuum_min_duration = -1;
+		params.log_analyze_min_duration = -1;
+		analyze_rel(RelationGetRelid(rel), NULL, &params, NIL, true, NULL);
+#else
+		params.log_min_duration = -1;
+		analyze_rel(RelationGetRelid(rel), NULL, &params, NIL, true, NULL);
+#endif
+		CommandCounterIncrement();
+	}
+}
+
+static double
+hs_get_reltuples(Oid relid)
+{
+	HeapTuple tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	double reltuples;
+
+	if (!HeapTupleIsValid(tuple))
+	{
+		elog(ERROR, "cache lookup failed for relation %u", relid);
+	}
+
+	reltuples = ((Form_pg_class) GETSTRUCT(tuple))->reltuples;
+	ReleaseSysCache(tuple);
+
+	return Max(reltuples, 0);
+}
+
+/*
+ * Infer the settings of a relation from its statistics, analyzing it first
+ * if it has none.
+ *
+ * The orderby column is a time column, the one that follows the physical
+ * order of the rows best, or else an integer column that follows it
+ * closely, like a sequence. It is ordered descending, since queries usually
+ * want the latest rows first.
+ *
+ * The segmentby column is the column with the most distinct values that
+ * still has enough rows per value to fill segments.
+ */
+static void
+hs_infer_settings(Relation rel, HyperstripeSettings *hs)
+{
+	const Oid relid = RelationGetRelid(rel);
+	const TupleDesc tupdesc = RelationGetDescr(rel);
+	AttrNumber orderby = InvalidAttrNumber;
+	AttrNumber segmentby = InvalidAttrNumber;
+	double best_correlation = -1;
+	double best_ndistinct = 0;
+	bool orderby_is_time = false;
+	double reltuples;
+
+	hs_ensure_stats(rel);
+	reltuples = hs_get_reltuples(relid);
+
+	for (int i = 0; i < tupdesc->natts; i++)
+	{
+		const Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
+		const bool is_time = hs_is_time_type(attr->atttypid);
+		HyperstripeColumnStats stats;
+		double correlation;
+
+		if (attr->attisdropped || !(is_time || hs_is_integer_type(attr->atttypid)))
+		{
+			continue;
+		}
+
+		hs_get_column_stats(relid, attr->attnum, reltuples, &stats);
+		correlation = fabs(stats.correlation);
+
+		/* An integer column only qualifies if it is ordered like a sequence */
+		if (!is_time && (orderby_is_time || correlation < 0.9))
+		{
+			continue;
+		}
+
+		if ((is_time && !orderby_is_time) || correlation > best_correlation)
+		{
+			orderby = attr->attnum;
+			orderby_is_time = is_time;
+			best_correlation = correlation;
+		}
+	}
+
+	if (reltuples >= 2 * HS_MIN_ROWS_PER_SEGMENTBY_VALUE)
+	{
+		for (int i = 0; i < tupdesc->natts; i++)
+		{
+			const Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
+			HyperstripeColumnStats stats;
+
+			if (attr->attisdropped || attr->attnum == orderby ||
+				!hs_is_segmentby_type(attr->atttypid) ||
+				!hs_get_column_stats(relid, attr->attnum, reltuples, &stats))
+			{
+				continue;
+			}
+
+			if (stats.ndistinct >= 2 &&
+				reltuples / stats.ndistinct >= HS_MIN_ROWS_PER_SEGMENTBY_VALUE &&
+				stats.ndistinct > best_ndistinct)
+			{
+				segmentby = attr->attnum;
+				best_ndistinct = stats.ndistinct;
+			}
+		}
+	}
+
+	memset(hs, 0, sizeof(HyperstripeSettings));
+	hs->segmentby = palloc(sizeof(AttrNumber));
+	hs->orderby = palloc(sizeof(AttrNumber));
+	hs->orderby_desc = palloc(sizeof(bool));
+	hs->orderby_nullsfirst = palloc(sizeof(bool));
+
+	if (AttributeNumberIsValid(segmentby))
+	{
+		hs->segmentby[hs->nsegmentby++] = segmentby;
+	}
+
+	if (AttributeNumberIsValid(orderby))
+	{
+		hs->orderby[0] = orderby;
+		hs->orderby_desc[0] = true;
+		hs->orderby_nullsfirst[0] = true;
+		hs->norderby = 1;
+	}
 }
 
 /*
@@ -1130,6 +1420,7 @@ hyperstripe_index_delete_tuples(Relation rel, TM_IndexDeleteOp *delstate)
 typedef struct HyperstripeConversion
 {
 	Oid relid;
+	HyperstripeSettings hs_settings;
 	CompressionSettings *settings;
 	TupleDesc cdesc;
 	HyperstripeAttr *attrs;
@@ -1350,6 +1641,7 @@ hs_conversion_finish(Relation rel)
 	HyperstripeWriter *hswriter;
 
 	tuplesort_performsort(conv->tuplesort);
+	hs_write_settings(rel, &conv->hs_settings);
 	hswriter = hs_writer_begin(rel, conv->cdesc, conv->attrs);
 	writer.insert_func = hs_conversion_insert;
 	writer.insert_arg = hswriter;
@@ -1357,6 +1649,9 @@ hs_conversion_finish(Relation rel)
 	row_compressor_append_sorted_rows(&compressor, conv->tuplesort, rel, &writer);
 	row_compressor_close(&compressor);
 	hs_writer_finish(hswriter);
+
+	/* The HypercoreInfo is built from the settings in the metapage */
+	CacheInvalidateRelcache(rel);
 
 	/* Deleting the memory context ends the tuplesort and the conversion */
 	MemoryContextDelete(conv->mcxt);
@@ -1389,15 +1684,13 @@ hs_conversion_begin(Oid relid)
 	MemoryContext mcxt;
 	MemoryContext oldmcxt;
 
-	if (chunk == NULL)
+	/* A partitioned table only gets the access method of new partitions */
+	if (get_rel_relkind(relid) != RELKIND_RELATION)
 	{
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("hyperstripe access method not supported on \"%s\"", get_rel_name(relid)),
-				 errdetail("The hyperstripe access method is only supported on chunks.")));
+		return;
 	}
 
-	if (ts_chunk_is_compressed(chunk))
+	if (chunk != NULL && ts_chunk_is_compressed(chunk))
 	{
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -1415,7 +1708,9 @@ hs_conversion_begin(Oid relid)
 	 * tuplesort before its memory is freed on error.
 	 */
 	oldmcxt = MemoryContextSwitchTo(PortalContext);
-	CompressionSettings *settings = compression_settings_get_or_create_for_chunk(chunk);
+	HyperstripeSettings hs_settings;
+	hs_infer_settings(rel, &hs_settings);
+	CompressionSettings *settings = hs_make_compression_settings(rel, &hs_settings);
 	TupleDesc cdesc = compression_build_compressed_desc(settings, relid);
 	HyperstripeAttr *attrs = hs_build_attrs(rel, settings, cdesc);
 	Tuplesortstate *tuplesort = compression_create_tuplesort_state(settings, rel, false);
@@ -1424,6 +1719,7 @@ hs_conversion_begin(Oid relid)
 	conv = MemoryContextAllocZero(mcxt, sizeof(HyperstripeConversion));
 	conv->mcxt = mcxt;
 	conv->relid = relid;
+	conv->hs_settings = hs_settings;
 	conv->settings = settings;
 	conv->cdesc = cdesc;
 	conv->attrs = attrs;
@@ -1450,11 +1746,7 @@ hyperstripe_alter_access_method_begin(Oid relid, bool to_other_am)
 void
 hyperstripe_alter_access_method_finish(Oid relid, bool to_other_am)
 {
-	if (to_other_am)
-	{
-		/* The settings were materialized for the hyperstripe relation */
-		ts_compression_settings_delete(relid);
-	}
+	/* The settings are in the relation's pages, so there is nothing to do */
 }
 
 /* ------------------------------------------------------------------------

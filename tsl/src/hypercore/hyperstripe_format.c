@@ -228,6 +228,133 @@ hs_read_metapage(Relation rel, int lockmode)
 	return buf;
 }
 
+static inline Size
+hs_settings_size(int nsegmentby, int norderby)
+{
+	return sizeof(HyperstripeSettingsHeader) + sizeof(int16) * (nsegmentby + norderby) +
+		   sizeof(uint8) * norderby;
+}
+
+/*
+ * Read the compression settings of the relation. Returns false if the
+ * relation has none, like a relation that was created with the access
+ * method and has no stripes.
+ */
+bool
+hs_read_settings(Relation rel, HyperstripeSettings *settings)
+{
+	Buffer buf;
+	const HyperstripeSettingsHeader *hdr;
+	const int16 *attnums;
+	const uint8 *flags;
+	bool found = false;
+
+	memset(settings, 0, sizeof(HyperstripeSettings));
+
+	if (!hs_relation_has_metapage(rel))
+	{
+		return false;
+	}
+
+	buf = hs_read_metapage(rel, BUFFER_LOCK_SHARE);
+	hdr = (const HyperstripeSettingsHeader *) (hs_page_payload(BufferGetPage(buf)) +
+											   HS_SETTINGS_OFFSET);
+
+	if (hdr->version == HS_SETTINGS_VERSION)
+	{
+		attnums = (const int16 *) (hdr + 1);
+		flags = (const uint8 *) (attnums + hdr->nsegmentby + hdr->norderby);
+		settings->nsegmentby = hdr->nsegmentby;
+		settings->norderby = hdr->norderby;
+		settings->segmentby = palloc(sizeof(AttrNumber) * Max(hdr->nsegmentby, 1));
+		settings->orderby = palloc(sizeof(AttrNumber) * Max(hdr->norderby, 1));
+		settings->orderby_desc = palloc(sizeof(bool) * Max(hdr->norderby, 1));
+		settings->orderby_nullsfirst = palloc(sizeof(bool) * Max(hdr->norderby, 1));
+
+		for (int i = 0; i < hdr->nsegmentby; i++)
+		{
+			settings->segmentby[i] = attnums[i];
+		}
+
+		for (int i = 0; i < hdr->norderby; i++)
+		{
+			settings->orderby[i] = attnums[hdr->nsegmentby + i];
+			settings->orderby_desc[i] = (flags[i] & HS_ORDERBY_DESC) != 0;
+			settings->orderby_nullsfirst[i] = (flags[i] & HS_ORDERBY_NULLSFIRST) != 0;
+		}
+
+		found = true;
+	}
+	else if (hdr->version != 0)
+	{
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("unsupported hyperstripe settings version %u in relation \"%s\"",
+						hdr->version,
+						RelationGetRelationName(rel))));
+	}
+
+	UnlockReleaseBuffer(buf);
+
+	return found;
+}
+
+/*
+ * Store the settings in the metapage. Only uses its arguments, so that it
+ * can serve as the redo of the change.
+ */
+static void
+hs_meta_apply_settings(Page page, const HyperstripeSettings *settings)
+{
+	HyperstripeSettingsHeader *hdr =
+		(HyperstripeSettingsHeader *) (hs_page_payload(page) + HS_SETTINGS_OFFSET);
+	int16 *attnums = (int16 *) (hdr + 1);
+	uint8 *flags = (uint8 *) (attnums + settings->nsegmentby + settings->norderby);
+
+	hdr->version = HS_SETTINGS_VERSION;
+	hdr->nsegmentby = settings->nsegmentby;
+	hdr->norderby = settings->norderby;
+	hdr->pad = 0;
+
+	for (int i = 0; i < settings->nsegmentby; i++)
+	{
+		attnums[i] = settings->segmentby[i];
+	}
+
+	for (int i = 0; i < settings->norderby; i++)
+	{
+		attnums[settings->nsegmentby + i] = settings->orderby[i];
+		flags[i] = (settings->orderby_desc[i] ? HS_ORDERBY_DESC : 0) |
+				   (settings->orderby_nullsfirst[i] ? HS_ORDERBY_NULLSFIRST : 0);
+	}
+
+	hs_page_trailer(page)->used =
+		HS_SETTINGS_OFFSET + hs_settings_size(settings->nsegmentby, settings->norderby);
+}
+
+void
+hs_write_settings(Relation rel, const HyperstripeSettings *settings)
+{
+	const Size size = hs_settings_size(settings->nsegmentby, settings->norderby);
+	GenericXLogState *state;
+	Buffer buf;
+
+	if (HS_SETTINGS_OFFSET + size > HS_PAYLOAD_SIZE)
+	{
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("too many segmentby and orderby columns for relation \"%s\"",
+						RelationGetRelationName(rel))));
+	}
+
+	hs_ensure_metapage(rel);
+	buf = hs_read_metapage(rel, BUFFER_LOCK_EXCLUSIVE);
+	state = GenericXLogStart(rel);
+	hs_meta_apply_settings(GenericXLogRegisterBuffer(state, buf, 0), settings);
+	GenericXLogFinish(state);
+	UnlockReleaseBuffer(buf);
+}
+
 /*
  * Read the totals of the relation's stripes from the metapage.
  */

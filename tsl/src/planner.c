@@ -135,6 +135,21 @@ void
 tsl_set_rel_pathlist_query(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeTblEntry *rte,
 						   Hypertable *ht)
 {
+	/*
+	 * A hyperstripe relation keeps its settings in its own pages, so it can
+	 * be any table: a chunk, a partition or a plain table.
+	 */
+	if (rte->rtekind == RTE_RELATION && rte->relkind == RELKIND_RELATION &&
+		ts_is_hyperstripe_am(ts_get_rel_am(rte->relid)))
+	{
+		if (ts_guc_debug_enable_columnarscan)
+		{
+			arrow_scan_set_rel_pathlist(root, rel, ht);
+		}
+
+		return;
+	}
+
 	/* Only interested in queries on relations that are part of hypertables
 	 * with compression enabled, so quick exit if not this case. */
 	if (ht == NULL || !TS_HYPERTABLE_HAS_COMPRESSION_ENABLED(ht))
@@ -174,13 +189,6 @@ tsl_set_rel_pathlist_query(PlannerInfo *root, RelOptInfo *rel, Index rti, RangeT
 		}
 
 		hypercore_set_rel_pathlist(root, rel, ht);
-	}
-	else if (ts_is_hyperstripe_am(chunk->amoid))
-	{
-		if (ts_guc_debug_enable_columnarscan)
-		{
-			arrow_scan_set_rel_pathlist(root, rel, ht);
-		}
 	}
 	else if (use_columnar_scan(rel, rte, chunk))
 	{

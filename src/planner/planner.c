@@ -1417,6 +1417,21 @@ apply_optimizations(PlannerInfo *root, TsRelType reltype, RelOptInfo *rel, Range
 			}
 			break;
 		}
+		case TS_REL_OTHER:
+			/*
+			 * A table that is not part of a hypertable can still use a
+			 * TimescaleDB table access method, like a plain table or a
+			 * partition with the hyperstripe access method. Leave relations
+			 * that are changed by the query to the default paths.
+			 */
+			if (rte->rtekind == RTE_RELATION && rte->relkind == RELKIND_RELATION &&
+				rel->relid != (Index) root->parse->resultRelation &&
+				ts_is_hyperstripe_am(ts_get_rel_am(rte->relid)) &&
+				ts_cm_functions->set_rel_pathlist_query != NULL)
+			{
+				ts_cm_functions->set_rel_pathlist_query(root, rel, rel->relid, rte, NULL);
+			}
+			break;
 		default:
 			break;
 	}

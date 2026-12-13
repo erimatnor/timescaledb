@@ -32,8 +32,8 @@ FROM readings GROUP BY device;
 ALTER TABLE :chunk SET ACCESS METHOD hyperstripe;
 
 SELECT amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.oid = :'chunk'::regclass;
-SELECT relid::regclass, compress_relid, segmentby, orderby
-FROM _timescaledb_catalog.compression_settings WHERE relid = :'chunk'::regclass;
+-- The settings are inferred and kept in the relation, not in the catalog
+SELECT count(*) FROM _timescaledb_catalog.compression_settings WHERE relid = :'chunk'::regclass;
 
 -- The compressed relation is much smaller than the heap
 SELECT pg_relation_size(:'chunk') < 200000 AS is_compressed;
@@ -145,7 +145,6 @@ DELETE FROM readings WHERE device = 51;
 
 -- Conversion back to heap and decompress_chunk/compress_chunk
 ALTER TABLE :chunk SET ACCESS METHOD heap;
-SELECT count(*) FROM _timescaledb_catalog.compression_settings WHERE relid = :'chunk'::regclass;
 (SELECT * FROM expected EXCEPT SELECT * FROM actual)
 UNION ALL
 (SELECT * FROM actual EXCEPT SELECT * FROM expected);
@@ -170,3 +169,59 @@ SELECT * FROM readings;
 DROP VIEW actual;
 DROP TABLE expected;
 DROP TABLE readings;
+
+-- Plain tables use the access method too, with inferred settings
+CREATE TABLE plain(time timestamptz NOT NULL, device int, temp float8, note text);
+INSERT INTO plain
+SELECT t, d, d * 1.5, 'note ' || d
+FROM generate_series('2024-01-01'::timestamptz, '2024-01-03', interval '10 seconds') t,
+     generate_series(1, 8) d;
+CREATE TABLE plain_expected AS
+SELECT device, count(*), sum(temp), min(time), max(time) FROM plain GROUP BY device;
+ALTER TABLE plain SET ACCESS METHOD hyperstripe;
+CREATE VIEW plain_actual AS
+SELECT device, count(*), sum(temp), min(time), max(time) FROM plain GROUP BY device;
+(SELECT * FROM plain_expected EXCEPT SELECT * FROM plain_actual)
+UNION ALL
+(SELECT * FROM plain_actual EXCEPT SELECT * FROM plain_expected);
+-- The device column is inferred as segmentby
+EXPLAIN (costs off) SELECT count(*) FROM plain WHERE device = 3;
+SELECT count(*) FROM plain WHERE device = 3;
+SELECT count(*) FROM plain WHERE time > '2024-01-02 23:00';
+INSERT INTO plain VALUES ('2024-01-04', 9, 1, 'new');
+SELECT count(*) FROM plain;
+ALTER TABLE plain SET ACCESS METHOD heap;
+SELECT count(*) FROM plain;
+DROP VIEW plain_actual;
+DROP TABLE plain_expected;
+DROP TABLE plain;
+
+-- A table without a time column is ordered by a sequence-like column
+CREATE TABLE items(id int, kind int, label text);
+INSERT INTO items SELECT i, i % 3, 'label ' || i FROM generate_series(1, 30000) i;
+ALTER TABLE items SET ACCESS METHOD hyperstripe;
+EXPLAIN (costs off) SELECT count(*) FROM items WHERE kind = 1;
+SELECT kind, count(*), min(id), max(id) FROM items GROUP BY kind ORDER BY kind;
+DROP TABLE items;
+
+-- Partitions use the access method, and new partitions take it from the
+-- partitioned table
+CREATE TABLE part(time timestamptz NOT NULL, sensor text, value float8) PARTITION BY RANGE (time);
+CREATE TABLE part_1 PARTITION OF part FOR VALUES FROM ('2024-01-01') TO ('2024-01-02');
+CREATE TABLE part_2 PARTITION OF part FOR VALUES FROM ('2024-01-02') TO ('2024-01-03');
+INSERT INTO part
+SELECT t, 'sensor ' || s, s
+FROM generate_series('2024-01-01'::timestamptz, '2024-01-02 23:59:59', interval '5 seconds') t,
+     generate_series(1, 4) s;
+ALTER TABLE part SET ACCESS METHOD hyperstripe;
+ALTER TABLE part_1 SET ACCESS METHOD hyperstripe;
+CREATE TABLE part_3 PARTITION OF part FOR VALUES FROM ('2024-01-03') TO ('2024-01-04');
+SELECT c.relname, a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam
+WHERE c.relname LIKE 'part%' ORDER BY c.relname;
+INSERT INTO part VALUES ('2024-01-03 01:00', 'sensor 1', 100);
+SET max_parallel_workers_per_gather = 0;
+EXPLAIN (costs off) SELECT sensor, count(*) FROM part GROUP BY sensor;
+RESET max_parallel_workers_per_gather;
+SELECT sensor, count(*), sum(value) FROM part GROUP BY sensor ORDER BY sensor;
+SELECT count(*) FROM part WHERE sensor = 'sensor 2' AND time < '2024-01-01 12:00';
+DROP TABLE part;
