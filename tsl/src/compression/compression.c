@@ -1070,6 +1070,42 @@ get_compressed_chunk_index(ResultRelInfo *resultRelInfo, const CompressionSettin
 	return InvalidOid;
 }
 
+/*
+ * Attribute number of a column of the compressed schema. Without a
+ * compressed relation, as for a relation that keeps its compressed data
+ * itself, the column is looked up by name in the compressed tuple
+ * descriptor.
+ */
+static AttrNumber
+compressed_attnum(const CompressionSettings *settings, const TupleDesc out_desc, const char *name)
+{
+	if (OidIsValid(settings->fd.compress_relid))
+	{
+		return get_attnum(settings->fd.compress_relid, name);
+	}
+
+	for (int i = 0; i < out_desc->natts; i++)
+	{
+		const Form_pg_attribute attr = TupleDescAttr(out_desc, i);
+
+		if (!attr->attisdropped && namestrcmp(&attr->attname, name) == 0)
+		{
+			return attr->attnum;
+		}
+	}
+
+	return InvalidAttrNumber;
+}
+
+static AttrNumber
+compressed_metadata_attnum(const CompressionSettings *settings, const TupleDesc out_desc,
+						   const char *attname, const char *metadata_type)
+{
+	return compressed_attnum(settings,
+							 out_desc,
+							 compressed_column_metadata_name_for(settings, attname, metadata_type));
+}
+
 /* Check that the columnstore table has a column with the type the compressor writes. */
 static void
 check_compressed_column(const TupleDesc out_desc, AttrNumber attno, const char *name,
@@ -1239,7 +1275,7 @@ build_column_map(const CompressionSettings *settings, const TupleDesc in_desc,
 
 			const char *bloom_col_name =
 				compressed_column_metadata_name_list_v2(bloom1_column_prefix, column_names);
-			AttrNumber bloom_attr_number = get_attnum(settings->fd.compress_relid, bloom_col_name);
+			AttrNumber bloom_attr_number = compressed_attnum(settings, out_desc, bloom_col_name);
 			if (!AttributeNumberIsValid(bloom_attr_number))
 			{
 				continue;
@@ -1259,7 +1295,7 @@ build_column_map(const CompressionSettings *settings, const TupleDesc in_desc,
 	}
 	ts_free_sparse_index_settings(parsed_settings);
 
-	if (settings != NULL && OidIsValid(settings->fd.compress_relid))
+	if (settings != NULL)
 	{
 		for (int i = 0; i < in_desc->natts; i++)
 		{
@@ -1272,7 +1308,7 @@ build_column_map(const CompressionSettings *settings, const TupleDesc in_desc,
 
 			PerColumn *column = &columns[AttrNumberGetAttrOffset(attr->attnum)];
 			AttrNumber compressed_colnum =
-				get_attnum(settings->fd.compress_relid, NameStr(attr->attname));
+				compressed_attnum(settings, out_desc, NameStr(attr->attname));
 			bool is_segmentby = ts_array_is_member(settings->fd.segmentby, NameStr(attr->attname));
 			bool is_orderby = ts_array_is_member(settings->fd.orderby, NameStr(attr->attname));
 
@@ -1285,15 +1321,9 @@ build_column_map(const CompressionSettings *settings, const TupleDesc in_desc,
 			if (!is_segmentby)
 			{
 				AttrNumber segment_min_attr_number =
-					compressed_column_metadata_attno_by_name(settings,
-															 NameStr(attr->attname),
-															 settings->fd.compress_relid,
-															 "min");
+					compressed_metadata_attnum(settings, out_desc, NameStr(attr->attname), "min");
 				AttrNumber segment_max_attr_number =
-					compressed_column_metadata_attno_by_name(settings,
-															 NameStr(attr->attname),
-															 settings->fd.compress_relid,
-															 "max");
+					compressed_metadata_attnum(settings, out_desc, NameStr(attr->attname), "max");
 				int16 segment_min_attr_offset = segment_min_attr_number - 1;
 				int16 segment_max_attr_offset = segment_max_attr_number - 1;
 
@@ -1324,10 +1354,10 @@ build_column_map(const CompressionSettings *settings, const TupleDesc in_desc,
 				}
 
 				const AttrNumber bloom_attr_number =
-					compressed_column_metadata_attno_by_name(settings,
-															 NameStr(attr->attname),
-															 settings->fd.compress_relid,
-															 bloom1_column_prefix);
+					compressed_metadata_attnum(settings,
+											   out_desc,
+											   NameStr(attr->attname),
+											   bloom1_column_prefix);
 				if (AttributeNumberIsValid(bloom_attr_number))
 				{
 					check_compressed_column(out_desc,
@@ -1346,15 +1376,9 @@ build_column_map(const CompressionSettings *settings, const TupleDesc in_desc,
 				}
 
 				const AttrNumber first_attr_number =
-					compressed_column_metadata_attno_by_name(settings,
-															 NameStr(attr->attname),
-															 settings->fd.compress_relid,
-															 "first");
+					compressed_metadata_attnum(settings, out_desc, NameStr(attr->attname), "first");
 				const AttrNumber last_attr_number =
-					compressed_column_metadata_attno_by_name(settings,
-															 NameStr(attr->attname),
-															 settings->fd.compress_relid,
-															 "last");
+					compressed_metadata_attnum(settings, out_desc, NameStr(attr->attname), "last");
 				bool has_firstlast_metadata = false;
 				if (AttributeNumberIsValid(first_attr_number) &&
 					AttributeNumberIsValid(last_attr_number))
@@ -1711,7 +1735,7 @@ row_compressor_init(RowCompressor *row_compressor, const CompressionSettings *se
 					const TupleDesc noncompressed_tupdesc, const TupleDesc compressed_tupdesc)
 {
 	AttrNumber count_metadata_column_num =
-		get_attnum(settings->fd.compress_relid, COMPRESSION_COLUMN_METADATA_COUNT_NAME);
+		compressed_attnum(settings, compressed_tupdesc, COMPRESSION_COLUMN_METADATA_COUNT_NAME);
 
 	check_compressed_column(compressed_tupdesc,
 							count_metadata_column_num,

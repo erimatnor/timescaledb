@@ -432,9 +432,12 @@ compressed_column_metadata_attno(const CompressionSettings *settings, Oid chunk_
 	return attno;
 }
 
-int
-compressed_column_metadata_attno_by_name(const CompressionSettings *settings, const char *attname,
-										 Oid compressed_reloid, char const *metadata_type)
+/*
+ * Name of the metadata column of the given type for a column.
+ */
+char *
+compressed_column_metadata_name_for(const CompressionSettings *settings, const char *attname,
+									char const *metadata_type)
 {
 	Assert(is_sparse_index_type(metadata_type));
 
@@ -443,12 +446,18 @@ compressed_column_metadata_attno_by_name(const CompressionSettings *settings, co
 	if (orderby_pos != 0 &&
 		(strcmp(metadata_type, "min") == 0 || strcmp(metadata_type, "max") == 0))
 	{
-		char *metadata_name = compression_column_segment_metadata_name(metadata_type, orderby_pos);
-		return get_attnum(compressed_reloid, metadata_name);
+		return compression_column_segment_metadata_name(metadata_type, orderby_pos);
 	}
 
-	char *metadata_name = compressed_column_metadata_name_v2(metadata_type, &attname, 1);
-	return get_attnum(compressed_reloid, metadata_name);
+	return compressed_column_metadata_name_v2(metadata_type, &attname, 1);
+}
+
+int
+compressed_column_metadata_attno_by_name(const CompressionSettings *settings, const char *attname,
+										 Oid compressed_reloid, char const *metadata_type)
+{
+	return get_attnum(compressed_reloid,
+					  compressed_column_metadata_name_for(settings, attname, metadata_type));
 }
 
 /*
@@ -1261,6 +1270,52 @@ create_compress_chunk(Chunk *src_chunk, Oid table_id, bool skip_segmentby_defaul
 	ts_chunk_set_compressed(src_chunk);
 
 	return table_id;
+}
+
+/*
+ * Compression settings of a chunk that keeps its compressed data in its own
+ * relation instead of a compressed chunk. The settings are materialized for
+ * the chunk the first time, with no compressed relation, so that they stay
+ * the same when the hypertable's settings change.
+ */
+CompressionSettings *
+compression_settings_get_or_create_for_chunk(const Chunk *chunk)
+{
+	CompressionSettings *settings = ts_compression_settings_get(chunk->fd.relid);
+
+	if (settings != NULL)
+	{
+		return settings;
+	}
+
+	settings = ts_compression_settings_get(chunk->hypertable_relid);
+
+	if (settings == NULL)
+	{
+		settings = ts_compression_settings_create(chunk->hypertable_relid,
+												  InvalidOid,
+												  NULL,
+												  NULL,
+												  NULL,
+												  NULL,
+												  NULL);
+	}
+
+	Hypertable *ht = ts_hypertable_get_by_id(chunk->fd.hypertable_id);
+
+	compression_settings_set_defaults(ht, settings, ts_alter_table_with_clause_parse(NIL), false);
+
+	return ts_compression_settings_materialize(settings, chunk->fd.relid, InvalidOid);
+}
+
+/*
+ * Tuple descriptor of the compressed schema of a relation: the columns that
+ * a compressed chunk of the relation would have.
+ */
+TupleDesc
+compression_build_compressed_desc(CompressionSettings *settings, Oid src_reloid)
+{
+	return BuildDescForRelation(build_columndefs(settings, src_reloid));
 }
 
 /* Add  the hypertable time column to the end of the orderby list if
