@@ -420,7 +420,7 @@ order by time desc;
          Scankey: (location = '1'::text)
          Vectorized Filter: (location = '1'::text)
          Rows Removed by Filter: 113
- Array: decompress count=81 calls=145
+ Array: decompress count=81 calls=155
 
 --  Save the data for comparison with seqscan
 create temp table chunk_saved as

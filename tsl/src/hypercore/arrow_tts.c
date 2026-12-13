@@ -1439,6 +1439,13 @@ arrow_slot_store_segment_summary(TupleTableSlot *slot, bool max)
 	slot->tts_nvalid = slot->tts_tupleDescriptor->natts;
 }
 
+/*
+ * Get the arrow array of a column of the slot's segment.
+ *
+ * A column without an array, such as a segmentby column or a column that is
+ * NULL or has its default value in all rows, has the same value in all rows
+ * of the segment. Then NULL is returned and the value is set in the slot.
+ */
 const ArrowArray *
 arrow_slot_get_array(TupleTableSlot *slot, AttrNumber attno)
 {
@@ -1468,14 +1475,26 @@ arrow_slot_get_array(TupleTableSlot *slot, AttrNumber attno)
 		return NULL;
 	}
 
-	/* The caller wants the whole array, not only the slot's row */
-	if (!aslot->valid_attrs[attoff])
+	/*
+	 * The caller wants the whole array, not the value of the slot's row,
+	 * which is set when the row is read.
+	 */
+	if (!aslot->segmentby_attrs[attoff])
 	{
-		return set_attr_value(slot, attoff, UINT32_MAX);
+		arrow_arrays = arrow_column_cache_read_one(aslot, attno);
+
+		if (arrow_arrays[attoff] != NULL)
+		{
+			return arrow_arrays[attoff];
+		}
 	}
 
-	arrow_arrays = arrow_column_cache_read_one(aslot, attno);
-	return arrow_arrays[attoff];
+	if (!aslot->valid_attrs[attoff])
+	{
+		set_attr_value(slot, attoff, UINT32_MAX);
+	}
+
+	return NULL;
 }
 
 /*

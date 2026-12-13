@@ -59,6 +59,13 @@ typedef struct ArrowColumnCacheEntry
 	int32 pins;				/* Number of users that prevent eviction */
 
 	/*
+	 * Memory of the arrays. An entry with a context of its own frees the
+	 * arrays by resetting the context.
+	 */
+	MemoryContext mcxt;
+	bool owns_mcxt;
+
+	/*
 	 * Columns that are decoded in chunks, allocated on first use. An array
 	 * with a decoder has valid values only for the decoded rows.
 	 */
@@ -287,8 +294,8 @@ decompress_one_attr(ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *entry, At
 			 * with the slot's detoaster, which keeps the TOAST index scan
 			 * open between segments, instead of starting a new index scan
 			 * for every value. The decompression functions reset their
-			 * temporary context, so the copy is in the cache's context and
-			 * freed once the value is decompressed.
+			 * temporary context, so the copy is in the entry's context and
+			 * freed once the value is decompressed, or with the context.
 			 */
 			struct varlena *detoasted = NULL;
 
@@ -313,7 +320,7 @@ decompress_one_attr(ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *entry, At
 					MemoryContextSwitchTo(arrow_cache_decompression_mcxt(acache));
 				detoasted = detoaster_detoast_attr_copy((struct varlena *) DatumGetPointer(value),
 														&aslot->detoaster,
-														acache->mcxt);
+														entry->mcxt);
 				MemoryContextSwitchTo(oldmcxt);
 				value = PointerGetDatum(detoasted);
 			}
@@ -323,7 +330,7 @@ decompress_one_attr(ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *entry, At
 				decoder = arrow_chunked_decoder_begin(value,
 													  attr->atttypid,
 													  attr->attbyval,
-													  acache->mcxt,
+													  entry->mcxt,
 													  arrow_cache_decompression_mcxt(acache),
 													  &compressed);
 			}
@@ -333,7 +340,7 @@ decompress_one_attr(ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *entry, At
 				if (entry->decodings == NULL)
 				{
 					entry->decodings =
-						MemoryContextAllocZero(acache->mcxt,
+						MemoryContextAllocZero(entry->mcxt,
 											   sizeof(ArrowColumnDecoding) * entry->num_arrays);
 				}
 
@@ -347,7 +354,7 @@ decompress_one_attr(ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *entry, At
 					arrow_from_compressed(value,
 										  attr->atttypid,
 										  attr->attbyval,
-										  acache->mcxt,
+										  entry->mcxt,
 										  arrow_cache_decompression_mcxt(acache));
 			}
 
@@ -357,7 +364,7 @@ decompress_one_attr(ArrowTupleTableSlot *aslot, ArrowColumnCacheEntry *entry, At
 			}
 
 			/* The chunked decoder reads a copy of its own */
-			if (detoasted != NULL)
+			if (detoasted != NULL && !entry->owns_mcxt)
 			{
 				pfree(detoasted);
 			}
@@ -392,6 +399,8 @@ arrow_cache_init_entry(ArrowColumnCache *acache, ArrowColumnCacheEntry *restrict
 	entry->num_decoded = 0;
 	entry->pins = 0;
 	entry->decodings = NULL;
+	entry->mcxt = acache->mcxt;
+	entry->owns_mcxt = false;
 	entry->arrow_arrays =
 		MemoryContextAllocZero(acache->mcxt, (sizeof(ArrowArray *) + sizeof(int16)) * natts);
 	entry->decoded_attoffs = (int16 *) &entry->arrow_arrays[natts];
@@ -405,6 +414,19 @@ arrow_cache_init_entry(ArrowColumnCache *acache, ArrowColumnCacheEntry *restrict
 static void
 arrow_cache_release_arrays(ArrowColumnCacheEntry *restrict entry)
 {
+	if (entry->owns_mcxt)
+	{
+		for (int i = 0; i < entry->num_decoded; ++i)
+		{
+			entry->arrow_arrays[entry->decoded_attoffs[i]] = NULL;
+		}
+
+		entry->num_decoded = 0;
+		entry->decodings = NULL;
+		MemoryContextReset(entry->mcxt);
+		return;
+	}
+
 	for (int i = 0; i < entry->num_decoded; ++i)
 	{
 		const int16 attoff = entry->decoded_attoffs[i];
@@ -587,6 +609,17 @@ arrow_slot_get_segment(ArrowTupleTableSlot *aslot)
 	{
 		segment = MemoryContextAlloc(aslot->arrow_cache.mcxt, sizeof(ArrowColumnCacheEntry));
 		arrow_cache_init_entry(&aslot->arrow_cache, segment, aslot->base.base.tts_tupleDescriptor);
+		/*
+		 * The context keeps its first block when it is reset, so make the
+		 * block large enough for the arrays of the few columns that a
+		 * segment usually decompresses.
+		 */
+		segment->mcxt = AllocSetContextCreate(aslot->arrow_cache.mcxt,
+											  "Arrow segment",
+											  /* minContextSize = */ 64 * 1024,
+											  /* initBlockSize = */ 64 * 1024,
+											  ALLOCSET_DEFAULT_MAXSIZE);
+		segment->owns_mcxt = true;
 		aslot->segment = segment;
 	}
 	else if (tid_equals(&segment->key.ctid, compressed_tid))
@@ -612,6 +645,7 @@ arrow_column_cache_free_segment(ArrowColumnCacheEntry *segment)
 {
 	Assert(segment->pins == 0);
 	arrow_cache_clear_entry(segment);
+	MemoryContextDelete(segment->mcxt);
 	pfree(segment);
 }
 
