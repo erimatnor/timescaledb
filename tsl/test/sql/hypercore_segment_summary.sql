@@ -84,6 +84,15 @@ where device in (1, 2) group by device having min(temp) < 0;
 explain (costs off)
 select min(label), min(temp) from readings;
 
+-- first() and last() ordered by a column with min/max metadata, of the same
+-- column or a segmentby column, also only need the summary rows
+explain (costs off)
+select device, first(time, time), last(device, time), last(temp, temp)
+from readings group by device;
+
+explain (costs off)
+select first(time, time) from readings;
+
 -- The planner can also compute min() and max() as the first row of an ORDER
 -- BY ... LIMIT 1, which only needs the min (or max) rows of the segments. The
 -- plans below are of such queries, since the plans of min() and max() show
@@ -122,6 +131,12 @@ explain (costs off)
 select min(extra) from readings;
 
 explain (costs off)
+select first(temp, time) from readings;
+
+explain (costs off)
+select last(extra, extra) from readings;
+
+explain (costs off)
 select time from readings where temp > 0 order by time limit 1;
 
 explain (costs off)
@@ -156,6 +171,12 @@ select check_same($$select label from readings where label is not null and devic
        order by label limit 1$$);
 select check_same($$select min(time), count(*) from readings$$);
 select check_same($$select min(label collate "C") from readings$$);
+select check_same($$select device, first(time, time), last(time, time), first(device, time),
+       last(device, time), first(temp, temp), last(temp, temp), last(label, label)
+       from readings group by device$$);
+select check_same($$select first(time, time), last(device, time), last(temp, temp)
+       from readings$$);
+select check_same($$select first(temp, temp) from readings where device = 3$$);
 
 set timescaledb.enable_deferred_chunk_append to off;
 select check_same($$select min(time), max(time) from readings$$);

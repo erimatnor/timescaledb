@@ -35,6 +35,7 @@
 #include "arrow_scan.h"
 #include "arrow_scan_common.h"
 #include "compression/compression.h"
+#include "func_cache.h"
 #include "guc.h"
 #include "hypercore/arrow_tts.h"
 #include "hypercore/hypercore_handler.h"
@@ -878,18 +879,102 @@ segment_summary_attno(const SegmentSummaryContext *ctx, const Var *var)
 }
 
 /*
+ * Check that the summary rows of a segment have the first value of a column
+ * in the default btree order of its type, compared with the given collation:
+ * a segmentby column has the same value in both summary rows, and a column
+ * with min/max metadata has its min in the min row and its max in the max
+ * row. Records the summary row that the aggregate needs.
+ */
+static bool
+segment_summary_ordered_column(SegmentSummaryContext *ctx, AttrNumber attno, Oid collid,
+							   CompareType cmptype)
+{
+	const ColumnCompressionSettings *column = &ctx->hcinfo->columns[AttrNumberGetAttrOffset(attno)];
+
+	if (column->is_segmentby)
+	{
+		return true;
+	}
+
+	if (!hypercore_column_has_minmax(column) ||
+		collid != TupleDescAttr(ctx->tupdesc, AttrNumberGetAttrOffset(attno))->attcollation)
+	{
+		return false;
+	}
+
+	ctx->summary |= cmptype == COMPARE_GT ? ARROW_SEGMENT_SUMMARY_MAX : ARROW_SEGMENT_SUMMARY_MIN;
+
+	return true;
+}
+
+/*
+ * Check that first(value, time) or last(value, time) gives the same result on
+ * the summary rows of the segments as on their rows. The min (max) row of a
+ * segment has the min (max) time of the segment, so it is the segment's first
+ * (last) row if the value is the time itself or a segmentby column, which is
+ * the same in all rows of the segment. Both take their order from the
+ * default btree order of the time column's type, which is the order of its
+ * min/max metadata.
+ */
+static bool
+segment_summary_first_last(SegmentSummaryContext *ctx, const Aggref *aggref)
+{
+	if (list_length(aggref->args) != 2)
+	{
+		return false;
+	}
+
+	const Var *value = (const Var *) castNode(TargetEntry, linitial(aggref->args))->expr;
+	const Var *time = (const Var *) castNode(TargetEntry, lsecond(aggref->args))->expr;
+
+	if (!IsA(value, Var) || !IsA(time, Var))
+	{
+		return false;
+	}
+
+	const AttrNumber value_attno = segment_summary_attno(ctx, value);
+	const AttrNumber time_attno = segment_summary_attno(ctx, time);
+
+	if (value_attno == InvalidAttrNumber || time_attno == InvalidAttrNumber ||
+		(value_attno != time_attno &&
+		 !ctx->hcinfo->columns[AttrNumberGetAttrOffset(value_attno)].is_segmentby))
+	{
+		return false;
+	}
+
+	const CompareType cmptype = aggref->aggfnoid == ts_first_func_oid ? COMPARE_LT : COMPARE_GT;
+
+	return segment_summary_ordered_column(ctx, time_attno, aggref->inputcollid, cmptype);
+}
+
+/*
  * Check that an aggregate gives the same result on the summary rows of the
  * segments as on their rows. This holds for an aggregate that finds the first
  * value of a column in the default btree order of its type, like min() and
  * max(), if the column is a segmentby column or has min/max metadata in the
- * collation of the aggregate.
+ * collation of the aggregate, and for first() and last() on such a column
+ * (see segment_summary_first_last()).
  */
 static bool
 segment_summary_aggref(SegmentSummaryContext *ctx, const Aggref *aggref)
 {
 	if (aggref->aggfilter != NULL || aggref->aggorder != NIL || aggref->aggdistinct != NIL ||
-		aggref->aggkind != AGGKIND_NORMAL || aggref->agglevelsup != 0 ||
-		list_length(aggref->args) != 1)
+		aggref->aggkind != AGGKIND_NORMAL || aggref->agglevelsup != 0)
+	{
+		return false;
+	}
+
+	if (!OidIsValid(ts_first_func_oid) || !OidIsValid(ts_last_func_oid))
+	{
+		ts_func_cache_init();
+	}
+
+	if (aggref->aggfnoid == ts_first_func_oid || aggref->aggfnoid == ts_last_func_oid)
+	{
+		return segment_summary_first_last(ctx, aggref);
+	}
+
+	if (list_length(aggref->args) != 1)
 	{
 		return false;
 	}
@@ -929,24 +1014,7 @@ segment_summary_aggref(SegmentSummaryContext *ctx, const Aggref *aggref)
 		return false;
 	}
 
-	const ColumnCompressionSettings *column = &ctx->hcinfo->columns[AttrNumberGetAttrOffset(attno)];
-
-	/* A segmentby column has the same value in both summary rows */
-	if (column->is_segmentby)
-	{
-		return true;
-	}
-
-	if (!hypercore_column_has_minmax(column) ||
-		aggref->inputcollid !=
-			TupleDescAttr(ctx->tupdesc, AttrNumberGetAttrOffset(attno))->attcollation)
-	{
-		return false;
-	}
-
-	ctx->summary |= cmptype == COMPARE_GT ? ARROW_SEGMENT_SUMMARY_MAX : ARROW_SEGMENT_SUMMARY_MIN;
-
-	return true;
+	return segment_summary_ordered_column(ctx, attno, aggref->inputcollid, cmptype);
 }
 
 static bool

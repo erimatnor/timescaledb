@@ -138,6 +138,58 @@ select min(label), min(temp) from readings;
                ->  Custom Scan (ArrowScan) on _hyper_1_4_chunk
                      Segment Summary: min
 
+-- first() and last() ordered by a column with min/max metadata, of the same
+-- column or a segmentby column, also only need the summary rows
+explain (costs off)
+select device, first(time, time), last(device, time), last(temp, temp)
+from readings group by device;
+--- QUERY PLAN ---
+ Finalize HashAggregate
+   Group Key: readings.device
+   ->  Append
+         ->  Partial HashAggregate
+               Group Key: _hyper_1_1_chunk.device
+               ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+                     Segment Summary: min, max
+         ->  Partial HashAggregate
+               Group Key: _hyper_1_2_chunk.device
+               ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
+                     Segment Summary: min, max
+         ->  Partial HashAggregate
+               Group Key: _hyper_1_3_chunk.device
+               ->  Custom Scan (ArrowScan) on _hyper_1_3_chunk
+                     Segment Summary: min, max
+         ->  Partial HashAggregate
+               Group Key: _hyper_1_4_chunk.device
+               ->  Custom Scan (ArrowScan) on _hyper_1_4_chunk
+                     Segment Summary: min, max
+
+explain (costs off)
+select first(time, time) from readings;
+--- QUERY PLAN ---
+ Result
+   InitPlan (null)
+     ->  Limit
+           ->  Result
+                 ->  Custom Scan (ChunkAppend) on readings
+                       Order: readings."time"
+                       ->  Sort
+                             Sort Key: _hyper_1_1_chunk."time"
+                             ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+                                   Segment Summary: min
+                       ->  Sort
+                             Sort Key: _hyper_1_2_chunk."time"
+                             ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
+                                   Segment Summary: min
+                       ->  Sort
+                             Sort Key: _hyper_1_3_chunk."time"
+                             ->  Custom Scan (ArrowScan) on _hyper_1_3_chunk
+                                   Segment Summary: min
+                       ->  Sort
+                             Sort Key: _hyper_1_4_chunk."time"
+                             ->  Custom Scan (ArrowScan) on _hyper_1_4_chunk
+                                   Segment Summary: min
+
 -- The planner can also compute min() and max() as the first row of an ORDER
 -- BY ... LIMIT 1, which only needs the min (or max) rows of the segments. The
 -- plans below are of such queries, since the plans of min() and max() show
@@ -297,6 +349,41 @@ select min(extra) from readings;
                ->  Custom Scan (ArrowScan) on _hyper_1_4_chunk
 
 explain (costs off)
+select first(temp, time) from readings;
+--- QUERY PLAN ---
+ Result
+   InitPlan (null)
+     ->  Limit
+           ->  Custom Scan (ChunkAppend) on readings
+                 Order: readings."time"
+                 ->  Sort
+                       Sort Key: _hyper_1_1_chunk."time"
+                       ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+                 ->  Sort
+                       Sort Key: _hyper_1_2_chunk."time"
+                       ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
+                 ->  Sort
+                       Sort Key: _hyper_1_3_chunk."time"
+                       ->  Custom Scan (ArrowScan) on _hyper_1_3_chunk
+                 ->  Sort
+                       Sort Key: _hyper_1_4_chunk."time"
+                       ->  Custom Scan (ArrowScan) on _hyper_1_4_chunk
+
+explain (costs off)
+select last(extra, extra) from readings;
+--- QUERY PLAN ---
+ Finalize Aggregate
+   ->  Append
+         ->  Partial Aggregate
+               ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+         ->  Partial Aggregate
+               ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
+         ->  Partial Aggregate
+               ->  Custom Scan (ArrowScan) on _hyper_1_3_chunk
+         ->  Partial Aggregate
+               ->  Custom Scan (ArrowScan) on _hyper_1_4_chunk
+
+explain (costs off)
 select time from readings where temp > 0 order by time limit 1;
 --- QUERY PLAN ---
  Limit
@@ -437,6 +524,24 @@ select check_same($$select min(time), count(*) from readings$$);
  same
 
 select check_same($$select min(label collate "C") from readings$$);
+ check_same 
+------------
+ same
+
+select check_same($$select device, first(time, time), last(time, time), first(device, time),
+       last(device, time), first(temp, temp), last(temp, temp), last(label, label)
+       from readings group by device$$);
+ check_same 
+------------
+ same
+
+select check_same($$select first(time, time), last(device, time), last(temp, temp)
+       from readings$$);
+ check_same 
+------------
+ same
+
+select check_same($$select first(temp, temp) from readings where device = 3$$);
  check_same 
 ------------
  same
