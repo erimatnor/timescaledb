@@ -15,6 +15,7 @@
 #include <catalog/pg_am.h>
 #include <catalog/pg_class.h>
 #include <catalog/pg_constraint.h>
+#include <catalog/pg_index.h>
 #include <commands/defrem.h>
 #include <nodes/makefuncs.h>
 #include <postgres_ext.h>
@@ -252,6 +253,37 @@ hypercore_drop_replaced_chunk_indexes(Oid relid, bool to_hypercore)
 }
 
 /*
+ * Check if a relation has a unique index.
+ */
+static bool
+has_unique_index(Oid relid)
+{
+	Relation rel = table_open(relid, AccessShareLock);
+	List *indexlist = RelationGetIndexList(rel);
+	bool found = false;
+
+	foreach_oid(indexoid, indexlist)
+	{
+		HeapTuple tuple = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(indexoid));
+
+		if (HeapTupleIsValid(tuple))
+		{
+			found = ((Form_pg_index) GETSTRUCT(tuple))->indisunique;
+			ReleaseSysCache(tuple);
+		}
+
+		if (found)
+		{
+			break;
+		}
+	}
+
+	list_free(indexlist);
+	table_close(rel, AccessShareLock);
+	return found;
+}
+
+/*
  * Get the foreign key constraints that reference a relation.
  */
 static List *
@@ -317,7 +349,9 @@ hypercore_create_missing_chunk_indexes(Oid relid)
 	ts_chunk_constraints_create(ht, chunk);
 	CommandCounterIncrement();
 
-	if (get_referencing_fk_constraints(relid) == NIL)
+	/* Only a relation with a unique index can be referenced by a foreign
+	 * key. Avoid scanning the whole pg_constraint otherwise. */
+	if (has_unique_index(relid) && get_referencing_fk_constraints(relid) == NIL)
 	{
 		ts_chunk_copy_referencing_fk(ht, chunk);
 	}
