@@ -194,8 +194,6 @@ static bool row_compressor_new_row_is_in_new_group(RowCompressor *row_compressor
 static void create_per_compressed_column(RowDecompressor *decompressor);
 static int batch_row_count(RowDecompressor *decompressor);
 static void row_compressor_append_row(RowCompressor *row_compressor, TupleTableSlot *row);
-static void row_compressor_flush(RowCompressor *row_compressor, BulkWriter *writer,
-								 bool changed_groups);
 
 static int find_segmentby_candidates(CompressionSettings *settings, TupleDesc in_desc,
 									 ColumnAnalysis *candidates);
@@ -2143,7 +2141,39 @@ row_compressor_clear_batch(RowCompressor *row_compressor, bool changed_groups)
 	MemoryContextReset(row_compressor->per_row_ctx);
 }
 
-static void
+/*
+ * Insert a compressed tuple with the bulk writer.
+ */
+void
+bulk_writer_insert(BulkWriter *writer, HeapTuple compressed_tuple)
+{
+	if (writer->insert_func != NULL)
+	{
+		writer->insert_func(writer, compressed_tuple);
+	}
+	else
+	{
+		Assert(writer->bistate != NULL);
+		if (writer->use_custom_toaster)
+		{
+			compression_heap_insert(writer, compressed_tuple);
+		}
+		else
+		{
+			heap_insert(writer->out_rel,
+						compressed_tuple,
+						writer->mycid,
+						writer->insert_options,
+						writer->bistate);
+		}
+		if (writer->indexstate->ri_NumIndices > 0)
+		{
+			ts_catalog_index_insert(writer->indexstate, compressed_tuple);
+		}
+	}
+}
+
+void
 row_compressor_flush(RowCompressor *row_compressor, BulkWriter *writer, bool changed_groups)
 {
 	HeapTuple compressed_tuple = row_compressor_build_tuple(row_compressor);
@@ -2207,30 +2237,7 @@ row_compressor_flush(RowCompressor *row_compressor, BulkWriter *writer, bool cha
 										false /* tenants_unknown */);
 	}
 
-	if (writer->insert_func != NULL)
-	{
-		writer->insert_func(writer, compressed_tuple);
-	}
-	else
-	{
-		Assert(writer->bistate != NULL);
-		if (writer->use_custom_toaster)
-		{
-			compression_heap_insert(writer, compressed_tuple);
-		}
-		else
-		{
-			heap_insert(writer->out_rel,
-						compressed_tuple,
-						writer->mycid,
-						writer->insert_options,
-						writer->bistate);
-		}
-		if (writer->indexstate->ri_NumIndices > 0)
-		{
-			ts_catalog_index_insert(writer->indexstate, compressed_tuple);
-		}
-	}
+	bulk_writer_insert(writer, compressed_tuple);
 
 	row_compressor->flushed_tid = compressed_tuple->t_self;
 	heap_freetuple(compressed_tuple);

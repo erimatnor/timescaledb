@@ -550,6 +550,8 @@ extern void row_compressor_clear_batch(RowCompressor *row_compressor, bool chang
 extern void row_compressor_append_ordered_slot(RowCompressor *row_compressor, TupleTableSlot *slot);
 extern void row_compressor_process_ordered_slot(RowCompressor *row_compressor, TupleTableSlot *slot,
 												BulkWriter *writer);
+extern void row_compressor_flush(RowCompressor *row_compressor, BulkWriter *writer,
+								 bool changed_groups);
 extern void row_compressor_finish(RowCompressor *row_compressor, BulkWriter *writer);
 extern void row_compressor_append_sorted_rows(RowCompressor *row_compressor,
 											  Tuplesortstate *sorted_rel, Relation in_rel,
@@ -562,6 +564,7 @@ extern void segment_info_update(SegmentInfo *segment_info, Datum val, bool is_nu
 extern BulkWriter bulk_writer_build(Relation out_rel, int insert_options);
 extern BulkWriter *bulk_writer_alloc(Relation out_rel, int insert_options);
 extern void bulk_writer_close(BulkWriter *writer);
+extern void bulk_writer_insert(BulkWriter *writer, HeapTuple compressed_tuple);
 extern RowDecompressor build_decompressor(const TupleDesc in_desc, const TupleDesc out_desc,
 										  Oid in_oid, Oid out_oid);
 extern void validate_compressed_chunk_columns(const CompressionSettings *settings,

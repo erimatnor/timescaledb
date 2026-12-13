@@ -518,3 +518,64 @@ select indexrelid::regclass as brin_index, pg_relation_size(indexrelid) < 100000
 from pg_index i join show_chunks('brin_readings') ch on i.indrelid = ch;
 select count(*) from brin_readings where temp = 1.5;
 drop table brin_readings;
+
+-- Rows that come in order of the segmentby and orderby columns are
+-- compressed as they come when a chunk is converted to the Hypercore TAM.
+-- When a row comes out of order, the rows compressed so far are sorted with
+-- the rest, so the batches are the same as when sorting all rows. If the
+-- compressed rows do not fit in maintenance_work_mem, they are written, and
+-- the sorted rows go in new batches. Check both cases with an ordered prefix
+-- followed by unordered rows, including NULL keys.
+create table conv_order(time timestamptz not null, device text, note text);
+select create_hypertable('conv_order', 'time', create_default_indexes => false,
+       chunk_time_interval => interval '1 month');
+alter table conv_order set (timescaledb.compress,
+      timescaledb.compress_segmentby = 'device', timescaledb.compress_orderby = 'time');
+create table conv_order_copy(time timestamptz not null, device text, note text);
+truncate conv_order, conv_order_copy;
+insert into conv_order
+select t, 'dev' || d, md5(t::text) from generate_series(1, 2) d,
+       generate_series('2022-06-01'::timestamptz, '2022-06-04 23:00', '1 min') t
+order by d, t;
+insert into conv_order
+select t, d, md5(t::text) from unnest(array['dev1', 'dev0', null, 'dev3']) d,
+       generate_series('2022-06-04 23:59'::timestamptz, '2022-06-04 23:01', '-1 min') t;
+insert into conv_order_copy select * from conv_order;
+select compress_chunk(ch, hypercore_use_access_method => true) as chunk
+from show_chunks('conv_order') ch \gset
+select compress_relid as cchunk from _timescaledb_catalog.compression_settings
+where relid = :'chunk'::regclass \gset
+select device, count(*) as batches, sum(_ts_meta_count) as rows
+from :cchunk group by device order by device;
+select count(*) from
+  ((select * from conv_order except all select * from conv_order_copy)
+   union all
+   (select * from conv_order_copy except all select * from conv_order)) diff;
+drop table conv_order;
+create table conv_order(time timestamptz not null, device text, note text);
+select create_hypertable('conv_order', 'time', create_default_indexes => false,
+       chunk_time_interval => interval '1 month');
+alter table conv_order set (timescaledb.compress,
+      timescaledb.compress_segmentby = 'device', timescaledb.compress_orderby = 'time');
+truncate conv_order, conv_order_copy;
+insert into conv_order
+select t, 'dev' || d, md5(t::text) from generate_series(1, 2) d,
+       generate_series('2022-06-01'::timestamptz, '2022-06-04 23:00', '1 min') t
+order by d, t;
+insert into conv_order
+select t, d, md5(t::text) from unnest(array['dev1', 'dev0', null, 'dev3']) d,
+       generate_series('2022-06-04 23:59'::timestamptz, '2022-06-04 23:01', '-1 min') t;
+insert into conv_order_copy select * from conv_order;
+set maintenance_work_mem = '64kB';
+select compress_chunk(ch, hypercore_use_access_method => true) as chunk
+from show_chunks('conv_order') ch \gset
+select compress_relid as cchunk from _timescaledb_catalog.compression_settings
+where relid = :'chunk'::regclass \gset
+select device, count(*) as batches, sum(_ts_meta_count) as rows
+from :cchunk group by device order by device;
+select count(*) from
+  ((select * from conv_order except all select * from conv_order_copy)
+   union all
+   (select * from conv_order_copy except all select * from conv_order)) diff;
+reset maintenance_work_mem;
+drop table conv_order, conv_order_copy;

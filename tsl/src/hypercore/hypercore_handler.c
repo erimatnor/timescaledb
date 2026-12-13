@@ -47,6 +47,7 @@
 #include <storage/procarray.h>
 #include <utils/builtins.h>
 #include <utils/catcache.h>
+#include <utils/datum.h>
 #include <utils/elog.h>
 #include <utils/hsearch.h>
 #include <utils/lsyscache.h>
@@ -55,6 +56,7 @@
 #include <utils/rel.h>
 #include <utils/sampling.h>
 #include <utils/snapmgr.h>
+#include <utils/sortsupport.h>
 #include <utils/syscache.h>
 #include <utils/tuplesort.h>
 #include <utils/typcache.h>
@@ -2182,9 +2184,215 @@ typedef struct ConversionState
 	Tuplesortstate *tuplesortstate;
 	MemoryContext mcxt;
 	MemoryContextCallback cb;
+
+	/*
+	 * Rows that come in the compression sort order, as when the table was
+	 * filled by decompressing it, are compressed as they come instead of
+	 * going through the tuplesort. Their compressed rows are kept in memory,
+	 * up to maintenance_work_mem, and written when the conversion finishes.
+	 * If a row comes out of order, the kept rows are decompressed into the
+	 * tuplesort, with that row and all rows after it, so that the batches
+	 * are the same as if all rows were sorted.
+	 */
+	bool in_order;
+	int nkeys;
+	AttrNumber *keys;
+	SortSupportData *sortkeys;
+	Datum *prev_values;
+	bool *prev_isnull;
+	MemoryContext prev_mcxt[2]; /* Holds the previous row's key values */
+	int prev_mcxt_index;
+	bool has_prev;
+
+	/* The compression of the rows that come in order, started at the first */
+	bool compressing;
+	Relation compressed_rel;
+	RowCompressor row_compressor;
+	CompressionStatsAccumulator initial_stats;
+	BulkWriter writer;
+	List *pending;	   /* Compressed rows not written yet */
+	Size pending_size; /* Size of the compressed rows not written */
+	MemoryContext pending_mcxt;
 } ConversionState;
 
 static ConversionState *conversionstate = NULL;
+
+/*
+ * Check that a row comes after the previous rows in the compression sort
+ * order, and make it the previous row.
+ */
+static bool
+conversion_row_in_order(ConversionState *state, TupleTableSlot *slot)
+{
+	int i;
+
+	slot_getallattrs(slot);
+
+	if (state->has_prev)
+	{
+		for (i = 0; i < state->nkeys; i++)
+		{
+			const int off = AttrNumberGetAttrOffset(state->keys[i]);
+			const int cmp = ApplySortComparator(state->prev_values[i],
+												state->prev_isnull[i],
+												slot->tts_values[off],
+												slot->tts_isnull[off],
+												&state->sortkeys[i]);
+
+			if (cmp < 0)
+			{
+				break;
+			}
+
+			if (cmp > 0)
+			{
+				return false;
+			}
+		}
+	}
+
+	/* Copy the key values of the row, which the slot does not keep */
+	MemoryContext mcxt = state->prev_mcxt[state->prev_mcxt_index];
+	MemoryContextReset(mcxt);
+	state->prev_mcxt_index = 1 - state->prev_mcxt_index;
+
+	MemoryContext oldmcxt = MemoryContextSwitchTo(mcxt);
+
+	for (i = 0; i < state->nkeys; i++)
+	{
+		const int off = AttrNumberGetAttrOffset(state->keys[i]);
+		const Form_pg_attribute attr = TupleDescAttr(slot->tts_tupleDescriptor, off);
+
+		state->prev_isnull[i] = slot->tts_isnull[off];
+
+		if (slot->tts_isnull[off])
+		{
+			state->prev_values[i] = (Datum) 0;
+		}
+		else
+		{
+			state->prev_values[i] = datumCopy(slot->tts_values[off], attr->attbyval, attr->attlen);
+		}
+	}
+
+	MemoryContextSwitchTo(oldmcxt);
+
+	state->has_prev = true;
+
+	return true;
+}
+
+/*
+ * Write the compressed rows kept in memory, and the rows compressed after
+ * them, to the compressed relation.
+ */
+static void
+conversion_write_pending(ConversionState *state)
+{
+	ListCell *lc;
+
+	state->writer.insert_func = NULL;
+	state->writer.insert_arg = NULL;
+
+	foreach (lc, state->pending)
+	{
+		bulk_writer_insert(&state->writer, lfirst(lc));
+	}
+
+	state->pending = NIL;
+	state->pending_size = 0;
+	MemoryContextReset(state->pending_mcxt);
+}
+
+/*
+ * Keep a compressed row in memory instead of writing it.
+ */
+static void
+conversion_keep_compressed_row(BulkWriter *writer, HeapTuple tuple)
+{
+	ConversionState *state = writer->insert_arg;
+	MemoryContext oldmcxt = MemoryContextSwitchTo(state->pending_mcxt);
+
+	state->pending = lappend(state->pending, heap_copytuple(tuple));
+	state->pending_size += HEAPTUPLESIZE + tuple->t_len;
+	MemoryContextSwitchTo(oldmcxt);
+
+	if (state->pending_size > (Size) maintenance_work_mem * 1024)
+	{
+		conversion_write_pending(state);
+	}
+}
+
+/*
+ * Move the rows compressed so far into the tuplesort, for a row that comes
+ * out of order.
+ *
+ * If the compressed rows were already written, since they did not fit in
+ * memory, the open compressed row is finished, so that the sorted rows
+ * start a new one.
+ */
+static void
+conversion_sort_compressed_rows(ConversionState *state, TupleDesc tupdesc)
+{
+	RowCompressor *row_compressor = &state->row_compressor;
+	ListCell *lc;
+
+	if (row_compressor->rows_compressed_into_current_value > 0)
+	{
+		row_compressor_flush(row_compressor, &state->writer, true);
+	}
+
+	if (state->writer.insert_func == NULL)
+	{
+		return;
+	}
+
+	RowDecompressor decompressor = build_decompressor(RelationGetDescr(state->compressed_rel),
+													  tupdesc,
+													  RelationGetRelid(state->compressed_rel),
+													  state->relid);
+
+	foreach (lc, state->pending)
+	{
+		row_decompressor_set_compressed_tuple(&decompressor, lfirst(lc));
+		row_decompressor_decompress_row_to_tuplesort(&decompressor, state->tuplesortstate);
+	}
+
+	row_decompressor_close(&decompressor);
+
+	state->pending = NIL;
+	state->pending_size = 0;
+	MemoryContextReset(state->pending_mcxt);
+	state->writer.insert_func = NULL;
+	state->writer.insert_arg = NULL;
+
+	/* The rows will be compressed again after sorting */
+	row_compressor_reset(row_compressor);
+	row_compressor->rowcnt_pre_compression = 0;
+	row_compressor->num_compressed_rows = 0;
+	row_compressor->observ_acc = state->initial_stats;
+}
+
+/*
+ * Start compressing the rows of the converted table, into its compressed
+ * relation, which the conversion created.
+ */
+static void
+conversion_start_compressing(ConversionState *state, TupleDesc tupdesc)
+{
+	MemoryContext oldmcxt = MemoryContextSwitchTo(state->mcxt);
+	const CompressionSettings *settings = ts_compression_settings_get(state->relid);
+
+	state->compressed_rel = table_open(settings->fd.compress_relid, RowExclusiveLock);
+	row_compressor_init(&state->row_compressor,
+						settings,
+						tupdesc,
+						RelationGetDescr(state->compressed_rel));
+	state->initial_stats = state->row_compressor.observ_acc;
+	state->writer = bulk_writer_build(state->compressed_rel, HEAP_INSERT_FROZEN);
+	state->compressing = true;
+	MemoryContextSwitchTo(oldmcxt);
+}
 
 static void
 hypercore_tuple_insert(Relation relation, TupleTableSlot *slot, CommandId cid,
@@ -2194,6 +2402,31 @@ hypercore_tuple_insert(Relation relation, TupleTableSlot *slot, CommandId cid,
 	{
 		if (conversionstate->tuplesortstate)
 		{
+			if (conversionstate->in_order)
+			{
+				if (conversion_row_in_order(conversionstate, slot))
+				{
+					if (!conversionstate->compressing)
+					{
+						conversion_start_compressing(conversionstate, RelationGetDescr(relation));
+						conversionstate->writer.insert_func = conversion_keep_compressed_row;
+						conversionstate->writer.insert_arg = conversionstate;
+					}
+
+					row_compressor_process_ordered_slot(&conversionstate->row_compressor,
+														slot,
+														&conversionstate->writer);
+					return;
+				}
+
+				conversionstate->in_order = false;
+
+				if (conversionstate->compressing)
+				{
+					conversion_sort_compressed_rows(conversionstate, RelationGetDescr(relation));
+				}
+			}
+
 			tuplesort_puttupleslot(conversionstate->tuplesortstate, slot);
 			return;
 		}
@@ -4462,6 +4695,49 @@ conversionstate_create(const HypercoreInfo *hcinfo, const Relation rel)
 	state->tuplesortstate = tuplesortstate;
 	Assert(state->tuplesortstate);
 	state->relid = RelationGetRelid(rel);
+	state->in_order = true;
+	state->has_prev = false;
+	state->compressing = false;
+	state->compressed_rel = NULL;
+	state->pending = NIL;
+	state->pending_size = 0;
+	state->pending_mcxt =
+		AllocSetContextCreate(mcxt, "Conversion compressed rows", ALLOCSET_DEFAULT_SIZES);
+	state->prev_mcxt_index = 0;
+	state->prev_mcxt[0] = AllocSetContextCreate(mcxt, "Conversion row keys", ALLOCSET_SMALL_SIZES);
+	state->prev_mcxt[1] = AllocSetContextCreate(mcxt, "Conversion row keys", ALLOCSET_SMALL_SIZES);
+
+	{
+		MemoryContext keymcxt = MemoryContextSwitchTo(mcxt);
+		Oid *sort_operators;
+		Oid *sort_collations;
+		bool *nulls_first;
+
+		state->nkeys =
+			compression_get_sort_keys(settings,
+									  RelationGetRelid(rel),
+									  COMPRESSION_SORT_SEGMENTBY | COMPRESSION_SORT_ORDERBY,
+									  &state->keys,
+									  &sort_operators,
+									  &sort_collations,
+									  &nulls_first);
+		state->sortkeys = palloc0(sizeof(SortSupportData) * Max(state->nkeys, 1));
+		state->prev_values = palloc(sizeof(Datum) * Max(state->nkeys, 1));
+		state->prev_isnull = palloc(sizeof(bool) * Max(state->nkeys, 1));
+
+		for (int i = 0; i < state->nkeys; i++)
+		{
+			SortSupport ssup = &state->sortkeys[i];
+
+			ssup->ssup_cxt = mcxt;
+			ssup->ssup_collation = sort_collations[i];
+			ssup->ssup_nulls_first = nulls_first[i];
+			PrepareSortSupportFromOrderingOp(sort_operators[i], ssup);
+		}
+
+		MemoryContextSwitchTo(keymcxt);
+	}
+
 	state->cb.arg = state;
 	state->cb.func = conversionstate_cleanup;
 	conversionstate = state;
@@ -4620,29 +4896,32 @@ convert_to_hypercore_finish(Oid relid)
 
 	/*
 	 * The compressed chunk should have been created in
-	 * convert_to_hypercore_start() if it didn't already exist.
+	 * convert_to_hypercore_start() if it didn't already exist. The rows that
+	 * came in order are already compressed into it.
 	 */
-	Oid compressed_relid = ts_relation_get_compressed_relid(chunk->fd.relid);
-	Relation compressed_rel = table_open(compressed_relid, RowExclusiveLock);
-	const CompressionSettings *settings = ts_compression_settings_get(conversionstate->relid);
-	RowCompressor row_compressor;
+	if (!conversionstate->compressing)
+	{
+		conversion_start_compressing(conversionstate, RelationGetDescr(relation));
+	}
+	else if (conversionstate->writer.insert_func != NULL)
+	{
+		conversion_write_pending(conversionstate);
+	}
 
-	Assert(settings->fd.relid == RelationGetRelid(relation));
-	Assert(settings->fd.compress_relid == RelationGetRelid(compressed_rel));
+	Relation compressed_rel = conversionstate->compressed_rel;
+	RowCompressor *row_compressor = &conversionstate->row_compressor;
+	BulkWriter *writer = &conversionstate->writer;
 
-	row_compressor_init(&row_compressor,
-						settings,
-						RelationGetDescr(relation),
-						RelationGetDescr(compressed_rel));
-	BulkWriter writer = bulk_writer_build(compressed_rel, HEAP_INSERT_FROZEN);
+	Assert(ts_relation_get_compressed_relid(chunk->fd.relid) == RelationGetRelid(compressed_rel));
+	Oid compressed_relid = RelationGetRelid(compressed_rel);
 
-	row_compressor_append_sorted_rows(&row_compressor,
+	row_compressor_append_sorted_rows(row_compressor,
 									  conversionstate->tuplesortstate,
 									  compressed_rel,
-									  &writer);
+									  writer);
 
-	row_compressor_close(&row_compressor);
-	bulk_writer_close(&writer);
+	row_compressor_close(row_compressor);
+	bulk_writer_close(writer);
 	tuplesort_end(conversionstate->tuplesortstate);
 	conversionstate->tuplesortstate = NULL;
 
@@ -4666,9 +4945,9 @@ convert_to_hypercore_finish(Oid relid)
 	create_compression_relation_size_stats(chunk->fd.id,
 										   compressed_relid,
 										   &conversionstate->before_size,
-										   row_compressor.rowcnt_pre_compression,
-										   row_compressor.num_compressed_rows,
-										   row_compressor.num_compressed_rows);
+										   row_compressor->rowcnt_pre_compression,
+										   row_compressor->num_compressed_rows,
+										   row_compressor->num_compressed_rows);
 
 	MemoryContextDelete(conversionstate->mcxt);
 	/* Deleting the memorycontext should reset the global conversionstate pointer to NULL */
