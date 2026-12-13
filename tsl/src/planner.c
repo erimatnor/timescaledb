@@ -62,12 +62,16 @@ tsl_create_upper_paths_hook(PlannerInfo *root, UpperRelationKind stage, RelOptIn
 		switch (stage)
 		{
 			case UPPERREL_GROUP_AGG:
+				vector_agg_tam_add_serial_path(root, input_rel, output_rel, extra);
+
 				if (ts_guc_enable_chunkwise_aggregation && input_rel != NULL &&
 					!IS_DUMMY_REL(input_rel) && output_rel != NULL &&
 					involves_hypertable(root, input_rel))
 				{
 					tsl_pushdown_partial_agg(root, ht, input_rel, output_rel, extra);
 				}
+
+				vector_agg_tam_adjust_paths(root, input_rel, output_rel, extra);
 
 				if (root->numOrderedAggs && !IS_DUMMY_REL(input_rel) && output_rel != NULL)
 				{

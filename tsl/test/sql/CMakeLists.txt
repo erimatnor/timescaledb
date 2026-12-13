@@ -217,6 +217,7 @@ if(CMAKE_BUILD_TYPE MATCHES Debug)
     hypercore_sbtree.sql
     hypercore_sbtree_text.sql
     hypercore_bloom.sql
+    hypercore_agg_cost.sql
     hypercore_segment_summary.sql
     hypercore_sparse_indexes.sql
     hypercore_unique.sql

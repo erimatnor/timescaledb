@@ -1288,6 +1288,7 @@ arrow_scan_cost_info_init(PlannerInfo *root, RelOptInfo *rel, ArrowScanCostInfo 
 	}
 
 	info->num_filter_columns = bms_num_members(filter_attnos);
+	info->filter_attnos = filter_attnos;
 	info->has_row_filters = vectorized_quals != NIL || row_quals != NIL;
 	RelationClose(relation);
 
@@ -1353,6 +1354,79 @@ arrow_scan_segments_cost(const ArrowScanCostInfo *info, double segments, double 
 		   output_rows *
 			   (info->has_row_filters ? ARROW_SCAN_ROW_COST : ARROW_SCAN_UNFILTERED_ROW_COST) +
 		   rowstore_rows * (cpu_tuple_cost + info->qual_cost);
+}
+
+/*
+ * Cost of a step of the vectorized aggregation per row, which adds a value
+ * to an aggregate. The aggregation processes the
+ * decoded values of a segment in bulk, which is a fraction of the cost of
+ * calling an aggregate's transition function for a row.
+ */
+#define ARROW_SCAN_VECTOR_AGG_ROW_COST (0.1 * cpu_operator_cost)
+
+/*
+ * Cost of a scan with an aggregation that VectorAgg does on its segments
+ * (see vector_agg_tam_adjust_paths()).
+ *
+ * VectorAgg aggregates the segments that pass the filters in bulk instead of
+ * the scan returning their rows: it decodes the columns that the filters and
+ * the aggregation read, and takes a step per row for each of the
+ * num_row_steps aggregates that read the rows. The
+ * rowstore rows are aggregated one by one. The attnos are the columns that
+ * the aggregation reads, offset by FirstLowInvalidHeapAttributeNumber.
+ */
+Cost
+arrow_scan_vector_agg_cost(PlannerInfo *root, const Path *path, const Bitmapset *attnos,
+						   int num_row_steps)
+{
+	RelOptInfo *rel = path->parent;
+	RangeTblEntry *rte = planner_rt_fetch(rel->relid, root);
+	Relation relation = RelationIdGetRelation(rte->relid);
+	const HypercoreInfo *hcinfo = RelationGetHypercoreInfo(relation);
+	ArrowScanCostInfo info;
+	int num_columns;
+	int x = -1;
+
+	arrow_scan_cost_info_init(root, rel, &info);
+
+	/* The columns to decode, besides the ones of the filters */
+	num_columns = info.num_filter_columns;
+
+	while ((x = bms_next_member(attnos, x)) >= 0)
+	{
+		const AttrNumber attno = x + FirstLowInvalidHeapAttributeNumber;
+
+		if (attno > 0 && attno <= hcinfo->num_columns &&
+			!hcinfo->columns[AttrNumberGetAttrOffset(attno)].is_segmentby &&
+			!bms_is_member(x, info.filter_attnos))
+		{
+			num_columns++;
+		}
+	}
+
+	RelationClose(relation);
+
+	const double segments =
+		arrow_scan_estimate_segments(root,
+									 rel,
+									 &info,
+									 list_concat(list_concat_copy(info.segmentby_quals,
+																  info.minmax_quals),
+												 info.bloom_quals));
+	const double segment_rows = segments * info.segment_rows;
+	const double filtered_rows = Min(segment_rows, info.filtered_rows);
+	const double output_rows = Min(filtered_rows, info.output_rows);
+	Cost cpu_run_cost = info.num_segments * (info.num_scankeys + list_length(info.bloom_quals)) *
+							cpu_operator_cost +
+						segments * (ARROW_SCAN_SEGMENT_COST + info.segment_qual_cost) +
+						segment_rows * num_columns * ARROW_SCAN_DECODE_COST +
+						filtered_rows * info.row_qual_cost +
+						output_rows * num_row_steps * ARROW_SCAN_VECTOR_AGG_ROW_COST +
+						info.rowstore_rows * (cpu_tuple_cost + info.qual_cost);
+
+	cpu_run_cost /= arrow_scan_parallel_divisor(path);
+
+	return seq_page_cost * rel->pages + cpu_run_cost;
 }
 
 /*

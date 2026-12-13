@@ -538,6 +538,20 @@ is_arrow_scan_segment_summary(const Plan *plan)
 	return is_arrow_scan(plan) && ((const CustomScan *) plan)->custom_private != NIL;
 }
 
+static CustomPathMethods arrow_scan_path_methods;
+
+/*
+ * Check if the path is an ArrowScan that outputs the rows of the segments,
+ * which VectorAgg can aggregate.
+ */
+bool
+is_arrow_scan_path(const Path *path)
+{
+	return IsA(path, CustomPath) &&
+		   ((const CustomPath *) path)->methods == &arrow_scan_path_methods &&
+		   ((const ArrowScanPath *) path)->segment_summary == 0;
+}
+
 typedef struct VectorQualInfoHypercore
 {
 	VectorQualInfo vqinfo;

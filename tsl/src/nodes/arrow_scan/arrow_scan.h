@@ -40,6 +40,7 @@ extern void arrow_scan_add_sorted_path(PlannerInfo *root, RelOptInfo *rel, Path 
 									   List *pathkeys);
 extern bool is_arrow_scan(const Plan *plan);
 extern bool is_arrow_scan_segment_summary(const Plan *plan);
+extern bool is_arrow_scan_path(const Path *path);
 extern void _arrow_scan_init(void);
 
 #endif /* TIMESCALEDB_ARROW_SCAN_H */

@@ -12,16 +12,18 @@
 #include "nodes/columnar_scan/vector_quals.h"
 #include "plan.h"
 
+/*
+ * Build the info about the vectorizable columns of the Hypercore TAM
+ * relation with the given range table index.
+ */
 void
-vectoragg_plan_tam(Plan *childplan, const List *rtable, VectorQualInfo *vqi)
+vectoragg_tam_vqinfo(Oid relid, Index rti, VectorQualInfo *vqi)
 {
-	const CustomScan *customscan = castNode(CustomScan, childplan);
-	RangeTblEntry *rte = rt_fetch(customscan->scan.scanrelid, rtable);
-	Relation rel = table_open(rte->relid, AccessShareLock);
+	Relation rel = table_open(relid, AccessShareLock);
 	const HypercoreInfo *hinfo = RelationGetHypercoreInfo(rel);
 
 	*vqi = (VectorQualInfo){
-		.rti = customscan->scan.scanrelid,
+		.rti = rti,
 		.maxattno = hinfo->num_columns,
 		.vector_attrs = (bool *) palloc0(sizeof(bool) * (hinfo->num_columns + 1)),
 		.segmentby_attrs = (bool *) palloc0(sizeof(bool) * (hinfo->num_columns + 1)),
@@ -48,4 +50,13 @@ vectoragg_plan_tam(Plan *childplan, const List *rtable, VectorQualInfo *vqi)
 	}
 
 	table_close(rel, NoLock);
+}
+
+void
+vectoragg_plan_tam(Plan *childplan, const List *rtable, VectorQualInfo *vqi)
+{
+	const CustomScan *customscan = castNode(CustomScan, childplan);
+	RangeTblEntry *rte = rt_fetch(customscan->scan.scanrelid, rtable);
+
+	vectoragg_tam_vqinfo(rte->relid, customscan->scan.scanrelid, vqi);
 }

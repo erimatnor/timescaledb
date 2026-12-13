@@ -367,7 +367,8 @@ can_vectorize_aggref(const VectorQualInfo *vqinfo, Aggref *aggref)
  * What vectorized grouping strategy we can use for the given grouping columns.
  */
 static VectorAggGroupingType
-get_vectorized_grouping_type(const VectorQualInfo *vqinfo, Agg *agg, List *resolved_targetlist)
+get_vectorized_grouping_type(const VectorQualInfo *vqinfo, int num_agg_grouping_columns,
+							 List *resolved_targetlist)
 {
 	/*
 	 * The Agg->numCols value can be less than the number of the non-aggregated
@@ -436,7 +437,7 @@ get_vectorized_grouping_type(const VectorQualInfo *vqinfo, Agg *agg, List *resol
 		Ensure(typlen != 0, "invalid zero typlen for type %d", single_grouping_var_type);
 	}
 
-	Assert(num_grouping_columns >= agg->numCols);
+	Assert(num_grouping_columns >= num_agg_grouping_columns);
 
 	/*
 	 * We support vectorized aggregation without grouping.
@@ -506,6 +507,70 @@ get_vectorized_grouping_type(const VectorQualInfo *vqinfo, Agg *agg, List *resol
 #else
 	return VAGT_Invalid;
 #endif
+}
+
+/*
+ * Check while planning whether VectorAgg will replace an aggregation over a
+ * scan of the given Hypercore TAM relation, following the checks of
+ * insert_vector_agg() on the plan. The grouping expressions and the
+ * aggregates refer to the relation. Returns the grouping strategy that
+ * VectorAgg will use, or VAGT_Invalid if it can't replace the aggregation.
+ */
+VectorAggGroupingType
+vector_agg_tam_grouping_type(PlannerInfo *root, RelOptInfo *rel, List *grouping_exprs,
+							 List *aggrefs)
+{
+	RangeTblEntry *rte = planner_rt_fetch(rel->relid, root);
+	VectorQualInfo vqinfo;
+	List *tlist = NIL;
+	ListCell *lc;
+
+	vectoragg_tam_vqinfo(rte->relid, rel->relid, &vqinfo);
+
+	/*
+	 * VectorAgg evaluates the quals that the scan doesn't filter on in the
+	 * columnar pipeline, so all of them must be vectorizable.
+	 */
+	foreach (lc, rel->baserestrictinfo)
+	{
+		RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
+		Node *clause = copyObject((Node *) rinfo->clause);
+
+		if (rinfo->pseudoconstant)
+		{
+			continue;
+		}
+
+		if (vector_qual_make(clause, &vqinfo) == NULL && !is_vector_expr(&vqinfo, (Expr *) clause))
+		{
+			return VAGT_Invalid;
+		}
+	}
+
+	foreach (lc, grouping_exprs)
+	{
+		tlist =
+			lappend(tlist,
+					makeTargetEntry(copyObject(lfirst(lc)), list_length(tlist) + 1, NULL, false));
+	}
+
+	const VectorAggGroupingType grouping_type = get_vectorized_grouping_type(&vqinfo, 0, tlist);
+
+	if (grouping_type == VAGT_Invalid)
+	{
+		return VAGT_Invalid;
+	}
+
+	/* The checks of the aggregates can change them, so check copies */
+	foreach (lc, aggrefs)
+	{
+		if (!can_vectorize_aggref(&vqinfo, copyObject(lfirst_node(Aggref, lc))))
+		{
+			return VAGT_Invalid;
+		}
+	}
+
+	return grouping_type;
 }
 
 typedef struct HasVectorAggContext
@@ -813,7 +878,7 @@ insert_vector_agg(Plan *plan, void *context)
 				 ts_resolve_outer_special_vars((Node *) partial_agg_targetlist, aggregation_input));
 
 	const VectorAggGroupingType grouping_type =
-		get_vectorized_grouping_type(&vqinfo, agg, resolved_targetlist);
+		get_vectorized_grouping_type(&vqinfo, agg->numCols, resolved_targetlist);
 	if (grouping_type == VAGT_Invalid)
 	{
 		/* The grouping is not vectorizable. */
