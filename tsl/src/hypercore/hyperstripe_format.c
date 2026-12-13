@@ -429,6 +429,15 @@ hs_dirmap_read(Relation rel, uint32 *ndirpages, uint32 *nstripes)
  *
  * An entry added after the metapage is read is missed, which is fine: the
  * transaction that adds it is not visible to the caller's snapshot.
+ *
+ * This copies the whole directory, which is bounded by HS_DIRMAP_MAX at
+ * about 3.4 MiB. Every scan does it when it begins, and so does a TID
+ * lookup whose stripe is not in its copy, however few stripes they touch.
+ * That is cheap while relations have few stripes.
+ *
+ * TODO: With many stripes, look up single TIDs with hs_directory_lookup(),
+ * which reads two pages, and let scans walk the directory pages one at a
+ * time instead of copying them.
  */
 HyperstripeDirectory *
 hs_directory_read(Relation rel, MemoryContext mcxt)

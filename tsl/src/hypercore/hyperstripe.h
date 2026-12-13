@@ -179,6 +179,13 @@ typedef struct HyperstripeSettingsHeader
  * The map of the directory pages, after the settings: the block of each
  * directory page and the row id of its first entry, in row id order. A
  * lookup by row id reads the metapage and one directory page.
+ *
+ * The map caps the directory: with 8 kB pages it has room for 441 directory
+ * pages of 84 entries each, so a relation has at most 37044 stripes, and
+ * adding one more fails until the relation is rewritten. A full directory
+ * takes about 3.4 MiB in memory. One conversion writes one stripe, so the
+ * cap only matters once stripes are added incrementally, and merging small
+ * stripes is needed before that.
  */
 typedef struct HyperstripeDirMapEntry
 {
