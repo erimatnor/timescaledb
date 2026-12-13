@@ -232,6 +232,7 @@ extern const struct ColumnCompressionSettings *arrow_slot_get_column_settings(Tu
 																			  AttrNumber attno);
 
 /* Interface of storage backends */
+extern void arrow_slot_set_storage(TupleTableSlot *slot, const ArrowSlotStorageOps *ops);
 extern TupleTableSlot *arrow_slot_store_noncompressed(TupleTableSlot *slot);
 extern TupleTableSlot *arrow_slot_store_segment(TupleTableSlot *slot, uint64 segment_key,
 												BlockNumber tid_block, uint8 tid_row_bits,

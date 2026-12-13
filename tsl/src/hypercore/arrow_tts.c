@@ -148,6 +148,71 @@ tts_arrow_release(TupleTableSlot *slot)
 }
 
 /*
+ * Set the storage backend of the slot. A table access method calls this
+ * before storing a segment, so that the scan node that made the slot need
+ * not know where the relation keeps its segments.
+ *
+ * Changing the backend clears the slot and empties its own arrow cache.
+ */
+void
+arrow_slot_set_storage(TupleTableSlot *slot, const ArrowSlotStorageOps *ops)
+{
+	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
+
+	Assert(TTS_IS_ARROWTUPLE(slot));
+
+	if (likely(aslot->storage_ops == ops))
+	{
+		return;
+	}
+
+	const int natts = slot->tts_tupleDescriptor->natts;
+	bool *referenced_attrs = NULL;
+	int16 *referenced_attoffs = NULL;
+	Bitmapset *index_attrs = bms_copy(aslot->index_attrs);
+
+	ExecClearTuple(slot);
+	arrow_slot_release_cache_entry(aslot);
+
+	/* The referenced attributes are in the memory of the slot's own cache */
+	if (aslot->referenced_attrs != NULL)
+	{
+		referenced_attrs = palloc(sizeof(bool) * natts);
+		referenced_attoffs = palloc(sizeof(int16) * natts);
+		memcpy(referenced_attrs, aslot->referenced_attrs, sizeof(bool) * natts);
+		memcpy(referenced_attoffs, aslot->referenced_attoffs, sizeof(int16) * natts);
+	}
+
+	/* The backend's state can be in the memory of the slot's own cache */
+	aslot->storage_ops->release(aslot);
+	aslot->segment = NULL;
+	arrow_column_cache_release(&aslot->arrow_cache);
+	arrow_column_cache_init(&aslot->arrow_cache, slot->tts_mcxt);
+	memset(aslot->segmentby_attrs, 0, sizeof(bool) * natts);
+	aslot->segment_key = 0;
+
+	MemoryContext oldmcxt = MemoryContextSwitchTo(aslot->arrow_cache.mcxt);
+	aslot->index_attrs = bms_copy(index_attrs);
+
+	if (referenced_attrs != NULL)
+	{
+		aslot->referenced_attrs = palloc(sizeof(bool) * natts);
+		aslot->referenced_attoffs = palloc(sizeof(int16) * natts);
+		memcpy(aslot->referenced_attrs, referenced_attrs, sizeof(bool) * natts);
+		memcpy(aslot->referenced_attoffs, referenced_attoffs, sizeof(int16) * natts);
+		pfree(referenced_attrs);
+		pfree(referenced_attoffs);
+	}
+
+	MemoryContextSwitchTo(oldmcxt);
+	bms_free(index_attrs);
+
+	aslot->storage_ops = ops;
+	aslot->storage = NULL;
+	ops->init(aslot);
+}
+
+/*
  * Clear only parent, but not child slots.
  */
 static void
