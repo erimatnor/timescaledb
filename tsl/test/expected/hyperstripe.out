@@ -520,3 +520,55 @@ SELECT count(*), sum(value) FROM mt;
  50001 | 1250024999
 
 DROP TABLE mt;
+-- Every segment has the min and max of each column that is neither
+-- segmentby nor orderby, if its type is fixed-width and ordered, so that
+-- filters on the column skip segments and min() and max() read only the
+-- metadata
+CREATE TABLE minmax(time timestamptz NOT NULL, device int, reading float8, label text);
+INSERT INTO minmax
+SELECT t, d, extract(epoch FROM t - '2024-01-01') / 10, 'label ' || d
+FROM generate_series('2024-01-01'::timestamptz, '2024-01-02', interval '10 seconds') t,
+     generate_series(1, 4) d;
+ALTER TABLE minmax SET ACCESS METHOD hyperstripe;
+SET max_parallel_workers_per_gather = 0;
+-- Only segments with readings above 8000 are decompressed, so the filter
+-- removes rows of the segments on the boundary only
+EXPLAIN (analyze, costs off, timing off, summary off, buffers off)
+SELECT count(*) FROM minmax WHERE reading > 8000;
+--- QUERY PLAN ---
+ Finalize Aggregate (actual rows=1.00 loops=1)
+   ->  Custom Scan (VectorAgg) (actual rows=1.00 loops=1)
+         ->  Custom Scan (ArrowScan) on minmax (actual rows=2560.00 loops=1)
+               Scankey: (reading > '8000'::double precision)
+               Vectorized Filter: (reading > '8000'::double precision)
+               Rows Removed by Filter: 1440
+
+SELECT count(*) FROM minmax WHERE reading > 8000;
+ count 
+-------
+  2560
+
+EXPLAIN (costs off) SELECT min(reading), max(reading) FROM minmax;
+--- QUERY PLAN ---
+ Aggregate
+   ->  Custom Scan (ArrowScan) on minmax
+         Segment Summary: min, max
+
+SELECT min(reading), max(reading) FROM minmax;
+ min | max  
+-----+------
+   0 | 8640
+
+-- Text columns have no min and max, so their aggregates read the values
+EXPLAIN (costs off) SELECT max(label) FROM minmax;
+--- QUERY PLAN ---
+ Aggregate
+   ->  Custom Scan (ArrowScan) on minmax
+
+SELECT max(label) FROM minmax;
+   max   
+---------
+ label 4
+
+RESET max_parallel_workers_per_gather;
+DROP TABLE minmax;

@@ -115,6 +115,74 @@ hs_ensure_metapage_cached(Relation rel)
 	}
 }
 
+static bool
+hs_settings_has_column(const AttrNumber *attnos, int n, AttrNumber attnum)
+{
+	for (int i = 0; i < n; i++)
+	{
+		if (attnos[i] == attnum)
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/*
+ * Every segment of a stripe has the min and max of each column that is not
+ * a segmentby or orderby column, so that scans can skip segments by any
+ * column without the user picking sparse indexes. A stripe records its own
+ * schema, so stripes written before a column got its min and max are read
+ * as before.
+ *
+ * Only fixed-width types with a btree ordering get them. The values of
+ * variable-width types can be large, and the footer has them for every
+ * segment.
+ */
+static Jsonb *
+hs_default_sparse_index(Relation rel, const HyperstripeSettings *hs)
+{
+	const TupleDesc tupdesc = RelationGetDescr(rel);
+	JsonbInState parse_state = { 0 };
+	bool has_object = false;
+
+	pushJsonbValueCompat(&parse_state, WJB_BEGIN_ARRAY, NULL);
+
+	for (int i = 0; i < tupdesc->natts; i++)
+	{
+		const Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
+
+		if (attr->attisdropped || attr->attlen <= 0 ||
+			hs_settings_has_column(hs->segmentby, hs->nsegmentby, attr->attnum) ||
+			hs_settings_has_column(hs->orderby, hs->norderby, attr->attnum))
+		{
+			continue;
+		}
+
+		const TypeCacheEntry *tce = lookup_type_cache(attr->atttypid, TYPECACHE_LT_OPR);
+
+		if (!OidIsValid(tce->lt_opr))
+		{
+			continue;
+		}
+
+		MinmaxIndexColumnConfig config = {
+			.base = {
+				.type = _SparseIndexTypeEnumMinmax,
+				.source = _SparseIndexSourceEnumDefault,
+			},
+			.col = NameStr(attr->attname),
+		};
+		ts_convert_sparse_index_config_to_jsonb(&parse_state, &config.base);
+		has_object = true;
+	}
+
+	pushJsonbValueCompat(&parse_state, WJB_END_ARRAY, NULL);
+
+	return has_object ? JsonbValueToJsonb(parse_state.result) : NULL;
+}
+
 /*
  * Make compression settings for the compressor and the HypercoreInfo from
  * the settings of a hyperstripe relation. They live only in memory: the
@@ -150,6 +218,8 @@ hs_make_compression_settings(Relation rel, const HyperstripeSettings *hs)
 		settings->fd.orderby_nullsfirst =
 			ts_array_add_element_bool(settings->fd.orderby_nullsfirst, hs->orderby_nullsfirst[i]);
 	}
+
+	settings->fd.index = hs_default_sparse_index(rel, hs);
 
 	/* Min and max of the orderby columns */
 	settings->fd.index = ts_add_orderby_sparse_index(settings);

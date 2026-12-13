@@ -299,3 +299,27 @@ ON mt.time = s.t WHEN MATCHED THEN UPDATE SET value = 0;
 \set ON_ERROR_STOP 1
 SELECT count(*), sum(value) FROM mt;
 DROP TABLE mt;
+
+-- Every segment has the min and max of each column that is neither
+-- segmentby nor orderby, if its type is fixed-width and ordered, so that
+-- filters on the column skip segments and min() and max() read only the
+-- metadata
+CREATE TABLE minmax(time timestamptz NOT NULL, device int, reading float8, label text);
+INSERT INTO minmax
+SELECT t, d, extract(epoch FROM t - '2024-01-01') / 10, 'label ' || d
+FROM generate_series('2024-01-01'::timestamptz, '2024-01-02', interval '10 seconds') t,
+     generate_series(1, 4) d;
+ALTER TABLE minmax SET ACCESS METHOD hyperstripe;
+SET max_parallel_workers_per_gather = 0;
+-- Only segments with readings above 8000 are decompressed, so the filter
+-- removes rows of the segments on the boundary only
+EXPLAIN (analyze, costs off, timing off, summary off, buffers off)
+SELECT count(*) FROM minmax WHERE reading > 8000;
+SELECT count(*) FROM minmax WHERE reading > 8000;
+EXPLAIN (costs off) SELECT min(reading), max(reading) FROM minmax;
+SELECT min(reading), max(reading) FROM minmax;
+-- Text columns have no min and max, so their aggregates read the values
+EXPLAIN (costs off) SELECT max(label) FROM minmax;
+SELECT max(label) FROM minmax;
+RESET max_parallel_workers_per_gather;
+DROP TABLE minmax;
