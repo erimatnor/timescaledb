@@ -128,10 +128,15 @@ tam_batch_set_arrow_slot(TamBatchState *state, TupleTableSlot *slot)
 			 * need to be read at all: skip it instead of decompressing it
 			 * (reading it would trigger decompression via slot_getattr).
 			 * Segmentby columns and non-compressed tuples have their value
-			 * already in the slot in Postgres Datum format.
+			 * already in the slot in Postgres Datum format, and so does a
+			 * referenced compressed column that has no data in the segment,
+			 * because all its values are NULL or it was added after the
+			 * segment was compressed.
 			 */
 			if (TTS_IS_ARROWTUPLE(slot) && arrow_slot_is_compressed(slot) &&
-				!aslot->segmentby_attrs[AttrNumberGetAttrOffset(attr->attnum)])
+				!aslot->segmentby_attrs[AttrNumberGetAttrOffset(attr->attnum)] &&
+				aslot->referenced_attrs != NULL &&
+				!aslot->referenced_attrs[AttrNumberGetAttrOffset(attr->attnum)])
 			{
 				column_values->decompression_type = DT_Invalid;
 				continue;
