@@ -2019,6 +2019,18 @@ decompress_chunk_plan_walker(Plan *plan, EState *estate, struct decompress_chunk
 														  ctx->has_onetime_filter));
 
 				/*
+				 * The compressed rows of a Hypercore chunk left after this
+				 * cannot match the scan, so the scan can skip them, like the
+				 * scan of a chunk with the heap access method does.
+				 */
+				if (ts_is_hypercore_am(current_chunk->amoid) &&
+					(IsA(plan, SeqScan) || IsA(plan, IndexScan)))
+				{
+					ctx->ht_state->skip_compressed_scans =
+						lappend(ctx->ht_state->skip_compressed_scans, plan);
+				}
+
+				/*
 				 * For UPDATEs that change a unique key column, also decompress
 				 * the batches that could hold a row with the new key value so
 				 * the unique indexes can detect a conflict (or reject the
@@ -2999,14 +3011,16 @@ direct_delete_prerequisites(ModifyHypertableState *ht_state)
 	}
 
 	/*
-	 * If there are any DELETE row triggers on the hypertable we skip the optimization
-	 * to delete compressed batches directly.
+	 * If there are any DELETE row triggers on the hypertable, or statement
+	 * triggers with a transition table of the deleted rows, we skip the
+	 * optimization to delete compressed batches directly, since the triggers
+	 * need the deleted rows.
 	 */
 	Relation rel = table_open(ht_state->ht->main_table_relid, AccessShareLock);
 	TriggerDesc *trigdesc = rel->trigdesc;
 	bool has_row_trigger =
 		trigdesc != NULL && (trigdesc->trig_delete_before_row || trigdesc->trig_delete_after_row ||
-							 trigdesc->trig_delete_instead_row);
+							 trigdesc->trig_delete_instead_row || trigdesc->trig_delete_old_table);
 	table_close(rel, AccessShareLock);
 	if (has_row_trigger)
 	{

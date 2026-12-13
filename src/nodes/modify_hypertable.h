@@ -72,6 +72,12 @@ typedef struct ModifyHypertableState
 	int deferred_eflags;
 	Plan *deferred_modify_table_subplan;
 
+	/*
+	 * Scans of target chunks with the Hypercore TAM whose compressed rows
+	 * cannot match, since the batches that could match were decompressed.
+	 */
+	List *skip_compressed_scans;
+
 	/* Batched INSERT into chunks with a table access method, see
 	 * insert_batch.c */
 	bool insert_batching;

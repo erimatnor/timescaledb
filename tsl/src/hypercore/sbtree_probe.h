@@ -31,3 +31,4 @@ extern void sbtree_probe_begin(SBTreeProbe *probe, const ScanKeyData *prefix_key
 							   Snapshot snapshot, bool compressed_only);
 extern bool sbtree_probe_next(SBTreeProbe *probe, ItemPointer tid);
 extern void sbtree_probe_end(SBTreeProbe *probe);
+extern void sbtree_probe_set_skip_compressed(SBTreeProbe *probe, bool skip);

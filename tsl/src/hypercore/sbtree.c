@@ -140,6 +140,9 @@ typedef struct SBTreeScanState
 	/* An equality probe on all key columns, instead of the merge */
 	SBTreeProbe *probe;
 	bool probing;
+
+	/* Return only rowstore rows, for a scan that skips compressed rows */
+	bool skip_compressed;
 } SBTreeScanState;
 
 /* ------------------------------------------------------------------------
@@ -1457,6 +1460,7 @@ sbtree_rescan(IndexScanDesc scan, ScanKey scankey, int nscankeys, ScanKey orderb
 			}
 
 			sbtree_probe_begin(state->probe, prefix_keys, value, scan->xs_snapshot, false);
+			sbtree_probe_set_skip_compressed(state->probe, state->skip_compressed);
 			state->probing = true;
 			return;
 		}
@@ -1471,6 +1475,7 @@ sbtree_rescan(IndexScanDesc scan, ScanKey scankey, int nscankeys, ScanKey orderb
 		if (state->merge == NULL)
 		{
 			state->merge = sbtree_merge_begin(state->btree_scan);
+			sbtree_merge_set_skip_compressed(state->merge, state->skip_compressed);
 		}
 
 		sbtree_merge_rescan(state->merge, scankey, nscankeys);
@@ -2421,6 +2426,20 @@ ts_sbtree_scan_set_segment_mode(IndexScanDesc scan)
 	Assert(ts_is_sbtree_index(scan->indexRelation));
 	Assert(state->merge == NULL);
 	state->segment_mode = true;
+}
+
+/*
+ * Make an ordered scan return only rowstore rows. Call it before the first
+ * rescan.
+ */
+void
+ts_sbtree_scan_set_skip_compressed(IndexScanDesc scan)
+{
+	SBTreeScanState *state = scan->opaque;
+
+	Assert(ts_is_sbtree_index(scan->indexRelation));
+	Assert(state->merge == NULL && state->probe == NULL);
+	state->skip_compressed = true;
 }
 
 /* ------------------------------------------------------------------------

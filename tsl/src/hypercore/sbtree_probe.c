@@ -102,6 +102,7 @@ struct SBTreeProbe
 	/* The current probe */
 	bool active;
 	bool compressed_only;
+	bool skip_compressed; /* Return only rowstore rows */
 	int64 value;
 	Snapshot snapshot;
 	Relation crel;
@@ -656,9 +657,22 @@ sbtree_probe_next(SBTreeProbe *probe, ItemPointer tid)
 			continue;
 		}
 
-		probe_segment(probe, &bscan->xs_heaptid);
+		if (!probe->skip_compressed)
+		{
+			probe_segment(probe, &bscan->xs_heaptid);
+		}
 	}
 
 	*tid = probe->matches[probe->next_match++];
 	return true;
+}
+
+/*
+ * Return only the rowstore rows with the key, as for a scan that skips
+ * compressed rows.
+ */
+void
+sbtree_probe_set_skip_compressed(SBTreeProbe *probe, bool skip)
+{
+	probe->skip_compressed = skip;
 }

@@ -28,6 +28,7 @@
 #include <nodes/bitmapset.h>
 #include <nodes/execnodes.h>
 #include <nodes/makefuncs.h>
+#include <nodes/nodeFuncs.h>
 #include <nodes/nodes.h>
 #include <nodes/parsenodes.h>
 #include <nodes/plannodes.h>
@@ -1356,7 +1357,105 @@ typedef struct IndexFetchComprData
 	MemoryContext tuple_cache_mcxt;
 	uint32 tuple_cache_clock;	   /* Counter for least recently used replacement */
 	ArrowColumnCache *arrow_cache; /* Decompressed segments shared with the index AM */
+	bool skip_compressed;		   /* Do not return compressed rows */
 } IndexFetchComprData;
+
+static bool
+skip_compressed_in_scans_walker(PlanState *planstate, void *context)
+{
+	List *scans = context;
+
+	if (planstate == NULL)
+	{
+		return false;
+	}
+
+	if (list_member_ptr(scans, planstate->plan) && !planstate->plan->parallel_aware)
+	{
+		EState *estate = planstate->state;
+
+		if (IsA(planstate, SeqScanState))
+		{
+			ScanState *ss = (ScanState *) planstate;
+
+			if (ss->ss_currentScanDesc == NULL && REL_IS_HYPERCORE(ss->ss_currentRelation))
+			{
+				uint32 flags = 0;
+
+#if PG19_GE
+				if (estate->es_instrument & INSTRUMENT_IO)
+				{
+					flags |= SO_SCAN_INSTRUMENT;
+				}
+#endif
+				ss->ss_currentScanDesc = table_beginscan_compat(ss->ss_currentRelation,
+																estate->es_snapshot,
+																0,
+																NULL,
+																flags);
+				hypercore_scan_set_skip_compressed(ss->ss_currentScanDesc, true);
+			}
+		}
+		else if (IsA(planstate, IndexScanState))
+		{
+			IndexScanState *node = (IndexScanState *) planstate;
+
+			if (node->iss_ScanDesc == NULL && REL_IS_HYPERCORE(node->ss.ss_currentRelation))
+			{
+				/* As in IndexNext() */
+				node->iss_ScanDesc = index_beginscan(node->ss.ss_currentRelation,
+													 node->iss_RelationDesc,
+													 estate->es_snapshot,
+#if PG19_GE
+													 node->iss_Instrument,
+#elif PG18_GE
+													 &node->iss_Instrument,
+#endif
+													 node->iss_NumScanKeys,
+													 node->iss_NumOrderByKeys
+#if PG19_GE
+													 ,
+													 SO_NONE
+#endif
+				);
+				((IndexFetchComprData *) node->iss_ScanDesc->xs_heapfetch)->skip_compressed = true;
+
+				/* A sparse btree can skip the segments without reading them */
+				if (ts_is_sbtree_index(node->iss_RelationDesc))
+				{
+					ts_sbtree_scan_set_skip_compressed(node->iss_ScanDesc);
+				}
+
+				if (node->iss_NumRuntimeKeys == 0 || node->iss_RuntimeKeysReady)
+				{
+					index_rescan(node->iss_ScanDesc,
+								 node->iss_ScanKeys,
+								 node->iss_NumScanKeys,
+								 node->iss_OrderByKeys,
+								 node->iss_NumOrderByKeys);
+				}
+			}
+		}
+	}
+
+	return planstate_tree_walker(planstate, skip_compressed_in_scans_walker, context);
+}
+
+/*
+ * Make the given scans of an UPDATE or DELETE skip compressed rows.
+ *
+ * Before the scans of the target chunks of an UPDATE or DELETE start, the
+ * batches that the scans could match are decompressed. A scan of a chunk
+ * with the heap access method then reads only the decompressed rows, but a
+ * scan of a Hypercore TAM chunk would read the compressed rows too, and
+ * filter them all out. The scans are started here, since the executor
+ * starts them on their first row, with compressed rows skipped.
+ */
+void
+hypercore_skip_compressed_in_scans(PlanState *planstate, List *scans)
+{
+	skip_compressed_in_scans_walker(planstate, scans);
+}
 
 /* Get the first entry of the set that the TID belongs to */
 static inline CompressedTupleCacheEntry *
@@ -1706,6 +1805,12 @@ hypercore_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid, S
 	if (cscan->arrow_cache != NULL)
 	{
 		arrow_slot_set_arrow_cache(slot, cscan->arrow_cache);
+	}
+
+	if (cscan->skip_compressed && is_compressed_tid(tid))
+	{
+		*call_again = false;
+		return false;
 	}
 
 	if (!is_compressed_tid(tid))

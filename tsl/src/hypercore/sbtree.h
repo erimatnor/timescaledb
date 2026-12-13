@@ -16,6 +16,7 @@ extern Datum ts_sbtree_handler(PG_FUNCTION_ARGS);
 extern bool ts_is_sbtree_am(Oid amoid);
 extern bool ts_is_sbtree_index(Relation index);
 extern void ts_sbtree_scan_set_segment_mode(IndexScanDesc scan);
+extern void ts_sbtree_scan_set_skip_compressed(IndexScanDesc scan);
 extern IndexScanDesc sbtree_inner_beginscan(Relation rel, int nkeys);
 
 /* The span bound of a sparse btree: the largest max minus min of an entry */

@@ -26,3 +26,4 @@ extern bool sbtree_merge_needs_recheck(const SBTreeMerge *merge);
 extern bool sbtree_merge_next(SBTreeMerge *merge, IndexScanDesc scan, ScanDirection dir,
 							  ItemPointer tid);
 extern void sbtree_merge_end(SBTreeMerge *merge);
+extern void sbtree_merge_set_skip_compressed(SBTreeMerge *merge, bool skip);

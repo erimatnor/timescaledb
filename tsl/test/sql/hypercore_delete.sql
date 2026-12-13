@@ -123,3 +123,53 @@ select count(*) from metrics;
 delete from metrics where device=10;
 -- Nothing should be deleted and count() should be the same
 select count(*) from metrics;
+
+-- Before the scans of an UPDATE or DELETE start, the batches they can
+-- match are decompressed, so the scans of the target chunks skip the
+-- compressed rows. Rows of other scans of the same chunks, as in a
+-- self-join or a subquery, still include the compressed rows.
+create table skipdml(time timestamptz not null, device int, value float);
+select create_hypertable('skipdml', 'time', create_default_indexes => false);
+alter table skipdml set (timescaledb.compress,
+      timescaledb.compress_segmentby = 'device', timescaledb.compress_orderby = 'time');
+create index skipdml_time_idx on skipdml (time);
+insert into skipdml
+select t, d, d from generate_series('2022-06-01'::timestamptz, '2022-06-03', '10 min') t,
+       generate_series(1, 4) d;
+select count(compress_chunk(ch, hypercore_use_access_method => true))
+from show_chunks('skipdml') ch;
+create table skipdml_copy as select * from skipdml;
+
+-- The scans filter out only the decompressed rows
+begin;
+explain (analyze, costs off, timing off, summary off, buffers off)
+update skipdml set value = value + 1 where device = 1 and value > 1;
+rollback;
+
+begin;
+set local enable_seqscan = false;
+explain (analyze, costs off, timing off, summary off, buffers off)
+update skipdml set value = value + 1
+where device = 2 and time = any(array['2022-06-01 01:00', '2022-06-02 01:05']::timestamptz[]);
+select * from skipdml where value <> device order by time;
+rollback;
+
+-- A self-join, where the other side reads compressed rows
+begin;
+update skipdml s set value = s.value + o.value
+from skipdml o where s.device = 1 and o.device = 2 and s.time = o.time;
+select device, count(*), sum(value) from skipdml group by device order by device;
+rollback;
+
+-- A subquery on the same table, which reads compressed rows
+begin;
+delete from skipdml where device = 3 and value < (select max(value) from skipdml where device = 4);
+select device, count(*) from skipdml group by device order by device;
+rollback;
+
+-- The data is as before
+select count(*) from
+  ((select * from skipdml except all select * from skipdml_copy)
+   union all
+   (select * from skipdml_copy except all select * from skipdml)) diff;
+drop table skipdml, skipdml_copy;

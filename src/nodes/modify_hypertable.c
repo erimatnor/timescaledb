@@ -274,6 +274,14 @@ modify_hypertable_init_child_plan_states(CustomScanState *node)
 		ts_cm_functions->attr_capture_planstate(subplan_state, estate->es_plannedstmt->rtable);
 	}
 
+	if (modify_hypertable_state->skip_compressed_scans != NIL &&
+		ts_cm_functions->hypercore_skip_compressed_in_scans)
+	{
+		ts_cm_functions
+			->hypercore_skip_compressed_in_scans(subplan_state,
+												 modify_hypertable_state->skip_compressed_scans);
+	}
+
 	if (modify_table_state->operation == CMD_INSERT || modify_table_state->operation == CMD_MERGE)
 	{
 		/* setup chunk tuple routing state for INSERT/MERGE */

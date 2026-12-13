@@ -94,6 +94,7 @@ typedef struct CrossModuleFunctions
 	DDLResult (*ddl_command_start)(ProcessUtilityArgs *args);
 	void (*ddl_command_end)(EventTriggerData *trigdata);
 	void (*attr_capture_planstate)(PlanState *planstate, List *rtable);
+	void (*hypercore_skip_compressed_in_scans)(PlanState *planstate, List *scans);
 
 	/*
 	 * Index insertion for rows of a table access method that compresses:

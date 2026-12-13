@@ -198,6 +198,7 @@ typedef struct SBTreePrefixColumn
 struct SBTreeMerge
 {
 	IndexScanDesc btree_scan; /* Inner btree scan, owned by the caller */
+	bool skip_compressed;	  /* Return only rowstore rows */
 	Relation index;
 
 	/* Information about the indexed column, set up on first use */
@@ -1663,6 +1664,11 @@ open_entry(SBTreeMerge *merge, const SBTreeEntry *entry, Snapshot snapshot)
 
 	if (is_compressed_tid(&entry->tid))
 	{
+		if (merge->skip_compressed)
+		{
+			return;
+		}
+
 		run = open_segment(merge, entry, snapshot);
 
 		if (run == NULL)
@@ -2055,11 +2061,13 @@ merge_set_keys(SBTreeMerge *merge, ScanKey keys, int nkeys)
 			continue;
 		}
 
-		if (key->sk_attno < val_attno)
+		if (key->sk_attno < val_attno || merge->skip_compressed)
 		{
 			/*
 			 * A key on a prefix column, including an array key, which the
-			 * inner btree scan evaluates.
+			 * inner btree scan evaluates. Without segments, every entry is a
+			 * rowstore row, whose value is the key of the entry, so the inner
+			 * btree scan evaluates the keys on the value column too.
 			 */
 			merge->inner_keys[merge->ninner_keys++] = *key;
 			continue;
@@ -2469,4 +2477,13 @@ sbtree_merge_end(SBTreeMerge *merge)
 
 	MemoryContextDelete(merge->mcxt);
 	pfree(merge);
+}
+
+/*
+ * Return only the rowstore rows, as for a scan that skips compressed rows.
+ */
+void
+sbtree_merge_set_skip_compressed(SBTreeMerge *merge, bool skip)
+{
+	merge->skip_compressed = skip;
 }
