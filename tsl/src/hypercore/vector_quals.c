@@ -280,6 +280,18 @@ qual_satisfied_by_metadata(Expr *qual, TupleTableSlot *slot)
 		return false;
 	}
 
+	/*
+	 * The min/max metadata of an orderby column leaves out NULL values, which
+	 * pass no strict qual, so the rows pass only if the column cannot be
+	 * NULL. A segmentby value is the value of every row of the segment.
+	 */
+	if (!ccs->is_segmentby &&
+		!TupleDescAttr(slot->tts_tupleDescriptor, AttrNumberGetAttrOffset(var->varattno))
+			 ->attnotnull)
+	{
+		return false;
+	}
+
 	/* The segment's min/max for the qual column (from the segmentby value or
 	 * the metadata, so this does not decompress the column). */
 	Datum minval, maxval;

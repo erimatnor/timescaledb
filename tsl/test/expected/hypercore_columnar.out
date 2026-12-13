@@ -754,3 +754,43 @@ $$, :'chunk'));
 
 drop table readings;
 drop table saved;
+reset timescaledb.debug_enable_columnarscan;
+-- The min/max of an orderby column leaves out NULL values, so a qual that
+-- all non-NULL values of a segment pass must still filter out its NULL rows
+create table nullable_orderby(ts timestamptz not null, v timestamptz, device int);
+select create_hypertable('nullable_orderby', 'ts', create_default_indexes => false);
+       create_hypertable       
+-------------------------------
+ (2,public,nullable_orderby,t)
+
+alter table nullable_orderby set (
+	  timescaledb.compress,
+	  timescaledb.compress_orderby = 'v',
+	  timescaledb.compress_segmentby = 'device'
+);
+insert into nullable_orderby
+select '2022-06-01', case when i % 10 = 0 then null else '2022-01-01'::timestamptz + i * interval '1s' end, 1
+from generate_series(1, 100) i;
+select format('%I.%I', chunk_schema, chunk_name)::regclass as chunk
+  from timescaledb_information.chunks
+ where format('%I.%I', hypertable_schema, hypertable_name)::regclass = 'nullable_orderby'::regclass
+ limit 1 \gset
+alter table :chunk set access method hypercore;
+explain (costs off)
+select * from nullable_orderby where v > '2021-01-01';
+--- QUERY PLAN ---
+ Custom Scan (ArrowScan) on _hyper_2_7_chunk
+   Scankey: (v > 'Fri Jan 01 00:00:00 2021 PST'::timestamp with time zone)
+   Vectorized Filter: (v > 'Fri Jan 01 00:00:00 2021 PST'::timestamp with time zone)
+
+select count(*), count(v) from nullable_orderby where v > '2021-01-01';
+ count | count 
+-------+-------
+    90 |    90
+
+select count(*), count(v) from (select * from nullable_orderby where v > '2021-01-01' offset 0) s;
+ count | count 
+-------+-------
+    90 |    90
+
+drop table nullable_orderby;
