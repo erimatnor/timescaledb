@@ -357,7 +357,7 @@ ts_chunk_constraints_create(const Hypertable *ht, const Chunk *chunk)
 
 	if (newconstrs != NIL)
 	{
-		List PG_USED_FOR_ASSERTS_ONLY *cookedconstrs = NIL;
+		PG_USED_FOR_ASSERTS_ONLY List *cookedconstrs = NIL;
 		Relation rel = table_open(chunk->fd.relid, AccessExclusiveLock);
 		cookedconstrs = AddRelationNewConstraints(rel,
 												  NIL /* List *newColDefaults */,

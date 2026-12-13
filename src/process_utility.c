@@ -5964,7 +5964,7 @@ process_create_trigger_start(ProcessUtilityArgs *args)
 	CreateTrigStmt *stmt = (CreateTrigStmt *) args->parsetree;
 	Cache *hcache;
 	Hypertable *ht;
-	ObjectAddress PG_USED_FOR_ASSERTS_ONLY address;
+	PG_USED_FOR_ASSERTS_ONLY ObjectAddress address;
 	Oid relid = RangeVarGetRelid(stmt->relation, NoLock, true);
 	int16 tgtype;
 

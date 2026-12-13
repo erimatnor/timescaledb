@@ -670,7 +670,7 @@ arrow_slot_project_next(TupleTableSlot *slot, const int16 *attoffs, int nattrs, 
 
 	for (int i = 0; i < nattrs; i++)
 	{
-		bool PG_USED_FOR_ASSERTS_ONLY read =
+		PG_USED_FOR_ASSERTS_ONLY bool read =
 			arrow_attr_reader_read(&aslot->readers[attoffs[i]], index, &values[i], &isnull[i]);
 
 		Assert(read);

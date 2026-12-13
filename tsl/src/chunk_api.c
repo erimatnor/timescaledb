@@ -608,7 +608,7 @@ chunk_attach(PG_FUNCTION_ARGS)
 	Cache *hcache;
 	Hypertable *ht;
 	Hypercube *hc;
-	Chunk PG_USED_FOR_ASSERTS_ONLY *chunk;
+	PG_USED_FOR_ASSERTS_ONLY Chunk *chunk;
 	bool created;
 
 	TS_PREVENT_FUNC_IF_READ_ONLY();

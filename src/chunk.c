@@ -5568,7 +5568,7 @@ void
 ts_chunk_detach_by_relid(Oid relid)
 {
 	ScanIterator iterator = ts_scan_iterator_create(CHUNK, RowExclusiveLock, CurrentMemoryContext);
-	int PG_USED_FOR_ASSERTS_ONLY count;
+	PG_USED_FOR_ASSERTS_ONLY int count;
 
 	Assert(OidIsValid(relid));
 
