@@ -28,16 +28,22 @@
 #include <optimizer/optimizer.h>
 #include <optimizer/paths.h>
 #include <parser/parsetree.h>
+#include <utils/array.h>
 #include <utils/lsyscache.h>
+#include <utils/memutils.h>
 #include <utils/rel.h>
 #include <utils/typcache.h>
 
 #include "arrow_scan_common.h"
+#include "compression/batch_metadata_builder.h"
+#include "compression/sparse_index_bloom1.h"
+#include "expression_utils.h"
 #include "guc.h"
 #include "hypercore/arrow_tts.h"
 #include "hypercore/hypercore_handler.h"
 #include "hypercore/scan_cost.h"
 #include "hypercore/vector_quals.h"
+#include "import/commands/explain.h"
 #include "nodes/columnar_scan/vector_quals.h"
 
 bool
@@ -386,6 +392,327 @@ classify_quals(QualProcessState *qpi, const VectorQualInfo *vqinfo, List *quals,
 	}
 
 	process_segmentby_quals(qpi, qpi->nonvectorized_quals);
+
+	if (ts_guc_enable_sparse_index_bloom)
+	{
+		const HypercoreInfo *hcinfo = RelationGetHypercoreInfo(qpi->rel);
+
+		foreach (lc, quals)
+		{
+			Expr *qual = lfirst(lc);
+			AttrNumber attno;
+			Expr *value;
+			bool is_array;
+
+			if (arrow_scan_bloom_qual_parse(hcinfo, qpi->relid, qual, &attno, &value, &is_array))
+			{
+				qpi->bloom_quals = lappend(qpi->bloom_quals, qual);
+			}
+		}
+	}
+}
+
+/*
+ * Get the Var of an expression if it is a column of the relation with bloom
+ * filter metadata.
+ */
+static Var *
+bloom_column_var(const HypercoreInfo *hcinfo, Index relid, Expr *expr)
+{
+	if (!IsA(expr, Var))
+	{
+		return NULL;
+	}
+
+	Var *var = castNode(Var, expr);
+
+	if ((Index) var->varno != relid || var->varlevelsup != 0 || var->varattno <= 0 ||
+		var->varattno > hcinfo->num_columns)
+	{
+		return NULL;
+	}
+
+	const ColumnCompressionSettings *column =
+		&hcinfo->columns[AttrNumberGetAttrOffset(var->varattno)];
+
+	if (column->is_dropped || !hypercore_column_has_bloom(column))
+	{
+		return NULL;
+	}
+
+	return var;
+}
+
+/*
+ * Check whether the bloom filters of segments can check a qual, which is
+ * one of
+ *
+ *    column = value
+ *    column = ANY(array)
+ *
+ * on a column with bloom filter metadata, where the value has the same value
+ * for all rows of the scan (see arrow_scan_is_runtime_scankey_value()). The
+ * operator must be the hash equality of the column type, with the column's
+ * deterministic collation, since that is how the bloom filter hashes the
+ * values of the column.
+ *
+ * Returns the column, the value and whether the value is an array.
+ */
+bool
+arrow_scan_bloom_qual_parse(const HypercoreInfo *hcinfo, Index relid, Expr *qual, AttrNumber *attno,
+							Expr **value, bool *is_array)
+{
+	Expr *left;
+	Expr *right;
+	Oid opno;
+	Oid inputcollid;
+
+	if (IsA(qual, OpExpr))
+	{
+		const OpExpr *opexpr = castNode(OpExpr, qual);
+
+		if (opexpr->opresulttype != BOOLOID || list_length(opexpr->args) != 2)
+		{
+			return false;
+		}
+
+		left = linitial(opexpr->args);
+		right = lsecond(opexpr->args);
+		opno = opexpr->opno;
+		inputcollid = opexpr->inputcollid;
+		*is_array = false;
+	}
+	else if (IsA(qual, ScalarArrayOpExpr))
+	{
+		const ScalarArrayOpExpr *saop = castNode(ScalarArrayOpExpr, qual);
+
+		if (!saop->useOr)
+		{
+			return false;
+		}
+
+		left = linitial(saop->args);
+		right = lsecond(saop->args);
+		opno = saop->opno;
+		inputcollid = saop->inputcollid;
+		*is_array = true;
+	}
+	else
+	{
+		return false;
+	}
+
+	left = (Expr *) ts_strip_relabel_types((Node *) left);
+	right = (Expr *) ts_strip_relabel_types((Node *) right);
+
+	Var *var = bloom_column_var(hcinfo, relid, left);
+
+	if (var != NULL)
+	{
+		*value = right;
+	}
+	else if (!*is_array && (var = bloom_column_var(hcinfo, relid, right)) != NULL)
+	{
+		*value = left;
+		opno = get_commutator(opno);
+	}
+	else
+	{
+		return false;
+	}
+
+	if (!OidIsValid(opno) || !arrow_scan_is_runtime_scankey_value(*value))
+	{
+		return false;
+	}
+
+	const TypeCacheEntry *tce = lookup_type_cache(var->vartype, TYPECACHE_HASH_OPFAMILY);
+
+	if (!OidIsValid(tce->hash_opf) ||
+		get_op_opfamily_strategy(opno, tce->hash_opf) != HTEqualStrategyNumber)
+	{
+		return false;
+	}
+
+	if (inputcollid != var->varcollid ||
+		(OidIsValid(inputcollid) && !get_collation_isdeterministic(inputcollid)))
+	{
+		return false;
+	}
+
+	Oid value_type = exprType((Node *) *value);
+
+	if (*is_array)
+	{
+		value_type = get_element_type(value_type);
+	}
+
+	/* The values are hashed with the hash function of their own type */
+	if (!OidIsValid(value_type) || !bloom1_hash_accepts_type(value_type, var->vartype))
+	{
+		return false;
+	}
+
+	*attno = var->varattno;
+
+	return true;
+}
+
+/*
+ * Set up the bloom keys of a scan from its bloom quals.
+ */
+void
+arrow_scan_bloom_keys_init(ArrowScanQualState *aqstate, ScanState *ss, List *bloom_quals)
+{
+	ArrowBloomKeys *bloomkeys = &aqstate->bloomkeys;
+	const Index relid = ((Scan *) ss->ps.plan)->scanrelid;
+	const HypercoreInfo *hcinfo = RelationGetHypercoreInfo(ss->ss_currentRelation);
+	ListCell *lc;
+
+	memset(bloomkeys, 0, sizeof(*bloomkeys));
+
+	if (bloom_quals == NIL)
+	{
+		return;
+	}
+
+	bloomkeys->nkeys = list_length(bloom_quals);
+	bloomkeys->keys = palloc0(sizeof(ArrowBloomKey) * bloomkeys->nkeys);
+
+	foreach (lc, bloom_quals)
+	{
+		ArrowBloomKey *key = &bloomkeys->keys[foreach_current_index(lc)];
+		Expr *value;
+		bool parsed = arrow_scan_bloom_qual_parse(hcinfo,
+												  relid,
+												  lfirst(lc),
+												  &key->attno,
+												  &value,
+												  &key->is_array);
+
+		Ensure(parsed, "unexpected bloom qual");
+
+		key->value = ExecInitExpr(value, &ss->ps);
+		key->elemtype = exprType((Node *) value);
+
+		if (key->is_array)
+		{
+			key->elemtype = get_element_type(key->elemtype);
+			get_typlenbyvalalign(key->elemtype, &key->elemlen, &key->elembyval, &key->elemalign);
+		}
+
+		key->hash_fn = bloom1_get_hash_function(key->elemtype, &key->hash_finfo);
+		Ensure(key->hash_fn != NULL,
+			   "type %s has no extended hash function",
+			   format_type_be(key->elemtype));
+	}
+
+	bloomkeys->mcxt =
+		AllocSetContextCreate(CurrentMemoryContext, "Arrow bloom keys", ALLOCSET_SMALL_SIZES);
+}
+
+/*
+ * Evaluate and hash the values of the bloom keys. NULL values are left out,
+ * since equality with NULL is never true, so a key without hashes matches
+ * no segment.
+ */
+static void
+bloom_keys_hash(ArrowBloomKeys *bloomkeys, ExprContext *econtext)
+{
+	MemoryContextReset(bloomkeys->mcxt);
+
+	for (int i = 0; i < bloomkeys->nkeys; i++)
+	{
+		ArrowBloomKey *key = &bloomkeys->keys[i];
+		bool isnull;
+		const Datum value = ExecEvalExprSwitchContext(key->value, econtext, &isnull);
+
+		key->nhashes = 0;
+		key->hashes = NULL;
+
+		if (isnull)
+		{
+			continue;
+		}
+
+		if (!key->is_array)
+		{
+			key->hashes = MemoryContextAlloc(bloomkeys->mcxt, sizeof(uint64));
+			key->hashes[key->nhashes++] =
+				batch_metadata_builder_bloom1_calculate_hash(key->hash_fn, key->hash_finfo, value);
+			continue;
+		}
+
+		MemoryContext oldcxt = MemoryContextSwitchTo(econtext->ecxt_per_tuple_memory);
+		Datum *elems;
+		bool *nulls;
+		int nelems;
+
+		deconstruct_array(DatumGetArrayTypeP(value),
+						  key->elemtype,
+						  key->elemlen,
+						  key->elembyval,
+						  key->elemalign,
+						  &elems,
+						  &nulls,
+						  &nelems);
+		MemoryContextSwitchTo(oldcxt);
+
+		key->hashes = MemoryContextAlloc(bloomkeys->mcxt, sizeof(uint64) * Max(nelems, 1));
+
+		for (int j = 0; j < nelems; j++)
+		{
+			if (!nulls[j])
+			{
+				key->hashes[key->nhashes++] =
+					batch_metadata_builder_bloom1_calculate_hash(key->hash_fn,
+																 key->hash_finfo,
+																 elems[j]);
+			}
+		}
+	}
+
+	bloomkeys->hashed = true;
+}
+
+/*
+ * Check the bloom keys against the bloom filters of the segment that the
+ * slot reads. Returns false if no row of the segment can match. A segment
+ * without a bloom filter, because all its values are NULL or the filter
+ * would have all bits set, can match.
+ */
+static bool
+bloom_keys_match(ArrowBloomKeys *bloomkeys, ExprContext *econtext, TupleTableSlot *slot)
+{
+	bool match = true;
+
+	if (!bloomkeys->hashed)
+	{
+		bloom_keys_hash(bloomkeys, econtext);
+	}
+
+	MemoryContext oldcxt = MemoryContextSwitchTo(econtext->ecxt_per_tuple_memory);
+
+	for (int i = 0; i < bloomkeys->nkeys; i++)
+	{
+		const ArrowBloomKey *key = &bloomkeys->keys[i];
+		Datum bloom;
+
+		if (!arrow_slot_get_column_bloom(slot, key->attno, &bloom))
+		{
+			continue;
+		}
+
+		if (key->nhashes == 0 || !bloom1_contains_any_hash_values(bloom, key->hashes, key->nhashes))
+		{
+			match = false;
+			break;
+		}
+	}
+
+	MemoryContextSwitchTo(oldcxt);
+
+	return match;
 }
 
 /*
@@ -761,6 +1088,23 @@ arrow_scan_exec_quals(ArrowScanQualState *aqstate, ScanState *ss, ArrowScanFetch
 				continue;
 			}
 
+			/*
+			 * Check the bloom filters of the segment when starting it, before
+			 * any of its columns is decoded.
+			 */
+			if (aqstate->bloomkeys.nkeys > 0 && arrow_slot_is_compressed(slot) &&
+				should_check_segmentby_qual(direction, slot) &&
+				!bloom_keys_match(&aqstate->bloomkeys, econtext, slot))
+			{
+				const uint16 nrows = arrow_slot_total_row_count(slot);
+				arrow_slot_mark_consumed(slot);
+				InstrCountFiltered1(node, nrows);
+				InstrCountTuples2(node, 1);
+				aqstate->bloomkeys.nskipped++;
+				ResetExprContext(econtext);
+				continue;
+			}
+
 			const uint16 nfiltered = ExecVectorQual(&aqstate->vqstate, econtext);
 
 			if (nfiltered > 0)
@@ -914,6 +1258,24 @@ arrow_scan_cost_info_init(PlannerInfo *root, RelOptInfo *rel, ArrowScanCostInfo 
 			}
 		}
 
+		/* Segments that the min and max already skip need no bloom estimate */
+		if (ts_guc_enable_sparse_index_bloom && !list_member_ptr(info->minmax_quals, rinfo))
+		{
+			AttrNumber attno;
+			Expr *value;
+			bool is_array;
+
+			if (arrow_scan_bloom_qual_parse(hcinfo,
+											rel->relid,
+											rinfo->clause,
+											&attno,
+											&value,
+											&is_array))
+			{
+				info->bloom_quals = lappend(info->bloom_quals, rinfo);
+			}
+		}
+
 		if (vector_qual_make((Node *) rinfo->clause, &vqinfo) != NULL)
 		{
 			vectorized_quals = lappend(vectorized_quals, rinfo);
@@ -1018,4 +1380,23 @@ arrow_scan_parallel_divisor(const Path *path)
 	}
 
 	return divisor;
+}
+
+/*
+ * Show how many segments the bloom filters skipped. "Batches Removed by
+ * Filter" also counts the segments that the vectorized filters remove
+ * completely, so it does not tell whether the bloom filters helped.
+ *
+ * TODO: The count of a parallel worker is not added to the leader's.
+ */
+void
+arrow_scan_explain_bloom(const ArrowScanQualState *aqstate, ExplainState *es)
+{
+	if (es->analyze && aqstate->bloomkeys.nkeys > 0)
+	{
+		ExplainPropertyInteger("Batches Skipped by Bloom Filter",
+							   NULL,
+							   (int64) aqstate->bloomkeys.nskipped,
+							   es);
+	}
 }

@@ -53,6 +53,7 @@ typedef struct ArrowScanState
 	List *quals_orig;
 	List *vectorized_quals_orig;
 	List *segmentby_quals;
+	List *bloom_quals;
 } ArrowScanState;
 
 static pg_attribute_always_inline bool
@@ -181,6 +182,7 @@ arrow_scan_begin(CustomScanState *state, EState *estate, int eflags)
 
 	cstate->aqstate.segmentby_exprstate =
 		ExecInitQual(cstate->segmentby_quals, (PlanState *) state);
+	arrow_scan_bloom_keys_init(&cstate->aqstate, &state->ss, cstate->bloom_quals);
 
 	/*
 	 * The scan reads each segment once, so its slot only needs a small cache
@@ -233,6 +235,7 @@ arrow_scan_rescan(CustomScanState *state)
 	 * they reference a Param, so evaluate them again.
 	 */
 	arrow_scan_eval_runtime_keys(cstate);
+	arrow_scan_bloom_keys_reset(&cstate->aqstate);
 
 	if (NULL != scandesc)
 	{
@@ -260,6 +263,7 @@ arrow_scan_explain(CustomScanState *state, List *ancestors, ExplainState *es)
 	}
 
 	ts_show_scan_qual(cstate->segmentby_quals, "Segment Filter", &state->ss.ps, ancestors, es);
+	ts_show_scan_qual(cstate->bloom_quals, "Bloom Filter", &state->ss.ps, ancestors, es);
 	ts_show_scan_qual(cstate->vectorized_quals_orig,
 					  "Vectorized Filter",
 					  &state->ss.ps,
@@ -284,6 +288,8 @@ arrow_scan_explain(CustomScanState *state, List *ancestors, ExplainState *es)
 							 0,
 							 es);
 	}
+
+	arrow_scan_explain_bloom(&cstate->aqstate, es);
 }
 
 /* ----------------------------------------------------------------
@@ -395,6 +401,7 @@ arrow_scan_state_create(CustomScan *cscan)
 	cstate->vectorized_quals_orig = linitial(cscan->custom_exprs);
 	cstate->scankey_quals = lsecond(cscan->custom_exprs);
 	cstate->segmentby_quals = lthird(cscan->custom_exprs);
+	cstate->bloom_quals = lfourth(cscan->custom_exprs);
 	cstate->nscankeys = list_length(cstate->scankey_quals);
 	cstate->scankeys = NULL;
 #if PG16_GE
@@ -455,7 +462,7 @@ arrow_scan_plan_create(PlannerInfo *root, RelOptInfo *rel, CustomPath *best_path
 
 	arrow_scan_plan->scan.plan.qual = qpi.nonsegmentby_quals;
 	arrow_scan_plan->custom_exprs =
-		list_make3(qpi.vectorized_quals, qpi.scankey_quals, qpi.segmentby_quals);
+		list_make4(qpi.vectorized_quals, qpi.scankey_quals, qpi.segmentby_quals, qpi.bloom_quals);
 
 	RelationClose(relation);
 
@@ -479,12 +486,16 @@ cost_arrow_scan(Path *path, PlannerInfo *root, RelOptInfo *rel, ArrowScanCostInf
 		arrow_scan_estimate_segments(root,
 									 rel,
 									 info,
-									 list_concat_copy(info->segmentby_quals, info->minmax_quals));
+									 list_concat(list_concat_copy(info->segmentby_quals,
+																  info->minmax_quals),
+												 info->bloom_quals));
 	const double divisor = arrow_scan_parallel_divisor(path);
 	Cost startup_cost = 0;
 
-	/* The scan keys are checked on all segments, including skipped ones */
-	Cost cpu_run_cost = info->num_segments * info->num_scankeys * cpu_operator_cost +
+	/* The scan keys and bloom filters are checked on all segments, including
+	 * skipped ones */
+	Cost cpu_run_cost = info->num_segments * (info->num_scankeys + list_length(info->bloom_quals)) *
+							cpu_operator_cost +
 						arrow_scan_segments_cost(info, segments, info->rowstore_rows);
 
 	path->rows = path->param_info ? path->param_info->ppi_rows : rel->rows;

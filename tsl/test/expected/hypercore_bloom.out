@@ -1,0 +1,438 @@
+-- This file and its contents are licensed under the Timescale License.
+-- Please see the included NOTICE for copyright information and
+-- LICENSE-TIMESCALE for a copy of the license.
+-- Tests for checking quals against the bloom filter metadata of the
+-- segments of Hypercore TAM chunks. A segment whose bloom filter cannot
+-- contain the value of an equality qual is skipped before any of its
+-- columns is decoded.
+\c :TEST_DBNAME :ROLE_SUPERUSER
+set timescaledb.enable_chunkwise_aggregation to off;
+set max_parallel_workers_per_gather to 0;
+create table readings(
+       time timestamptz not null,
+       device int,
+       url text,
+       hash bigint,
+       temp float
+);
+select create_hypertable('readings', 'time', chunk_time_interval => interval '1 day',
+       create_default_indexes => false);
+   create_hypertable   
+-----------------------
+ (1,public,readings,t)
+
+alter table readings set (timescaledb.compress,
+      timescaledb.compress_orderby = 'time',
+      timescaledb.compress_segmentby = 'device',
+      timescaledb.compress_index = 'bloom(url), bloom(hash)');
+-- Each url and hash value is in a few segments only
+insert into readings
+select '2022-06-01'::timestamptz + i * interval '1 second', i % 4,
+       'u' || (i / 100), (i / 100) * 7919, i
+from generate_series(0, 39999) i;
+-- The last day has only NULL urls, so its segments have no url bloom filter
+insert into readings
+select '2022-06-02'::timestamptz + i * interval '1 second', i % 4, null, null, i
+from generate_series(0, 3999) i;
+-- The same rows in a heap table, to check the results
+create table readings_heap as select * from readings;
+select count(compress_chunk(ch, hypercore_use_access_method => true))
+from show_chunks('readings') ch;
+ count 
+-------
+     2
+
+-- Rowstore rows, one of which matches below
+insert into readings values
+       ('2022-06-01 01:00', 1, 'u42', 42 * 7919, -1),
+       ('2022-06-01 01:00', 1, 'rowstore', 1, -2);
+insert into readings_heap values
+       ('2022-06-01 01:00', 1, 'u42', 42 * 7919, -1),
+       ('2022-06-01 01:00', 1, 'rowstore', 1, -2);
+vacuum analyze readings;
+\set ON_ERROR_STOP 1
+-- Run a query on the Hypercore TAM table and the heap table, and check that
+-- the results are the same
+create function check_same(query text) returns text language plpgsql as $$
+declare
+    tam_result text;
+    heap_result text;
+begin
+    execute format('select array_agg(t order by t)::text from (%s) t', query) into tam_result;
+    execute format('select array_agg(t order by t)::text from (%s) t',
+                   replace(query, 'readings', 'readings_heap')) into heap_result;
+    return case when tam_result is not distinct from heap_result then 'same'
+                else format('different: %s vs %s', tam_result, heap_result) end;
+end;
+$$;
+-- Quals that the bloom filters check
+explain (costs off) select * from readings where url = 'u42';
+--- QUERY PLAN ---
+ Append
+   ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+         Bloom Filter: (url = 'u42'::text)
+         Vectorized Filter: (url = 'u42'::text)
+   ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
+         Bloom Filter: (url = 'u42'::text)
+         Vectorized Filter: (url = 'u42'::text)
+
+explain (costs off) select * from readings where 'u42' = url;
+--- QUERY PLAN ---
+ Append
+   ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+         Bloom Filter: ('u42'::text = url)
+         Vectorized Filter: (url = 'u42'::text)
+   ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
+         Bloom Filter: ('u42'::text = url)
+         Vectorized Filter: (url = 'u42'::text)
+
+explain (costs off) select * from readings where url = any(array['u42', 'u77']);
+--- QUERY PLAN ---
+ Append
+   ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+         Bloom Filter: (url = ANY ('{u42,u77}'::text[]))
+         Vectorized Filter: (url = ANY ('{u42,u77}'::text[]))
+   ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
+         Bloom Filter: (url = ANY ('{u42,u77}'::text[]))
+         Vectorized Filter: (url = ANY ('{u42,u77}'::text[]))
+
+explain (costs off) select * from readings where hash = 42 * 7919;
+--- QUERY PLAN ---
+ Append
+   ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+         Bloom Filter: (hash = 332598)
+         Vectorized Filter: (hash = 332598)
+   ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
+         Bloom Filter: (hash = 332598)
+         Vectorized Filter: (hash = 332598)
+
+-- An int4 value hashes like the int8 column
+explain (costs off) select * from readings where hash = (42 * 7919)::int;
+--- QUERY PLAN ---
+ Append
+   ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+         Bloom Filter: (hash = 332598)
+         Vectorized Filter: (hash = 332598)
+   ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
+         Bloom Filter: (hash = 332598)
+         Vectorized Filter: (hash = 332598)
+
+explain (costs off) select * from readings where url = 'u42' and hash = 42 * 7919;
+--- QUERY PLAN ---
+ Append
+   ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+         Bloom Filter: ((url = 'u42'::text) AND (hash = 332598))
+         Vectorized Filter: ((url = 'u42'::text) AND (hash = 332598))
+   ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
+         Bloom Filter: ((url = 'u42'::text) AND (hash = 332598))
+         Vectorized Filter: ((url = 'u42'::text) AND (hash = 332598))
+
+-- Stable values are hashed when the scan starts
+explain (costs off) select * from readings where url = 'u' || to_char(now(), '"4"2');
+--- QUERY PLAN ---
+ Custom Scan (ChunkAppend) on readings
+   Chunks excluded during startup: 0
+   ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+         Bloom Filter: (url = ('u'::text || to_char(now(), '"4"2'::text)))
+         Vectorized Filter: (url = ('u'::text || to_char(now(), '"4"2'::text)))
+   ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
+         Bloom Filter: (url = ('u'::text || to_char(now(), '"4"2'::text)))
+         Vectorized Filter: (url = ('u'::text || to_char(now(), '"4"2'::text)))
+
+-- Quals that the bloom filters cannot check
+explain (costs off) select * from readings where url like 'u42%';
+--- QUERY PLAN ---
+ Append
+   ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+         Vectorized Filter: (url ~~ 'u42%'::text)
+   ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
+         Vectorized Filter: (url ~~ 'u42%'::text)
+
+explain (costs off) select * from readings where url <> 'u42';
+--- QUERY PLAN ---
+ Append
+   ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+         Vectorized Filter: (url <> 'u42'::text)
+   ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
+         Vectorized Filter: (url <> 'u42'::text)
+
+explain (costs off) select * from readings where url = 'u' || (random() * 0)::int::text;
+--- QUERY PLAN ---
+ Custom Scan (ChunkAppend) on readings
+   Chunks excluded during startup: 0
+   ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+         Filter: (url = ('u'::text || (((random() * '0'::double precision))::integer)::text))
+   ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
+         Filter: (url = ('u'::text || (((random() * '0'::double precision))::integer)::text))
+
+explain (costs off) select * from readings where url = device::text;
+--- QUERY PLAN ---
+ Append
+   ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+         Filter: (url = (device)::text)
+   ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
+         Filter: (url = (device)::text)
+
+explain (costs off) select * from readings where url = all(array['u42']);
+--- QUERY PLAN ---
+ Append
+   ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+         Vectorized Filter: (url = ALL ('{u42}'::text[]))
+   ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
+         Vectorized Filter: (url = ALL ('{u42}'::text[]))
+
+-- A collation other than the one of the column
+explain (costs off) select * from readings where url = 'u42' collate "C";
+--- QUERY PLAN ---
+ Append
+   ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+         Vectorized Filter: (url = 'u42'::text COLLATE "C")
+   ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
+         Vectorized Filter: (url = 'u42'::text COLLATE "C")
+
+-- The bloom filters skip most segments
+explain (analyze, costs off, timing off, summary off, buffers off, verbose)
+select * from readings where url = 'u42';
+--- QUERY PLAN ---
+ Append (actual rows=101.00 loops=1)
+   ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_1_chunk (actual rows=101.00 loops=1)
+         Output: _hyper_1_1_chunk."time", _hyper_1_1_chunk.device, _hyper_1_1_chunk.url, _hyper_1_1_chunk.hash, _hyper_1_1_chunk.temp
+         Bloom Filter: (_hyper_1_1_chunk.url = 'u42'::text)
+         Vectorized Filter: (_hyper_1_1_chunk.url = 'u42'::text)
+         Rows Removed by Filter: 39901
+         Batches Removed by Filter: 36
+         Batches Skipped by Bloom Filter: 36
+   ->  Custom Scan (ArrowScan) on _timescaledb_internal._hyper_1_2_chunk (actual rows=0.00 loops=1)
+         Output: _hyper_1_2_chunk."time", _hyper_1_2_chunk.device, _hyper_1_2_chunk.url, _hyper_1_2_chunk.hash, _hyper_1_2_chunk.temp
+         Bloom Filter: (_hyper_1_2_chunk.url = 'u42'::text)
+         Vectorized Filter: (_hyper_1_2_chunk.url = 'u42'::text)
+         Rows Removed by Filter: 4000
+         Batches Removed by Filter: 4
+         Batches Skipped by Bloom Filter: 0
+
+-- The results are those of the heap table, with and without bloom filters
+select check_same($$select * from readings where url = 'u42'$$);
+ check_same 
+------------
+ same
+
+select check_same($$select * from readings where url = 'u399'$$);
+ check_same 
+------------
+ same
+
+select check_same($$select * from readings where url = 'rowstore'$$);
+ check_same 
+------------
+ same
+
+select check_same($$select * from readings where url = 'none'$$);
+ check_same 
+------------
+ same
+
+select check_same($$select * from readings where url = any(array['u1', 'u200', 'none'])$$);
+ check_same 
+------------
+ same
+
+select check_same($$select * from readings where url = any(array[null, 'u3'])$$);
+ check_same 
+------------
+ same
+
+select check_same($$select * from readings where url = any(array[]::text[])$$);
+ check_same 
+------------
+ same
+
+select check_same($$select * from readings where url = null$$);
+ check_same 
+------------
+ same
+
+select check_same($$select * from readings where url is null$$);
+ check_same 
+------------
+ same
+
+select check_same($$select * from readings where hash = 42 * 7919$$);
+ check_same 
+------------
+ same
+
+select check_same($$select * from readings where hash = (42 * 7919)::int$$);
+ check_same 
+------------
+ same
+
+select check_same($$select * from readings where hash = 42 * 7919 and url = 'u42'$$);
+ check_same 
+------------
+ same
+
+select check_same($$select * from readings where hash = 42 * 7919 and url = 'u43'$$);
+ check_same 
+------------
+ same
+
+select check_same($$select count(*), sum(temp) from readings where url = 'u42'$$);
+ check_same 
+------------
+ same
+
+select check_same($$select device, count(*) from readings where hash = any(array[7919, 15838]::bigint[]) group by device$$);
+ check_same 
+------------
+ same
+
+set timescaledb.enable_sparse_index_bloom to off;
+explain (costs off) select * from readings where url = 'u42';
+--- QUERY PLAN ---
+ Append
+   ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+         Vectorized Filter: (url = 'u42'::text)
+   ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
+         Vectorized Filter: (url = 'u42'::text)
+
+select check_same($$select * from readings where url = 'u42'$$);
+ check_same 
+------------
+ same
+
+reset timescaledb.enable_sparse_index_bloom;
+-- Generic plans hash the parameter values in each execution
+set plan_cache_mode to force_generic_plan;
+prepare urls(text) as select count(*), sum(temp) from readings where url = $1;
+explain (costs off) execute urls('u42');
+--- QUERY PLAN ---
+ Aggregate
+   ->  Custom Scan (ChunkAppend) on readings
+         Chunks excluded during startup: 0
+         ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+               Bloom Filter: (url = $1)
+               Vectorized Filter: (url = $1)
+         ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
+               Bloom Filter: (url = $1)
+               Vectorized Filter: (url = $1)
+
+execute urls('u42');
+ count |  sum   
+-------+--------
+   101 | 424949
+
+execute urls('u399');
+ count |   sum   
+-------+---------
+   100 | 3994950
+
+execute urls('rowstore');
+ count | sum 
+-------+-----
+     1 |  -2
+
+execute urls('none');
+ count | sum 
+-------+-----
+     0 |    
+
+execute urls(null);
+ count | sum 
+-------+-----
+     0 |    
+
+select count(*), sum(temp) from readings_heap where url in ('u42', 'u399', 'rowstore');
+ count |   sum   
+-------+---------
+   202 | 4419897
+
+deallocate urls;
+reset plan_cache_mode;
+-- A rescan hashes the new values
+create table urls(url text);
+insert into urls values ('u42'), ('u399'), ('rowstore'), ('none'), (null);
+set enable_hashjoin to off;
+set enable_mergejoin to off;
+set enable_material to off;
+explain (costs off)
+select u.url, r.cnt from urls u,
+       lateral (select count(*) as cnt from readings where url = u.url) r;
+--- QUERY PLAN ---
+ Nested Loop
+   ->  Seq Scan on urls u
+   ->  Aggregate
+         ->  Custom Scan (ChunkAppend) on readings
+               ->  Custom Scan (ArrowScan) on _hyper_1_1_chunk
+                     Filter: (url = u.url)
+                     Bloom Filter: (url = u.url)
+               ->  Custom Scan (ArrowScan) on _hyper_1_2_chunk
+                     Filter: (url = u.url)
+                     Bloom Filter: (url = u.url)
+
+select check_same($$select u.url, r.cnt from urls u,
+       lateral (select count(*) as cnt from readings where url = u.url) r$$);
+ check_same 
+------------
+ same
+
+reset enable_hashjoin;
+reset enable_mergejoin;
+reset enable_material;
+-- The bloom filters also skip the segments that an index scan fetches
+create index readings_device_time_idx on readings(device, time);
+vacuum analyze readings;
+set enable_seqscan to off;
+explain (costs off)
+select * from readings where device = 1 and url = 'u42' order by time;
+--- QUERY PLAN ---
+ Sort
+   Sort Key: readings."time"
+   ->  Append
+         ->  Custom Scan (ArrowIndexScan) on _hyper_1_1_chunk
+               Index: _hyper_1_1_chunk_readings_device_time_idx
+               Pruning Cond: (device = 1)
+               Bloom Filter: (url = 'u42'::text)
+               Vectorized Filter: (url = 'u42'::text)
+         ->  Custom Scan (ArrowIndexScan) on _hyper_1_2_chunk
+               Index: _hyper_1_2_chunk_readings_device_time_idx
+               Pruning Cond: (device = 1)
+               Bloom Filter: (url = 'u42'::text)
+               Vectorized Filter: (url = 'u42'::text)
+
+explain (analyze, costs off, timing off, summary off, buffers off)
+select * from readings where device = 1 and url = 'u42' order by time;
+--- QUERY PLAN ---
+ Sort (actual rows=26.00 loops=1)
+   Sort Key: readings."time"
+   Sort Method: quicksort 
+   ->  Append (actual rows=26.00 loops=1)
+         ->  Custom Scan (ArrowIndexScan) on _hyper_1_1_chunk (actual rows=26.00 loops=1)
+               Index: _hyper_1_1_chunk_readings_device_time_idx
+               Pruning Cond: (device = 1)
+               Bloom Filter: (url = 'u42'::text)
+               Vectorized Filter: (url = 'u42'::text)
+               Rows Removed by Filter: 9976
+               Batches Skipped by Bloom Filter: 9
+         ->  Custom Scan (ArrowIndexScan) on _hyper_1_2_chunk (actual rows=0.00 loops=1)
+               Index: _hyper_1_2_chunk_readings_device_time_idx
+               Pruning Cond: (device = 1)
+               Bloom Filter: (url = 'u42'::text)
+               Vectorized Filter: (url = 'u42'::text)
+               Rows Removed by Filter: 1000
+               Batches Skipped by Bloom Filter: 0
+
+select check_same($$select * from readings where device = 1 and url = 'u42'$$);
+ check_same 
+------------
+ same
+
+select check_same($$select * from readings where device = 2 and hash = 42 * 7919$$);
+ check_same 
+------------
+ same
+
+reset enable_seqscan;
+drop table readings, readings_heap, urls;
+drop function check_same(text);
+reset timescaledb.enable_chunkwise_aggregation;
+reset max_parallel_workers_per_gather;

@@ -51,6 +51,8 @@ typedef struct ColumnCompressionSettings
 	 * metadata columns. */
 	AttrNumber cattnum_min;
 	AttrNumber cattnum_max;
+	/* Attribute number of the bloom filter metadata column, if any */
+	AttrNumber cattnum_bloom;
 	/* Attribute type */
 	Oid typid;
 	bool is_orderby;
@@ -96,4 +98,10 @@ hypercore_column_has_minmax(const ColumnCompressionSettings *column)
 	}
 
 	return false;
+}
+
+static inline bool
+hypercore_column_has_bloom(const ColumnCompressionSettings *column)
+{
+	return AttributeNumberIsValid(column->cattnum_bloom);
 }

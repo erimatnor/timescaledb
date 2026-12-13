@@ -1227,6 +1227,68 @@ arrow_column_minmax(const ArrowArray *arr, Oid typid, Oid collation, Datum *minv
 }
 
 /*
+ * Get the compression settings of a column of the slot's relation.
+ *
+ * The HypercoreInfo is resolved lazily. The pointer is stable for the
+ * duration of the scan since the scan holds the relation (and its relcache
+ * entry) open.
+ */
+static const ColumnCompressionSettings *
+arrow_slot_get_column_settings(TupleTableSlot *slot, AttrNumber attno)
+{
+	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
+
+	Assert(TTS_IS_ARROWTUPLE(slot));
+	Assert(arrow_slot_is_compressed(slot));
+
+	if (aslot->hcinfo == NULL)
+	{
+		if (!OidIsValid(slot->tts_tableOid))
+		{
+			elog(ERROR, "cannot get column metadata without a relation");
+		}
+
+		Relation rel = RelationIdGetRelation(slot->tts_tableOid);
+
+		Assert(rel != NULL && REL_IS_HYPERCORE(rel));
+		aslot->hcinfo = RelationGetHypercoreInfo(rel);
+		RelationClose(rel);
+	}
+
+	Assert(attno > 0 && attno <= aslot->hcinfo->num_columns);
+
+	return &aslot->hcinfo->columns[AttrNumberGetAttrOffset(attno)];
+}
+
+/*
+ * Get the bloom filter of a column for the segment that the slot reads, from
+ * the segment's bloom filter metadata.
+ *
+ * Returns false if there is no bloom filter: the column has no bloom filter
+ * metadata, or the segment has none because all its values are NULL or the
+ * filter would have all bits set. Any value can then be in the segment.
+ */
+bool
+arrow_slot_get_column_bloom(TupleTableSlot *slot, AttrNumber attno, Datum *bloom)
+{
+	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
+	const ColumnCompressionSettings *column = arrow_slot_get_column_settings(slot, attno);
+	TupleTableSlot *cslot = aslot->compressed_slot;
+	bool isnull;
+
+	Assert(cslot != NULL && !TTS_EMPTY(cslot));
+
+	if (!hypercore_column_has_bloom(column))
+	{
+		return false;
+	}
+
+	*bloom = slot_getattr(cslot, column->cattnum_bloom, &isnull);
+
+	return !isnull;
+}
+
+/*
  * Get the (min, max) value range for a column of the compressed batch
  * backing the arrow slot, ordered by a collation, or the column's collation
  * if it is invalid.
@@ -1245,34 +1307,7 @@ arrow_slot_get_column_minmax(TupleTableSlot *slot, AttrNumber attno, Oid collati
 							 Datum *maxval, bool *isnull)
 {
 	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
-
-	Assert(TTS_IS_ARROWTUPLE(slot));
-	Assert(arrow_slot_is_compressed(slot));
-
-	/*
-	 * Resolve HypercoreInfo lazily. The pointer is stable for the duration
-	 * of the scan since the scan holds the relation (and its relcache entry)
-	 * open.
-	 */
-	if (aslot->hcinfo == NULL)
-	{
-		if (!OidIsValid(slot->tts_tableOid))
-		{
-			elog(ERROR, "cannot get column metadata without a relation");
-		}
-
-		Relation rel = RelationIdGetRelation(slot->tts_tableOid);
-
-		Assert(rel != NULL && REL_IS_HYPERCORE(rel));
-		aslot->hcinfo = RelationGetHypercoreInfo(rel);
-		RelationClose(rel);
-	}
-
-	const HypercoreInfo *hcinfo = aslot->hcinfo;
-
-	Assert(attno > 0 && attno <= hcinfo->num_columns);
-
-	const ColumnCompressionSettings *column = &hcinfo->columns[AttrNumberGetAttrOffset(attno)];
+	const ColumnCompressionSettings *column = arrow_slot_get_column_settings(slot, attno);
 	TupleTableSlot *cslot = aslot->compressed_slot;
 
 	Assert(cslot != NULL && !TTS_EMPTY(cslot));

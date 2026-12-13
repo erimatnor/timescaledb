@@ -60,6 +60,13 @@ typedef struct QualProcessState
 	List *nonsegmentby_quals;
 
 	/*
+	 * Quals that the bloom filters of segments can check (see
+	 * arrow_scan_bloom_qual_parse()). They stay in the other lists too,
+	 * since a bloom filter only skips segments that cannot match.
+	 */
+	List *bloom_quals;
+
+	/*
 	 * The value of each scankey qual: a Const, or an expression that the
 	 * executor evaluates when the scan starts, such as now() or a Param
 	 */
@@ -75,6 +82,40 @@ typedef struct QualProcessState
 } QualProcessState;
 
 /*
+ * An equality qual on a column with bloom filter metadata, checked against
+ * the bloom filter of each compressed segment before any column of the
+ * segment is decoded.
+ */
+typedef struct ArrowBloomKey
+{
+	AttrNumber attno; /* Column of the relation */
+	ExprState *value; /* The value, or the array of values for = ANY */
+	bool is_array;
+	Oid elemtype; /* Type of the hashed values */
+	int16 elemlen;
+	bool elembyval;
+	char elemalign;
+	PGFunction hash_fn;
+	FmgrInfo *hash_finfo;
+	uint64 *hashes; /* Hashes of the non-NULL values */
+	int nhashes;
+} ArrowBloomKey;
+
+/*
+ * The bloom keys of a scan. The values do not reference the relation, so
+ * they are hashed once when the scan reads its first segment, and again
+ * after a rescan.
+ */
+typedef struct ArrowBloomKeys
+{
+	int nkeys;
+	ArrowBloomKey *keys;
+	bool hashed;		/* The hashes are those of the current values */
+	MemoryContext mcxt; /* Holds the hashes */
+	uint64 nskipped;	/* Segments skipped, over all rescans */
+} ArrowBloomKeys;
+
+/*
  * Shared qual-execution state for arrow-producing scan nodes (ArrowScan,
  * ArrowIndexScan). The nodes differ only in their tuple source; everything
  * downstream of fetching an arrow slot is shared.
@@ -83,6 +124,7 @@ typedef struct ArrowScanQualState
 {
 	ArrowVectorQualState vqstate;
 	ExprState *segmentby_exprstate;
+	ArrowBloomKeys bloomkeys;
 	SimpleProjInfo sprojinfo;
 } ArrowScanQualState;
 
@@ -106,6 +148,22 @@ extern void classify_quals(QualProcessState *qpi, const VectorQualInfo *vqinfo, 
 extern ScanKey create_scankeys_from_quals(Relation rel, Index relid, const List *quals,
 										  List **values);
 extern bool arrow_scan_is_runtime_scankey_value(Expr *expr);
+extern bool arrow_scan_bloom_qual_parse(const HypercoreInfo *hcinfo, Index relid, Expr *qual,
+										AttrNumber *attno, Expr **value, bool *is_array);
+extern void arrow_scan_bloom_keys_init(ArrowScanQualState *aqstate, ScanState *ss,
+									   List *bloom_quals);
+
+/*
+ * Hash the bloom key values again when the scan reads its next segment,
+ * since a rescan can change them.
+ */
+static inline void
+arrow_scan_bloom_keys_reset(ArrowScanQualState *aqstate)
+{
+	aqstate->bloomkeys.hashed = false;
+}
+
+extern void arrow_scan_explain_bloom(const ArrowScanQualState *aqstate, struct ExplainState *es);
 
 /*
  * The scankeys of a scan whose values the executor evaluates when the scan
@@ -155,6 +213,9 @@ typedef struct ArrowScanCostInfo
 	 * a column, which also filter whole segments
 	 */
 	List *minmax_quals;
+
+	/* Restrictions that the bloom filters of segments check */
+	List *bloom_quals;
 	int num_scankeys; /* All quals that ArrowScan turns into scan keys */
 
 	/* Columns that the vectorized filters decode, excluding segmentby columns */
@@ -266,7 +327,7 @@ static inline bool
 arrow_scan_has_quals(const ArrowScanQualState *aqstate, const ScanState *ss)
 {
 	return ss->ps.qual != NULL || aqstate->vqstate.base.vectorized_quals_constified != NIL ||
-		   aqstate->segmentby_exprstate != NULL;
+		   aqstate->segmentby_exprstate != NULL || aqstate->bloomkeys.nkeys > 0;
 }
 
 /*

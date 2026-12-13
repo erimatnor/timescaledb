@@ -67,6 +67,7 @@
 #include "compression/api.h"
 #include "compression/compression.h"
 #include "compression/create.h"
+#include "compression/sparse_index_bloom1.h"
 #include "cross_module_fn.h"
 #include "debug_assert.h"
 #include "direct_compress.h"
@@ -471,6 +472,14 @@ lazy_build_hypercore_info_cache(Relation rel, bool create_chunk_constraints,
 				compressed_column_metadata_name_v2("max", (const char **) &attname, 1);
 			colsettings->cattnum_min = attnum_map_get(&cattnums, min_attname);
 			colsettings->cattnum_max = attnum_map_get(&cattnums, max_attname);
+		}
+
+		if (!colsettings->is_segmentby)
+		{
+			const char *bloom_attname = compressed_column_metadata_name_v2(bloom1_column_prefix,
+																		   (const char **) &attname,
+																		   1);
+			colsettings->cattnum_bloom = attnum_map_get(&cattnums, bloom_attname);
 		}
 	}
 

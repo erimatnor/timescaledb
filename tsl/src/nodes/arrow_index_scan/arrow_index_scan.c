@@ -101,6 +101,7 @@ typedef struct ArrowIndexScanState
 	List *vectorized_quals_orig;
 	List *segmentby_quals;
 	List *indexqual_exprs;
+	List *bloom_quals;
 
 	/* Index scan state */
 	Oid indexoid;
@@ -455,6 +456,7 @@ arrow_index_scan_begin(CustomScanState *node, EState *estate, int eflags)
 
 	/* Initialize the shared qual-execution state */
 	arrow_scan_quals_init(&cstate->aqstate, &node->ss, cstate->vectorized_quals_orig);
+	arrow_scan_bloom_keys_init(&cstate->aqstate, &node->ss, cstate->bloom_quals);
 
 	/* Build the index scankeys from the index quals */
 	arrow_index_scan_build_scankeys(cstate, cstate->indexqual_exprs);
@@ -494,6 +496,7 @@ arrow_index_scan_rescan(CustomScanState *node)
 	 * they reference a Param, so evaluate them again.
 	 */
 	cstate->keys_null = !arrow_scan_runtime_keys_eval(&cstate->runtime_keys, cstate->scankeys);
+	arrow_scan_bloom_keys_reset(&cstate->aqstate);
 
 	if (cstate->index_scandesc != NULL)
 	{
@@ -522,6 +525,7 @@ arrow_index_scan_explain(CustomScanState *node, List *ancestors, ExplainState *e
 	}
 
 	ts_show_scan_qual(cstate->segmentby_quals, "Segment Filter", &node->ss.ps, ancestors, es);
+	ts_show_scan_qual(cstate->bloom_quals, "Bloom Filter", &node->ss.ps, ancestors, es);
 	ts_show_scan_qual(cstate->vectorized_quals_orig,
 					  "Vectorized Filter",
 					  &node->ss.ps,
@@ -536,6 +540,8 @@ arrow_index_scan_explain(CustomScanState *node, List *ancestors, ExplainState *e
 		 */
 		ts_show_instrumentation_count("Rows Removed by Filter", 1, &node->ss.ps, es);
 	}
+
+	arrow_scan_explain_bloom(&cstate->aqstate, es);
 
 	if (es->analyze && cstate->index_scandesc != NULL &&
 		ts_is_zonemap_am(cstate->index_rel->rd_rel->relam))
@@ -678,8 +684,10 @@ arrow_index_scan_plan_create(PlannerInfo *root, RelOptInfo *rel, CustomPath *bes
 	 * go in the expressions of the plan, which the planner fixes up like
 	 * other expressions of the plan.
 	 */
-	plan->custom_exprs =
-		list_make3(qpi.vectorized_quals, qpi.segmentby_quals, aipath->indexqual_exprs);
+	plan->custom_exprs = list_make4(qpi.vectorized_quals,
+									qpi.segmentby_quals,
+									aipath->indexqual_exprs,
+									qpi.bloom_quals);
 	plan->custom_private =
 		list_make2(makeInteger((int) aipath->indexoid), makeInteger((int) aipath->indexdir));
 
@@ -699,6 +707,7 @@ arrow_index_scan_state_create(CustomScan *cscan)
 	cstate->vectorized_quals_orig = linitial(cscan->custom_exprs);
 	cstate->segmentby_quals = lsecond(cscan->custom_exprs);
 	cstate->indexqual_exprs = lthird(cscan->custom_exprs);
+	cstate->bloom_quals = lfourth(cscan->custom_exprs);
 	cstate->indexoid = (Oid) intVal(linitial(cscan->custom_private));
 	cstate->indexdir = (ScanDirection) intVal(lsecond(cscan->custom_private));
 
@@ -770,7 +779,10 @@ cost_arrow_index_scan(ArrowIndexScanPath *aipath, PlannerInfo *root, RelOptInfo 
 	List *range_quals = NIL;
 	ListCell *lc;
 
-	/* The other quals on segmentby columns also apply to fetched segments */
+	/*
+	 * The other quals on segmentby columns, and the bloom filters, also apply
+	 * to fetched segments
+	 */
 	foreach (lc, aipath->indexquals)
 	{
 		RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
@@ -778,6 +790,14 @@ cost_arrow_index_scan(ArrowIndexScanPath *aipath, PlannerInfo *root, RelOptInfo 
 		if (!list_member_ptr(info->segmentby_quals, rinfo))
 		{
 			range_quals = lappend(range_quals, rinfo);
+		}
+	}
+
+	foreach (lc, info->bloom_quals)
+	{
+		if (!list_member_ptr(aipath->indexquals, lfirst(lc)))
+		{
+			range_quals = lappend(range_quals, lfirst(lc));
 		}
 	}
 
