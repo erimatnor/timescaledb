@@ -175,10 +175,21 @@ stripe_deform_meta(StripeStorage *ss)
 	}
 }
 
+/*
+ * A value of the segment's metadata tuple. A scan that filters segments has
+ * deformed the metadata of all of them. Otherwise, deform only the tuple of
+ * this segment, so that fetching a single row does not deform all.
+ */
 static inline Datum
 stripe_meta_value(StripeStorage *ss, int16 attoff, bool *isnull)
 {
 	Assert(attoff >= 0 && attoff < ss->footer->natts);
+
+	if (hs_footer_meta_is_decoded(ss->footer))
+	{
+		return hs_footer_meta_value(ss->footer, ss->segment, attoff, isnull);
+	}
+
 	stripe_deform_meta(ss);
 	*isnull = ss->meta_isnull[attoff];
 	return ss->meta_values[attoff];

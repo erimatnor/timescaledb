@@ -329,3 +329,43 @@ EXPLAIN (costs off) SELECT max(label) FROM minmax;
 SELECT max(label) FROM minmax;
 RESET max_parallel_workers_per_gather;
 DROP TABLE minmax;
+
+-- Decoded footers are cached per backend and shared by scans
+CREATE TABLE fcache(time timestamptz NOT NULL, device int, reading float8);
+INSERT INTO fcache
+SELECT t, d, extract(epoch FROM t - '2024-01-01') / 10
+FROM generate_series('2024-01-01'::timestamptz, '2024-01-02', interval '10 seconds') t,
+     generate_series(1, 4) d;
+ALTER TABLE fcache SET ACCESS METHOD hyperstripe;
+CREATE VIEW fcache_result AS
+SELECT count(*), sum(reading), min(reading), max(reading),
+       (SELECT count(*) FROM fcache WHERE device = 2) AS device2,
+       (SELECT count(*) FROM fcache WHERE reading > 8000) AS high
+FROM fcache;
+CREATE TABLE fcache_expected AS SELECT * FROM fcache_result;
+-- A second scan uses the cached footer
+SELECT * FROM fcache_result EXCEPT SELECT * FROM fcache_expected;
+SELECT * FROM fcache_result EXCEPT SELECT * FROM fcache_expected;
+-- A new column changes the decoded footer, so the cached one is replaced
+ALTER TABLE fcache ADD COLUMN extra int;
+SELECT count(*), count(extra) FROM fcache WHERE reading > 8000;
+SELECT * FROM fcache_result EXCEPT SELECT * FROM fcache_expected;
+-- A cache too small for one footer evicts it while scans hold it
+SET timescaledb.hyperstripe_footer_cache_size = '1kB';
+SELECT * FROM fcache_result EXCEPT SELECT * FROM fcache_expected;
+-- Without the cache, every scan decodes the footer
+SET timescaledb.hyperstripe_footer_cache_size = 0;
+SELECT * FROM fcache_result EXCEPT SELECT * FROM fcache_expected;
+RESET timescaledb.hyperstripe_footer_cache_size;
+-- An error during a scan releases the scan's footers
+\set ON_ERROR_STOP 0
+SELECT count(*) FROM fcache WHERE 1 / (reading - 8000)::int > 0;
+\set ON_ERROR_STOP 1
+SELECT * FROM fcache_result EXCEPT SELECT * FROM fcache_expected;
+-- A rewrite gives the relation a new file, and new footers
+ALTER TABLE fcache SET ACCESS METHOD heap;
+ALTER TABLE fcache SET ACCESS METHOD hyperstripe;
+SELECT * FROM fcache_result EXCEPT SELECT * FROM fcache_expected;
+DROP VIEW fcache_result;
+DROP TABLE fcache_expected;
+DROP TABLE fcache;

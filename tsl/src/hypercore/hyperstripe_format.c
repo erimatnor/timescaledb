@@ -18,17 +18,20 @@
 #include <access/xact.h>
 #include <access/xloginsert.h>
 #include <catalog/pg_type.h>
+#include <lib/ilist.h>
 #include <miscadmin.h>
 #include <storage/bufmgr.h>
 #include <storage/lmgr.h>
 #include <storage/procarray.h>
 #include <utils/datum.h>
+#include <utils/hsearch.h>
 #include <utils/inval.h>
 #include <utils/memutils.h>
 #include <utils/snapmgr.h>
 #include <utils/typcache.h>
 
 #include "debug_assert.h"
+#include "guc.h"
 #include "hyperstripe.h"
 
 #if PG18_GE
@@ -1003,16 +1006,140 @@ hs_alloc_attoffs(int n)
 	return attoffs;
 }
 
-/*
- * Read and decode the footer of a stripe. The footer starts with one
- * reference, and is freed when the last reference is dropped.
+/* ------------------------------------------------------------------------
+ * Footer cache
+ *
+ * Decoding a footer, and deforming the metadata tuples of its segments,
+ * costs every scan of a stripe as much as filtering its segments does, so a
+ * backend keeps decoded footers in a cache, up to a size set by
+ * timescaledb.hyperstripe_footer_cache_size.
+ *
+ * The bytes of a stripe never change once written, so cached footers need no
+ * invalidation. The key is the relation's file and the stripe id: a rewrite
+ * or TRUNCATE gives the relation a new file, and stripe ids are not reused
+ * within one. Should a dropped relation's file number be reused, its stale
+ * footers do not match the new directory entries, which a hit checks.
+ *
+ * Readers do not use the cached footer directly. Each gets a
+ * HyperstripeFooter of its own, in a memory context whose reset callback
+ * drops the reader's reference on the shared data, so that an error that
+ * frees the reader's memory frees the reference too.
+ * ------------------------------------------------------------------------
  */
-HyperstripeFooter *
-hs_footer_read(Relation rel, const HyperstripeDirEntry *entry, MemoryContext parent)
+
+typedef struct HyperstripeFooterCacheKey
 {
-	MemoryContext mcxt = AllocSetContextCreate(parent, "Hyperstripe footer", ALLOCSET_SMALL_SIZES);
+	RelFileLocator locator;
+	uint32 stripe_id;
+} HyperstripeFooterCacheKey;
+
+struct HyperstripeFooterData
+{
+	HyperstripeFooterCacheKey key;
+	MemoryContext mcxt; /* Holds this struct and everything it points to */
+	int refcount;		/* Readers, plus one while in the cache */
+	bool cached;
+	Size size; /* Memory accounted to the cache */
+	dlist_node lru;
+	HyperstripeFooter footer; /* What readers' footers start from */
+};
+
+typedef struct HyperstripeFooterCacheEntry
+{
+	HyperstripeFooterCacheKey key;
+	HyperstripeFooterData *data;
+} HyperstripeFooterCacheEntry;
+
+static HTAB *footer_cache = NULL;
+static MemoryContext footer_cache_mcxt = NULL;
+static dlist_head footer_cache_lru = DLIST_STATIC_INIT(footer_cache_lru);
+static Size footer_cache_size = 0;
+
+static void
+hs_footer_data_release(HyperstripeFooterData *data)
+{
+	Assert(data->refcount > 0);
+
+	if (--data->refcount == 0)
+	{
+		Assert(!data->cached);
+		MemoryContextDelete(data->mcxt);
+	}
+}
+
+static void
+hs_footer_cache_remove(HyperstripeFooterData *data)
+{
+	Assert(data->cached);
+	hash_search(footer_cache, &data->key, HASH_REMOVE, NULL);
+	dlist_delete(&data->lru);
+	footer_cache_size -= data->size;
+	data->cached = false;
+	hs_footer_data_release(data);
+}
+
+static Size
+hs_footer_cache_limit(void)
+{
+	return (Size) ts_guc_hyperstripe_footer_cache_size * 1024;
+}
+
+/*
+ * Evict the least recently used footers while the cache is over its limit.
+ * Footers that readers hold stay alive until they let go.
+ */
+static void
+hs_footer_cache_evict(void)
+{
+	while (footer_cache_size > hs_footer_cache_limit() && !dlist_is_empty(&footer_cache_lru))
+	{
+		hs_footer_cache_remove(dlist_tail_element(HyperstripeFooterData, lru, &footer_cache_lru));
+	}
+}
+
+static void
+hs_footer_cache_account(HyperstripeFooterData *data)
+{
+	const Size size = MemoryContextMemAllocated(data->mcxt, true);
+
+	if (data->cached)
+	{
+		footer_cache_size += size - data->size;
+	}
+
+	data->size = size;
+}
+
+/*
+ * Check that a cached footer is the one of the directory entry, and was
+ * decoded for the relation's current columns.
+ */
+static bool
+hs_footer_data_matches(const HyperstripeFooterData *data, Relation rel,
+					   const HyperstripeDirEntry *entry)
+{
+	const HyperstripeDirEntry *cached = &data->footer.entry;
+
+	return data->footer.natts_table == RelationGetDescr(rel)->natts &&
+		   cached->first_rowid == entry->first_rowid && cached->end_rowid == entry->end_rowid &&
+		   cached->nsegments == entry->nsegments && cached->nruns == entry->nruns &&
+		   cached->footer_block == entry->footer_block &&
+		   cached->footer_offset == entry->footer_offset && cached->footer_len == entry->footer_len;
+}
+
+/*
+ * Read and decode the footer of a stripe into new shared data, with one
+ * reference for the caller. The data is created in the current memory
+ * context, so that an error frees it.
+ */
+static HyperstripeFooterData *
+hs_footer_load(Relation rel, const HyperstripeDirEntry *entry)
+{
+	MemoryContext mcxt =
+		AllocSetContextCreate(CurrentMemoryContext, "Hyperstripe footer", ALLOCSET_SMALL_SIZES);
 	MemoryContext oldmcxt = MemoryContextSwitchTo(mcxt);
-	HyperstripeFooter *footer = palloc0(sizeof(HyperstripeFooter));
+	HyperstripeFooterData *data = palloc0(sizeof(HyperstripeFooterData));
+	HyperstripeFooter *footer = &data->footer;
 	char *buf = palloc(entry->footer_len);
 	const HyperstripeFooterHeader *hdr = (const HyperstripeFooterHeader *) buf;
 	const int natts_table = RelationGetDescr(rel)->natts;
@@ -1045,9 +1172,10 @@ hs_footer_read(Relation rel, const HyperstripeDirEntry *entry, MemoryContext par
 						RelationGetRelationName(rel))));
 	}
 
+	data->mcxt = mcxt;
+	data->refcount = 1;
 	footer->entry = *entry;
-	footer->mcxt = mcxt;
-	footer->refcount = 1;
+	footer->data = data;
 	footer->nsegments = hdr->nsegments;
 	footer->natts = hdr->natts;
 	footer->ndata = hdr->ndata;
@@ -1152,8 +1280,185 @@ hs_footer_read(Relation rel, const HyperstripeDirEntry *entry, MemoryContext par
 	TupleDescFinalize(footer->meta_desc);
 	Ensure(ndata == footer->ndata, "invalid number of data columns in stripe footer");
 	MemoryContextSwitchTo(oldmcxt);
+	hs_footer_cache_account(data);
+
+	return data;
+}
+
+/*
+ * Get the shared data of a stripe's footer from the cache, or read it and
+ * add it to the cache. The caller gets a reference.
+ */
+static HyperstripeFooterData *
+hs_footer_cache_get(Relation rel, const HyperstripeDirEntry *entry)
+{
+	HyperstripeFooterCacheKey key;
+	HyperstripeFooterCacheEntry *centry;
+	HyperstripeFooterData *data;
+	bool found;
+
+	if (footer_cache == NULL)
+	{
+		HASHCTL ctl = {
+			.keysize = sizeof(HyperstripeFooterCacheKey),
+			.entrysize = sizeof(HyperstripeFooterCacheEntry),
+		};
+
+		footer_cache_mcxt = AllocSetContextCreate(CacheMemoryContext,
+												  "Hyperstripe footer cache",
+												  ALLOCSET_DEFAULT_SIZES);
+		ctl.hcxt = footer_cache_mcxt;
+		footer_cache = hash_create("Hyperstripe footer cache",
+								   64,
+								   &ctl,
+								   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+
+	/* The size limit can have been lowered */
+	hs_footer_cache_evict();
+
+	memset(&key, 0, sizeof(key));
+	key.locator = rel->rd_locator;
+	key.stripe_id = entry->stripe_id;
+	centry = hash_search(footer_cache, &key, HASH_FIND, NULL);
+
+	if (centry != NULL)
+	{
+		data = centry->data;
+
+		if (hs_footer_data_matches(data, rel, entry))
+		{
+			dlist_move_head(&footer_cache_lru, &data->lru);
+			data->refcount++;
+			return data;
+		}
+
+		hs_footer_cache_remove(data);
+	}
+
+	data = hs_footer_load(rel, entry);
+	MemoryContextSetParent(data->mcxt, footer_cache_mcxt);
+
+	if (hs_footer_cache_limit() > 0)
+	{
+		centry = hash_search(footer_cache, &key, HASH_ENTER, &found);
+		Assert(!found);
+		centry->data = data;
+		data->key = key;
+		data->cached = true;
+		data->refcount++;
+		dlist_push_head(&footer_cache_lru, &data->lru);
+		footer_cache_size += data->size;
+		hs_footer_cache_evict();
+	}
+
+	return data;
+}
+
+static void
+hs_footer_reset_callback(void *arg)
+{
+	hs_footer_data_release((HyperstripeFooterData *) arg);
+}
+
+/*
+ * Get the decoded footer of a stripe. The footer starts with one reference,
+ * and is freed when the last reference is dropped or the parent memory
+ * context is freed.
+ */
+HyperstripeFooter *
+hs_footer_read(Relation rel, const HyperstripeDirEntry *entry, MemoryContext parent)
+{
+	MemoryContext mcxt = AllocSetContextCreate(parent, "Hyperstripe footer", ALLOCSET_SMALL_SIZES);
+	HyperstripeFooter *footer = MemoryContextAlloc(mcxt, sizeof(HyperstripeFooter));
+	MemoryContextCallback *callback = MemoryContextAlloc(mcxt, sizeof(MemoryContextCallback));
+
+	/* Allocate first, so that nothing can fail between taking the reference
+	 * and registering the callback that drops it */
+	HyperstripeFooterData *data = hs_footer_cache_get(rel, entry);
+
+	*footer = data->footer;
+	footer->entry = *entry;
+	footer->mcxt = mcxt;
+	footer->refcount = 1;
+	callback->func = hs_footer_reset_callback;
+	callback->arg = data;
+	MemoryContextRegisterResetCallback(mcxt, callback);
 
 	return footer;
+}
+
+/*
+ * Deform the metadata tuples of all segments of the footer, unless that has
+ * been done, so that hs_footer_meta_value() can return their values.
+ */
+void
+hs_footer_decode_meta(HyperstripeFooter *footer)
+{
+	HyperstripeFooterData *data = footer->data;
+	HyperstripeFooter *shared = &data->footer;
+
+	if (shared->meta_values == NULL)
+	{
+		MemoryContext oldmcxt = MemoryContextSwitchTo(data->mcxt);
+		const int natts = shared->natts;
+		const int nsegments = shared->nsegments;
+		Datum **values = palloc(sizeof(Datum *) * Max(natts, 1));
+		bool **isnull = palloc(sizeof(bool *) * Max(natts, 1));
+		Datum *row_values = palloc(sizeof(Datum) * Max(natts, 1));
+		bool *row_isnull = palloc(sizeof(bool) * Max(natts, 1));
+
+		for (int i = 0; i < natts; i++)
+		{
+			values[i] = palloc(sizeof(Datum) * Max(nsegments, 1));
+			isnull[i] = palloc(sizeof(bool) * Max(nsegments, 1));
+		}
+
+		for (int segment = 0; segment < nsegments; segment++)
+		{
+			MinimalTuple mtup = hs_footer_segment_meta(shared, segment);
+			HeapTupleData tuple;
+
+			tuple.t_len = mtup->t_len + MINIMAL_TUPLE_OFFSET;
+			tuple.t_data = (HeapTupleHeader) ((char *) mtup - MINIMAL_TUPLE_OFFSET);
+			ItemPointerSetInvalid(&tuple.t_self);
+			tuple.t_tableOid = InvalidOid;
+			heap_deform_tuple(&tuple, shared->meta_desc, row_values, row_isnull);
+
+			for (int i = 0; i < natts; i++)
+			{
+				values[i][segment] = row_values[i];
+				isnull[i][segment] = row_isnull[i];
+			}
+		}
+
+		pfree(row_values);
+		pfree(row_isnull);
+		MemoryContextSwitchTo(oldmcxt);
+		shared->meta_isnull = isnull;
+		shared->meta_values = values;
+		hs_footer_cache_account(data);
+		hs_footer_cache_evict();
+	}
+
+	footer->meta_values = shared->meta_values;
+	footer->meta_isnull = shared->meta_isnull;
+}
+
+/*
+ * Check if the metadata of the footer is deformed, so that
+ * hs_footer_meta_value() can be used without deforming it now.
+ */
+bool
+hs_footer_meta_is_decoded(HyperstripeFooter *footer)
+{
+	if (footer->meta_values == NULL && footer->data->footer.meta_values != NULL)
+	{
+		footer->meta_values = footer->data->footer.meta_values;
+		footer->meta_isnull = footer->data->footer.meta_isnull;
+	}
+
+	return footer->meta_values != NULL;
 }
 
 /*

@@ -345,12 +345,21 @@ typedef struct HyperstripeFooterHeader
 
 /*
  * A decoded stripe footer.
+ *
+ * The footer of a stripe never changes once written, so a backend decodes
+ * it once and keeps it in a cache, shared by all readers of the stripe. A
+ * reader gets its own HyperstripeFooter, which points into the shared data
+ * and has the reader's copy of the directory entry: the entry does change,
+ * when the stripe is removed or frozen.
  */
+typedef struct HyperstripeFooterData HyperstripeFooterData;
+
 typedef struct HyperstripeFooter
 {
-	HyperstripeDirEntry entry;
-	MemoryContext mcxt;
-	int refcount; /* Freed when the last reference is dropped */
+	HyperstripeDirEntry entry; /* The reader's directory entry */
+	MemoryContext mcxt;		   /* This reader's footer only */
+	int refcount;			   /* Freed when the last reference is dropped */
+	HyperstripeFooterData *data;
 	int nsegments;
 	int natts;
 	int ndata;
@@ -373,6 +382,14 @@ typedef struct HyperstripeFooter
 	int16 *min_attoff;
 	int16 *max_attoff;
 	int16 *bloom_attoff;
+	/*
+	 * The metadata tuples of the segments deformed into one array per
+	 * attribute of the compressed schema, indexed by segment, or NULL until
+	 * hs_footer_decode_meta() is called. By-reference values point into the
+	 * footer.
+	 */
+	Datum **meta_values;
+	bool **meta_isnull;
 } HyperstripeFooter;
 
 /* Stripe directory snapshot */
@@ -400,6 +417,8 @@ extern HyperstripeFooter *hs_footer_read(Relation rel, const HyperstripeDirEntry
 										 MemoryContext mcxt);
 extern void hs_footer_pin(HyperstripeFooter *footer);
 extern void hs_footer_unpin(HyperstripeFooter *footer);
+extern void hs_footer_decode_meta(HyperstripeFooter *footer);
+extern bool hs_footer_meta_is_decoded(HyperstripeFooter *footer);
 extern int hs_footer_find_segment(const HyperstripeFooter *footer, uint64 rowid);
 /* Most blocks that a column chunk of len bytes can span */
 #define HS_CHUNK_MAX_BLOCKS(len) ((len) / HS_PAYLOAD_SIZE + 2)
@@ -410,6 +429,19 @@ extern void hs_prefetch_footer(Relation rel, const HyperstripeDirEntry *entry);
 extern struct varlena *hs_read_chunk(Relation rel, const HyperstripeFooter *footer, int segment,
 									 int data_index, MemoryContext mcxt);
 extern MinimalTuple hs_footer_segment_meta(const HyperstripeFooter *footer, int segment);
+
+/*
+ * A value of a segment's metadata tuple, after hs_footer_decode_meta().
+ */
+static inline Datum
+hs_footer_meta_value(const HyperstripeFooter *footer, int segment, int attoff, bool *isnull)
+{
+	Assert(footer->meta_values != NULL);
+	Assert(segment >= 0 && segment < footer->nsegments);
+	Assert(attoff >= 0 && attoff < footer->natts);
+	*isnull = footer->meta_isnull[attoff][segment];
+	return footer->meta_values[attoff][segment];
+}
 extern bool hs_stripe_is_visible(const HyperstripeDirEntry *entry, Snapshot snapshot);
 
 /* Slot backend */

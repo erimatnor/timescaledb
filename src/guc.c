@@ -286,6 +286,7 @@ bool ts_guc_debug_compression_path_info = false;
 bool ts_guc_enable_rowlevel_compression_locking = false;
 TSDLLEXPORT bool ts_guc_default_hypercore_use_access_method = false;
 TSDLLEXPORT bool ts_guc_compress_to_hyperstripe = false;
+TSDLLEXPORT int ts_guc_hyperstripe_footer_cache_size = 32768;
 TSDLLEXPORT char *ts_guc_hypercore_indexam_whitelist;
 TSDLLEXPORT HypercoreCopyToBehavior ts_guc_hypercore_copy_to_behavior =
 	HYPERCORE_COPY_NO_COMPRESSED_DATA;
@@ -1817,6 +1818,21 @@ _guc_init(void)
 							 NULL,
 							 NULL,
 							 NULL);
+
+	DefineCustomIntVariable(MAKE_EXTOPTION("hyperstripe_footer_cache_size"),
+							"Memory for the decoded stripe footers of hyperstripe relations",
+							"Each backend keeps the decoded footers of the stripes it reads, up "
+							"to this size, so that scans need not decode them again. Setting "
+							"this to 0 disables the cache.",
+							&ts_guc_hyperstripe_footer_cache_size,
+							32768,
+							0,
+							MAX_KILOBYTES,
+							PGC_USERSET,
+							GUC_UNIT_KB,
+							NULL,
+							NULL,
+							NULL);
 
 	DefineCustomStringVariable(MAKE_EXTOPTION("hypercore_indexam_whitelist"),
 							   gettext_noop(

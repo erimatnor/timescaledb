@@ -711,9 +711,6 @@ typedef struct HyperstripeScanDescData
 	/* Segment filters */
 	bool *is_segmentby; /* Per table column, from the settings */
 	HyperstripeKeyRange *key_ranges;
-	Datum *meta_values;
-	bool *meta_isnull;
-	int meta_capacity;
 
 	/* ANALYZE */
 	HyperstripeFooter *an_footer;
@@ -1006,26 +1003,6 @@ hs_scan_init_keys(HyperstripeScanDesc scan)
 	MemoryContextSwitchTo(oldmcxt);
 }
 
-static void
-hs_deform_meta(HyperstripeScanDesc scan, HyperstripeFooter *footer, int segment)
-{
-	MinimalTuple mtup = hs_footer_segment_meta(footer, segment);
-	HeapTupleData tuple;
-
-	if (scan->meta_capacity < footer->natts)
-	{
-		scan->meta_values = MemoryContextAlloc(scan->mcxt, sizeof(Datum) * footer->natts);
-		scan->meta_isnull = MemoryContextAlloc(scan->mcxt, sizeof(bool) * footer->natts);
-		scan->meta_capacity = footer->natts;
-	}
-
-	tuple.t_len = mtup->t_len + MINIMAL_TUPLE_OFFSET;
-	tuple.t_data = (HeapTupleHeader) ((char *) mtup - MINIMAL_TUPLE_OFFSET);
-	ItemPointerSetInvalid(&tuple.t_self);
-	tuple.t_tableOid = InvalidOid;
-	heap_deform_tuple(&tuple, footer->meta_desc, scan->meta_values, scan->meta_isnull);
-}
-
 static inline bool
 hs_key_test(const ScanKey key, FmgrInfo *func, Datum value)
 {
@@ -1045,7 +1022,7 @@ hs_segment_matches_keys(HyperstripeScanDesc scan, HyperstripeFooter *footer, int
 		return true;
 	}
 
-	hs_deform_meta(scan, footer, segment);
+	hs_footer_decode_meta(footer);
 
 	for (int i = 0; i < scan->rs_base.rs_nkeys; i++)
 	{
@@ -1064,10 +1041,11 @@ hs_segment_matches_keys(HyperstripeScanDesc scan, HyperstripeFooter *footer, int
 
 		if (footer->segmentby_attoff[attoff] >= 0)
 		{
-			const int moff = footer->segmentby_attoff[attoff];
+			bool isnull;
+			const Datum value =
+				hs_footer_meta_value(footer, segment, footer->segmentby_attoff[attoff], &isnull);
 
-			if (scan->meta_isnull[moff] ||
-				!hs_key_test(key, &key->sk_func, scan->meta_values[moff]))
+			if (isnull || !hs_key_test(key, &key->sk_func, value))
 			{
 				return false;
 			}
@@ -1093,13 +1071,18 @@ hs_segment_matches_keys(HyperstripeScanDesc scan, HyperstripeFooter *footer, int
 			continue;
 		}
 
+		bool min_isnull;
+		bool max_isnull;
+		const Datum min = hs_footer_meta_value(footer, segment, minoff, &min_isnull);
+		const Datum max = hs_footer_meta_value(footer, segment, maxoff, &max_isnull);
+
 		/* Min and max are NULL if all values are, and no row matches */
-		if (scan->meta_isnull[minoff] && scan->meta_isnull[maxoff])
+		if (min_isnull && max_isnull)
 		{
 			return false;
 		}
 
-		if (scan->meta_isnull[minoff] || scan->meta_isnull[maxoff])
+		if (min_isnull || max_isnull)
 		{
 			continue;
 		}
@@ -1108,22 +1091,21 @@ hs_segment_matches_keys(HyperstripeScanDesc scan, HyperstripeFooter *footer, int
 		{
 			case BTLessStrategyNumber:
 			case BTLessEqualStrategyNumber:
-				if (!hs_key_test(key, &key->sk_func, scan->meta_values[minoff]))
+				if (!hs_key_test(key, &key->sk_func, min))
 				{
 					return false;
 				}
 				break;
 			case BTGreaterStrategyNumber:
 			case BTGreaterEqualStrategyNumber:
-				if (!hs_key_test(key, &key->sk_func, scan->meta_values[maxoff]))
+				if (!hs_key_test(key, &key->sk_func, max))
 				{
 					return false;
 				}
 				break;
 			case BTEqualStrategyNumber:
-				if (scan->key_ranges[i].valid &&
-					(!hs_key_test(key, &scan->key_ranges[i].le, scan->meta_values[minoff]) ||
-					 !hs_key_test(key, &scan->key_ranges[i].ge, scan->meta_values[maxoff])))
+				if (scan->key_ranges[i].valid && (!hs_key_test(key, &scan->key_ranges[i].le, min) ||
+												  !hs_key_test(key, &scan->key_ranges[i].ge, max)))
 				{
 					return false;
 				}
