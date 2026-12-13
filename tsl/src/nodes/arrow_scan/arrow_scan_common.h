@@ -220,6 +220,7 @@ typedef struct ArrowScanCostInfo
 
 	/* Columns that the vectorized filters decode, excluding segmentby columns */
 	int num_filter_columns;
+	Cost filter_decode_cost;  /* Decoding the values of these columns, per row */
 	Bitmapset *filter_attnos; /* Offset by FirstLowInvalidHeapAttributeNumber */
 	bool has_row_filters;	  /* Vectorized or other quals filter the rows */
 
@@ -233,6 +234,8 @@ typedef struct ArrowScanCostInfo
 } ArrowScanCostInfo;
 
 extern void arrow_scan_cost_info_init(PlannerInfo *root, RelOptInfo *rel, ArrowScanCostInfo *info);
+extern Cost arrow_scan_decode_cost(const RelOptInfo *rel, Oid relid, const HypercoreInfo *hcinfo,
+								   AttrNumber attno);
 extern double arrow_scan_estimate_segments(PlannerInfo *root, RelOptInfo *rel,
 										   ArrowScanCostInfo *info, List *quals);
 extern Cost arrow_scan_segments_cost(const ArrowScanCostInfo *info, double segments,

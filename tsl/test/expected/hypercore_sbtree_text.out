@@ -114,23 +114,17 @@ SET enable_seqscan = off;
 EXPLAIN (costs off)
 SELECT * FROM weather WHERE station = 'ST00042' AND day = '2024-01-05' AND element = 'TMAX';
 --- QUERY PLAN ---
- Custom Scan (ArrowIndexScan) on _hyper_1_1_chunk
-   Index: _hyper_1_1_chunk_weather_key
-   Pruning Cond: ((day = '01-05-2024'::date) AND (element = 'TMAX'::text))
-   Vectorized Filter: (station = 'ST00042'::text)
+ Index Scan using _hyper_1_1_chunk_weather_key on _hyper_1_1_chunk
+   Index Cond: ((day = '01-05-2024'::date) AND (element = 'TMAX'::text) AND (station = 'ST00042'::text))
 
 EXPLAIN (costs off)
 SELECT * FROM weather WHERE element = 'SNOW' AND note = 'note 37';
 --- QUERY PLAN ---
  Append
-   ->  Custom Scan (ArrowIndexScan) on _hyper_1_1_chunk
-         Index: _hyper_1_1_chunk_weather_element_note
-         Pruning Cond: (element = 'SNOW'::text)
-         Vectorized Filter: (note = 'note 37'::text)
-   ->  Custom Scan (ArrowIndexScan) on _hyper_1_2_chunk
-         Index: _hyper_1_2_chunk_weather_element_note
-         Pruning Cond: (element = 'SNOW'::text)
-         Vectorized Filter: (note = 'note 37'::text)
+   ->  Index Scan using _hyper_1_1_chunk_weather_element_note on _hyper_1_1_chunk
+         Index Cond: ((element = 'SNOW'::text) AND (note = 'note 37'::text))
+   ->  Index Scan using _hyper_1_2_chunk_weather_element_note on _hyper_1_2_chunk
+         Index Cond: ((element = 'SNOW'::text) AND (note = 'note 37'::text))
    ->  Custom Scan (ArrowIndexScan) on _hyper_1_3_chunk
          Index: _hyper_1_3_chunk_weather_element_note
          Pruning Cond: (element = 'SNOW'::text)

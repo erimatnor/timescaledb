@@ -1172,6 +1172,42 @@ arrow_scan_exec_quals(ArrowScanQualState *aqstate, ScanState *ss, ArrowScanFetch
 #define ARROW_SCAN_DECODE_COST (0.5 * cpu_operator_cost)
 
 /*
+ * Cost of decoding a value of a column, as above for a fixed-length value.
+ * A variable-length value is copied out of its segment and compared byte by
+ * byte, so its cost grows with its width: decoding and matching long text
+ * values takes many times longer than fixed-length ones.
+ */
+Cost
+arrow_scan_decode_cost(const RelOptInfo *rel, Oid relid, const HypercoreInfo *hcinfo,
+					   AttrNumber attno)
+{
+	if (attno > 0 && attno <= hcinfo->num_columns && attno <= rel->max_attr)
+	{
+		const Oid typid = hcinfo->columns[AttrNumberGetAttrOffset(attno)].typid;
+
+		if (get_typlen(typid) == -1)
+		{
+			/* The planner sets the width of the columns that the scan returns */
+			int32 width = rel->attr_widths[attno - rel->min_attr];
+
+			if (width <= 0)
+			{
+				width = get_attavgwidth(relid, attno);
+			}
+
+			if (width <= 0)
+			{
+				width = get_typavgwidth(typid, -1);
+			}
+
+			return ARROW_SCAN_DECODE_COST * (1.0 + width / 8.0);
+		}
+	}
+
+	return ARROW_SCAN_DECODE_COST;
+}
+
+/*
  * Cost of returning a row of a segment. Without filters on the rows, the
  * scans project the rows directly from the decoded values, which is cheaper
  * than returning them through the qual loop.
@@ -1288,6 +1324,13 @@ arrow_scan_cost_info_init(PlannerInfo *root, RelOptInfo *rel, ArrowScanCostInfo 
 	}
 
 	info->num_filter_columns = bms_num_members(filter_attnos);
+	info->filter_decode_cost = 0;
+
+	for (int x = -1; (x = bms_next_member(filter_attnos, x)) >= 0;)
+	{
+		info->filter_decode_cost +=
+			arrow_scan_decode_cost(rel, rte->relid, hcinfo, x + FirstLowInvalidHeapAttributeNumber);
+	}
 	info->filter_attnos = filter_attnos;
 	info->has_row_filters = vectorized_quals != NIL || row_quals != NIL;
 	RelationClose(relation);
@@ -1349,8 +1392,7 @@ arrow_scan_segments_cost(const ArrowScanCostInfo *info, double segments, double 
 	const double output_rows = Min(filtered_rows, info->output_rows);
 
 	return segments * (ARROW_SCAN_SEGMENT_COST + info->segment_qual_cost) +
-		   segment_rows * info->num_filter_columns * ARROW_SCAN_DECODE_COST +
-		   filtered_rows * info->row_qual_cost +
+		   segment_rows * info->filter_decode_cost + filtered_rows * info->row_qual_cost +
 		   output_rows *
 			   (info->has_row_filters ? ARROW_SCAN_ROW_COST : ARROW_SCAN_UNFILTERED_ROW_COST) +
 		   rowstore_rows * (cpu_tuple_cost + info->qual_cost);
@@ -1384,13 +1426,13 @@ arrow_scan_vector_agg_cost(PlannerInfo *root, const Path *path, const Bitmapset 
 	Relation relation = RelationIdGetRelation(rte->relid);
 	const HypercoreInfo *hcinfo = RelationGetHypercoreInfo(relation);
 	ArrowScanCostInfo info;
-	int num_columns;
+	Cost decode_cost;
 	int x = -1;
 
 	arrow_scan_cost_info_init(root, rel, &info);
 
 	/* The columns to decode, besides the ones of the filters */
-	num_columns = info.num_filter_columns;
+	decode_cost = info.filter_decode_cost;
 
 	while ((x = bms_next_member(attnos, x)) >= 0)
 	{
@@ -1400,7 +1442,7 @@ arrow_scan_vector_agg_cost(PlannerInfo *root, const Path *path, const Bitmapset 
 			!hcinfo->columns[AttrNumberGetAttrOffset(attno)].is_segmentby &&
 			!bms_is_member(x, info.filter_attnos))
 		{
-			num_columns++;
+			decode_cost += arrow_scan_decode_cost(rel, rte->relid, hcinfo, attno);
 		}
 	}
 
@@ -1419,8 +1461,7 @@ arrow_scan_vector_agg_cost(PlannerInfo *root, const Path *path, const Bitmapset 
 	Cost cpu_run_cost = info.num_segments * (info.num_scankeys + list_length(info.bloom_quals)) *
 							cpu_operator_cost +
 						segments * (ARROW_SCAN_SEGMENT_COST + info.segment_qual_cost) +
-						segment_rows * num_columns * ARROW_SCAN_DECODE_COST +
-						filtered_rows * info.row_qual_cost +
+						segment_rows * decode_cost + filtered_rows * info.row_qual_cost +
 						output_rows * num_row_steps * ARROW_SCAN_VECTOR_AGG_ROW_COST +
 						info.rowstore_rows * (cpu_tuple_cost + info.qual_cost);
 
