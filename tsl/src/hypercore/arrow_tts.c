@@ -1206,6 +1206,45 @@ arrow_slot_get_column_minmax(TupleTableSlot *slot, AttrNumber attno, Oid collati
 }
 
 /*
+ * Whether a non-segmentby column of the segment that the slot holds has NULL
+ * values, which the header of its compressed data says without decompressing
+ * it. A column without data in the segment has only NULL values.
+ */
+bool
+arrow_slot_column_has_nulls(TupleTableSlot *slot, AttrNumber attno)
+{
+	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
+	const int16 attoff = AttrNumberGetAttrOffset(attno);
+	MemoryContext mcxt = arrow_slot_per_segment_memory_context(slot);
+	bool isnull;
+	bool copied;
+
+	Assert(aslot->segment_stored);
+
+	if (aslot->segmentby_attrs[attoff])
+	{
+		(void) aslot->storage_ops->segmentby_value(aslot, attoff, &isnull);
+		return isnull;
+	}
+
+	Datum value = aslot->storage_ops->compressed_value(aslot, attoff, mcxt, mcxt, &isnull, &copied);
+
+	if (isnull)
+	{
+		return true;
+	}
+
+	const bool hasnulls = compressed_data_has_nulls(value);
+
+	if (copied)
+	{
+		pfree(DatumGetPointer(value));
+	}
+
+	return hasnulls;
+}
+
+/*
  * Set an attribute of the slot to the min or max of its column in the
  * segment, or NULL if the column has no min and max.
  */
