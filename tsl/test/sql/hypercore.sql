@@ -639,4 +639,16 @@ select time, device from initplan_brin
 order by abs(temp - (select 2.0)), time limit 3;
 reset enable_seqscan;
 
+-- Building an index from a block range is not supported, since block
+-- numbers only address the non-compressed rows
+set timescaledb.hypercore_indexam_whitelist = 'btree, hash, zonemap, sparse_btree, brin';
+create index initplan_brin_time on initplan_brin using brin (time);
+select i.indexrelid::regclass as brin_index
+from pg_index i join pg_class c on c.oid = i.indexrelid join pg_am a on a.oid = c.relam
+where i.indrelid = :'chunk'::regclass and a.amname = 'brin' \gset
+select brin_desummarize_range(:'brin_index', 0);
+\set ON_ERROR_STOP 0
+select brin_summarize_range(:'brin_index', 0);
+\set ON_ERROR_STOP 1
+reset timescaledb.hypercore_indexam_whitelist;
 drop table initplan_brin;

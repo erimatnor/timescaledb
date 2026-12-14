@@ -4002,6 +4002,21 @@ hypercore_index_build_range_scan(Relation relation, Relation indexRelation, Inde
 		return 0.0;
 	}
 
+	/*
+	 * Block numbers address only the non-compressed relation, so a block
+	 * range cannot select the compressed rows that a build of the range
+	 * would have to include. Heap's build cannot limit a scan that it is
+	 * given to a range either.
+	 */
+	if (start_blockno != 0 || numblocks != InvalidBlockNumber)
+	{
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot build index \"%s\" from a block range of hypercore relation \"%s\"",
+						RelationGetRelationName(indexRelation),
+						RelationGetRelationName(relation))));
+	}
+
 	for (int i = 0; i < indexInfo->ii_NumIndexAttrs; i++)
 	{
 		const AttrNumber attno = indexInfo->ii_IndexAttrNumbers[i];
@@ -4292,8 +4307,8 @@ hypercore_index_build_range_scan(Relation relation, Relation indexRelation, Inde
 												 /* allow_sync = */ true,
 												 anyvisible,
 												 progress,
-												 start_blockno,
-												 numblocks,
+												 /* start_blockno = */ 0,
+												 /* numblocks = */ InvalidBlockNumber,
 												 hypercore_index_build_callback,
 												 &icstate,
 												 hscan->cscan_desc);
@@ -4313,17 +4328,18 @@ hypercore_index_build_range_scan(Relation relation, Relation indexRelation, Inde
 	bms_free(icstate.orderby_cols);
 
 	const TableAmRoutine *oldtam = switch_to_heapam(relation);
-	double ntuples = relation->rd_tableam->index_build_range_scan(relation,
-																  indexRelation,
-																  indexInfo,
-																  /* allow_sync = */ true,
-																  anyvisible,
-																  progress,
-																  start_blockno,
-																  numblocks,
-																  callback,
-																  callback_state,
-																  hscan->uscan_desc);
+	double ntuples =
+		relation->rd_tableam->index_build_range_scan(relation,
+													 indexRelation,
+													 indexInfo,
+													 /* allow_sync = */ true,
+													 anyvisible,
+													 progress,
+													 /* start_blockno = */ 0,
+													 /* numblocks = */ InvalidBlockNumber,
+													 callback,
+													 callback_state,
+													 hscan->uscan_desc);
 	relation->rd_tableam = oldtam;
 	/* Heap's index_build_range_scan() should have ended the scan, so set the
 	 * scan descriptor to NULL here in order to not try to close it again in
