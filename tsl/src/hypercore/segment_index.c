@@ -87,6 +87,12 @@
  * other rows of a segment, and need not tell segment entries from those of
  * rowstore rows. Writers of segments do not support unique segment indexes.
  *
+ * A mover of rows out of a segment into the rowstore, like decompression,
+ * deletes the segment and inserts its rows into SEGMENT_INDEX_SPARSE indexes
+ * through segment_index_insert_moved_row(), without a uniqueness check: the
+ * rows were unique, and a concurrent insert of one of their keys finds the
+ * deleted segment and waits for the mover.
+ *
  * Scan
  * ----
  *
@@ -481,6 +487,42 @@ segment_index_insert(Relation index, IndexInfo *indexInfo, Relation heaprel, Tup
 	}
 
 	ExecDropSingleTupleTableSlot(segslot);
+}
+
+/*
+ * Insert the entry of a row that moves out of a segment into the rowstore,
+ * as decompression does, into a segment index.
+ *
+ * The mover deletes the segment and inserts its rows. They were unique, and
+ * a concurrent insert of one of their keys finds the segment, and waits for
+ * the mover to end, so no uniqueness check is needed. The entry is a
+ * rowstore row's, so the index sees it as any other row.
+ */
+void
+segment_index_insert_moved_row(Relation index, IndexInfo *indexInfo, Relation heaprel,
+							   TupleTableSlot *slot, EState *estate)
+{
+	ExprContext *econtext = GetPerTupleExprContext(estate);
+	Datum values[INDEX_MAX_KEYS];
+	bool isnull[INDEX_MAX_KEYS];
+
+	econtext->ecxt_scantuple = slot;
+
+	if (indexInfo->ii_Predicate != NIL)
+	{
+		if (indexInfo->ii_PredicateState == NULL)
+		{
+			indexInfo->ii_PredicateState = ExecPrepareQual(indexInfo->ii_Predicate, estate);
+		}
+
+		if (!ExecQual(indexInfo->ii_PredicateState, econtext))
+		{
+			return;
+		}
+	}
+
+	FormIndexDatum(indexInfo, slot, estate, values, isnull);
+	index_insert(index, values, isnull, &slot->tts_tid, heaprel, UNIQUE_CHECK_NO, false, indexInfo);
 }
 
 /*

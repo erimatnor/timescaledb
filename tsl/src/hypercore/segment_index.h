@@ -118,6 +118,8 @@ extern void segment_index_form_from_slot(const SegmentIndex *si, TupleTableSlot 
 
 extern void segment_index_insert(Relation index, IndexInfo *indexInfo, Relation heaprel,
 								 TupleTableSlot *slot, EState *estate);
+extern void segment_index_insert_moved_row(Relation index, IndexInfo *indexInfo, Relation heaprel,
+										   TupleTableSlot *slot, EState *estate);
 
 extern bool segment_index_get_value(const SegmentIndex *si, const Datum *values, const bool *isnull,
 									AttrNumber attno, Datum *value, bool *valuenull);

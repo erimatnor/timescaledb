@@ -85,8 +85,6 @@
 #include "hypercore/scan_cost.h"
 #include "hypercore/segment_index.h"
 
-int sbtree_moving_compressed_rows = 0;
-
 /* ------------------------------------------------------------------------
  * Scan state
  * ------------------------------------------------------------------------
@@ -2015,40 +2013,7 @@ sbtree_insert(Relation index, Datum *values, bool *isnull, ItemPointer ht_ctid, 
 	}
 
 	/*
-	 * Rows that move out of a compressed tuple need no uniqueness check at
-	 * all. They were unique, and a concurrent insert of one of their keys
-	 * finds the compressed tuple, which this transaction deletes, and waits
-	 * for this transaction to end.
-	 */
-	if (sbtree_moving_compressed_rows > 0 && checkUnique != UNIQUE_CHECK_NO)
-	{
-		Oid relam = sbtree_present_as_btree(index);
-
-		PG_TRY();
-		{
-			result = btinsert(index,
-							  values,
-							  isnull,
-							  ht_ctid,
-							  heapRel,
-							  UNIQUE_CHECK_NO,
-							  indexUnchanged,
-							  indexInfo);
-		}
-		PG_FINALLY();
-		{
-			sbtree_restore_am(index, relam);
-		}
-		PG_END_TRY();
-
-		return result;
-	}
-
-	/*
 	 * Look for the key among the compressed rows, except:
-	 *
-	 * - For rows that move out of a compressed tuple, which were unique
-	 *   already (see sbtree_moving_compressed_rows).
 	 *
 	 * - With UNIQUE_CHECK_PARTIAL, which only the speculative insertion of
 	 *   ON CONFLICT uses, since deferred constraints are not supported. The
@@ -2063,8 +2028,7 @@ sbtree_insert(Relation index, Datum *values, bool *isnull, ItemPointer ht_ctid, 
 	 *   be added meanwhile. The executor's hint misses key changes made by
 	 *   BEFORE UPDATE row triggers, so it is not trusted when there are any.
 	 */
-	if (checkUnique == UNIQUE_CHECK_YES && sbtree_moving_compressed_rows == 0 &&
-		REL_IS_HYPERCORE(heapRel) &&
+	if (checkUnique == UNIQUE_CHECK_YES && REL_IS_HYPERCORE(heapRel) &&
 		!(indexUnchanged &&
 		  (heapRel->trigdesc == NULL || !heapRel->trigdesc->trig_update_before_row)))
 	{

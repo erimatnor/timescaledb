@@ -50,11 +50,3 @@ struct RelOptInfo;
 
 extern void sbtree_estimate_entries(struct PlannerInfo *root, struct RelOptInfo *rel,
 									double *num_entries, double *batch_rows);
-
-/*
- * Nonzero while rows of a compressed tuple that was just deleted are
- * inserted into the indexes of the non-compressed relation. The rows are
- * unique among themselves and no other segment can have their keys, so a
- * unique sparse btree only needs to check them against the rowstore.
- */
-extern int sbtree_moving_compressed_rows;

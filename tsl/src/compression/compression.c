@@ -59,7 +59,7 @@
 #include "debug_point.h"
 #include "guc.h"
 #include "hypercore/hypercore_handler.h"
-#include "hypercore/sbtree.h"
+#include "hypercore/segment_index.h"
 #include "import/compression_toast.h"
 #include "nodes/columnar_scan/compressed_batch.h"
 #include "nodes/modify_hypertable.h"
@@ -3219,45 +3219,49 @@ row_decompressor_decompress_row_to_table(RowDecompressor *decompressor, BulkWrit
 		Relation single_index_relation;
 		IndexInfo *single_index_info;
 
-		/*
-		 * The rows come from a compressed tuple that the caller deleted, so
-		 * unique sparse btree indexes need not look for their keys among
-		 * the compressed rows (see sbtree_moving_compressed_rows).
-		 */
-		sbtree_moving_compressed_rows++;
-		PG_TRY();
+		indexstate_copy.ri_NumIndices = 1;
+		indexstate_copy.ri_IndexRelationDescs = &single_index_relation;
+		indexstate_copy.ri_IndexRelationInfo = &single_index_info;
+		for (int i = 0; i < writer->indexstate->ri_NumIndices; i++)
 		{
-			indexstate_copy.ri_NumIndices = 1;
-			indexstate_copy.ri_IndexRelationDescs = &single_index_relation;
-			indexstate_copy.ri_IndexRelationInfo = &single_index_info;
-			for (int i = 0; i < writer->indexstate->ri_NumIndices; i++)
-			{
-				single_index_relation = writer->indexstate->ri_IndexRelationDescs[i];
-				single_index_info = writer->indexstate->ri_IndexRelationInfo[i];
-				for (int row = 0; row < n_batch_rows; row++)
-				{
-					TupleTableSlot *decompressed_slot = decompressor->decompressed_slots[row];
-					EState *estate = writer->estate;
-					ExprContext *econtext = GetPerTupleExprContext(estate);
+			single_index_relation = writer->indexstate->ri_IndexRelationDescs[i];
+			single_index_info = writer->indexstate->ri_IndexRelationInfo[i];
 
-					/* Arrange for econtext's scan tuple to be the tuple under test */
-					econtext->ecxt_scantuple = decompressed_slot;
-					ExecInsertIndexTuplesCompat(&indexstate_copy,
-												decompressed_slot,
-												estate,
-												false,
-												false,
-												NULL,
-												NIL,
-												false);
+			/*
+			 * The rows come from a compressed tuple that the caller deleted,
+			 * which a sparse index can rely on for uniqueness.
+			 */
+			const bool is_sparse =
+				segment_index_kind(single_index_relation, writer->out_rel) == SEGMENT_INDEX_SPARSE;
+
+			for (int row = 0; row < n_batch_rows; row++)
+			{
+				TupleTableSlot *decompressed_slot = decompressor->decompressed_slots[row];
+				EState *estate = writer->estate;
+				ExprContext *econtext = GetPerTupleExprContext(estate);
+
+				if (is_sparse)
+				{
+					segment_index_insert_moved_row(single_index_relation,
+												   single_index_info,
+												   writer->out_rel,
+												   decompressed_slot,
+												   estate);
+					continue;
 				}
+
+				/* Arrange for econtext's scan tuple to be the tuple under test */
+				econtext->ecxt_scantuple = decompressed_slot;
+				ExecInsertIndexTuplesCompat(&indexstate_copy,
+											decompressed_slot,
+											estate,
+											false,
+											false,
+											NULL,
+											NIL,
+											false);
 			}
 		}
-		PG_FINALLY();
-		{
-			sbtree_moving_compressed_rows--;
-		}
-		PG_END_TRY();
 	}
 
 	MemoryContextSwitchTo(old_ctx);
