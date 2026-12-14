@@ -81,6 +81,7 @@
 #include "hypercore_rewrite.h"
 #include "relstats.h"
 #include "sbtree.h"
+#include "segment_index.h"
 #include "trigger.h"
 #include "ts_catalog/array_utils.h"
 #include "ts_catalog/catalog.h"
@@ -3657,17 +3658,142 @@ typedef struct IndexBuildCallbackState
 	double ntuples;
 	Bitmapset *segmentby_cols;
 	Bitmapset *orderby_cols;
-	bool is_segmentby_index;
-	bool is_sbtree_index;
-	int sbtree_meta_base; /* Position of min/max metadata values in the
-						   * compressed scan's values array (0 = not used) */
-	int sbtree_meta_cols; /* Number of distinct indexed columns whose min/max
-						   * metadata was appended (used to locate count) */
-	Oid sbtree_collation; /* Collation of the sparse btree's value column */
+	/* Position of the count column in the compressed scan's values */
+	int count_pos;
+
+	/*
+	 * A segment index (see segment_index.c) gets its entries per compressed
+	 * tuple instead of per row. The max and min of its range column come
+	 * from the column's min/max metadata, at range_meta_pos (min) and the
+	 * position after it (max) in the compressed scan's values, or, if
+	 * range_meta_pos is -1, from the decompressed column.
+	 */
+	bool is_segment_index;
+	SegmentIndex segidx;
+	int range_meta_pos;
 	MemoryContext decompression_mcxt;
 	MemoryContext batch_mcxt;
 	ArrowArray **arrow_columns;
 } IndexBuildCallbackState;
+
+/*
+ * Index a compressed tuple in a segment index, with the entries that
+ * segment_index.c describes.
+ */
+static void
+index_build_segment(IndexBuildCallbackState *icstate, Relation index, ItemPointer tid,
+					Datum *values, bool *isnull, bool tupleIsAlive, MemoryContext callback_mcxt)
+{
+	const SegmentIndex *si = &icstate->segidx;
+	SegmentIndexRange range = { 0 };
+	SegmentIndexEntries entries;
+	ItemPointerData index_tid;
+
+	if (si->range_attno != InvalidAttrNumber)
+	{
+		/*
+		 * The compressed data of the range column is at the positions of its
+		 * max and min keys.
+		 */
+		const Datum cdata = values[si->max_pos];
+		const bool cnull = isnull[si->max_pos];
+
+		if (icstate->range_meta_pos >= 0)
+		{
+			const int minpos = icstate->range_meta_pos;
+
+			range.min = values[minpos];
+			range.max = values[minpos + 1];
+			range.allnull = isnull[minpos] || isnull[minpos + 1];
+		}
+		else
+		{
+			const ArrowArray *arrow = NULL;
+
+			if (!cnull)
+			{
+				const Form_pg_attribute attr =
+					TupleDescAttr(RelationGetDescr(icstate->rel),
+								  AttrNumberGetAttrOffset(si->range_attno));
+
+				arrow = arrow_from_compressed(cdata,
+											  si->range_typid,
+											  attr->attbyval,
+											  icstate->batch_mcxt,
+											  icstate->decompression_mcxt);
+			}
+
+			range.allnull = true;
+
+			if (arrow != NULL)
+			{
+				arrow_column_minmax(arrow,
+									si->range_typid,
+									si->range_collation,
+									&range.min,
+									&range.max,
+									&range.allnull);
+			}
+		}
+
+		range.hasnulls =
+			!range.allnull && !si->range_notnull && !cnull && compressed_data_has_nulls(cdata);
+	}
+
+	segment_index_form(si,
+					   values,
+					   isnull,
+					   si->range_attno != InvalidAttrNumber ? &range : NULL,
+					   &entries);
+
+	/*
+	 * The predicate of a segment index references only segmentby columns, so
+	 * a row with the segment's segmentby values and NULL in the other columns
+	 * evaluates it.
+	 */
+	if (icstate->predicate)
+	{
+		TupleTableSlot *slot = icstate->slot;
+		const int natts = icstate->index_info->ii_NumIndexAttrs + icstate->num_non_index_predicates;
+
+		ExecClearTuple(slot);
+		MemSet(slot->tts_isnull, true, sizeof(bool) * slot->tts_tupleDescriptor->natts);
+
+		for (int colnum = 0; colnum < natts; colnum++)
+		{
+			const AttrNumber attno = icstate->index_info->ii_IndexAttrNumbers[colnum];
+
+			if (bms_is_member(attno, icstate->segmentby_cols))
+			{
+				slot->tts_values[AttrNumberGetAttrOffset(attno)] = values[colnum];
+				slot->tts_isnull[AttrNumberGetAttrOffset(attno)] = isnull[colnum];
+			}
+		}
+
+		ExecStoreVirtualTuple(slot);
+		MemoryContextReset(icstate->econtext->ecxt_per_tuple_memory);
+
+		if (!ExecQual(icstate->predicate, icstate->econtext))
+		{
+			return;
+		}
+	}
+
+	hypercore_tid_encode(&index_tid, tid, 1);
+
+	for (int i = 0; i < entries.nentries; i++)
+	{
+		MemoryContext oldmcxt = MemoryContextSwitchTo(callback_mcxt);
+
+		icstate->callback(index,
+						  &index_tid,
+						  entries.values[i],
+						  entries.isnull[i],
+						  tupleIsAlive,
+						  icstate->orig_state);
+		MemoryContextSwitchTo(oldmcxt);
+	}
+}
 
 /*
  * Callback for index builds on compressed relation.
@@ -3680,10 +3806,8 @@ typedef struct IndexBuildCallbackState
  * the original index build callback once for every value in the compressed
  * tuple.
  *
- * Note that, when the index covers only segmentby columns and the value is
- * the same for all original rows in the segment, the index storage is
- * optimized to only index the compressed row and then unwrapping it during
- * scanning instead.
+ * A segment index instead gets its entries for the whole compressed tuple
+ * (see index_build_segment()).
  */
 static void
 hypercore_index_build_callback(Relation index, ItemPointer tid, Datum *values, bool *isnull,
@@ -3696,21 +3820,8 @@ hypercore_index_build_callback(Relation index, ItemPointer tid, Datum *values, b
 	 * includes the index columns, then any columns referenced in index
 	 * predicates that are not index columns. */
 	const int natts = icstate->index_info->ii_NumIndexAttrs + icstate->num_non_index_predicates;
-	/*
-	 * Read the actual number of rows in the compressed tuple from the count
-	 * column. The count column is appended directly after the index
-	 * attributes. For a sparse btree index, the count is appended after the
-	 * min/max metadata columns, so its position is sbtree_meta_base plus
-	 * twice the number of distinct indexed columns.
-	 */
-	const int count_pos = icstate->is_sbtree_index && icstate->sbtree_meta_base > 0 ?
-							  icstate->sbtree_meta_base + 2 * icstate->sbtree_meta_cols :
-							  natts;
-	const int32 num_actual_rows = DatumGetInt32(values[count_pos]);
-	int32 num_rows = num_actual_rows; /* Num rows to index. For segmentby
-									   * indexes, we might change this from
-									   * the actual number of rows to indexing
-									   * only one row per segment. */
+	/* The actual number of rows in the compressed tuple */
+	const int32 num_rows = DatumGetInt32(values[icstate->count_pos]);
 
 	MemoryContext old_mcxt = MemoryContextSwitchTo(icstate->batch_mcxt);
 	MemoryContextReset(icstate->batch_mcxt);
@@ -3719,128 +3830,47 @@ hypercore_index_build_callback(Relation index, ItemPointer tid, Datum *values, b
 	 * relation's reltuples is updated based on this count. */
 	if (tupleIsAlive)
 	{
-		icstate->ntuples += num_actual_rows;
+		icstate->ntuples += num_rows;
+	}
+
+	if (icstate->is_segment_index)
+	{
+		index_build_segment(icstate, index, tid, values, isnull, tupleIsAlive, old_mcxt);
+		MemoryContextSwitchTo(old_mcxt);
+		return;
 	}
 
 	/*
-	 * Phase 1: Prepare to process the compressed segment.
-	 *
-	 * We need to figure out the number of rows in the segment, which is
-	 * usually given by the "count" column (num_actual_rows). But for
-	 * segmentby indexes, we only index whole segments (so num_rows = 1).
-	 *
-	 * For non-segmentby indexes, we need to go through all attribute values
-	 * and decompress segments into multiple rows in columnar arrow array
-	 * format.
+	 * Phase 1: Decompress the segment's columns into arrow arrays.
+	 * Segmentby columns are not compressed and have the same value for all
+	 * rows.
 	 */
-	/*
-	 * Whether the segment has both NULL and non-NULL values in the column
-	 * that a sparse btree indexes by min and max. Such a segment gets a second
-	 * entry with a NULL key (see phase 2).
-	 */
-	bool sbtree_some_nulls = false;
-	const int sbtree_max_col = icstate->index_info->ii_NumIndexAttrs - 2;
-
-	if (icstate->is_sbtree_index && sbtree_max_col >= 0 && !isnull[sbtree_max_col])
+	for (int i = 0; i < natts; i++)
 	{
-		const AttrNumber attno = icstate->index_info->ii_IndexAttrNumbers[sbtree_max_col];
+		const AttrNumber attno = icstate->index_info->ii_IndexAttrNumbers[i];
 
-		if (!bms_is_member(attno, segmentby_cols) &&
-			!TupleDescAttr(tupdesc, AttrNumberGetAttrOffset(attno))->attnotnull)
+		icstate->arrow_columns[i] = NULL;
+
+		if (!bms_is_member(attno, segmentby_cols) && !isnull[i])
 		{
-			sbtree_some_nulls = compressed_data_has_nulls(values[sbtree_max_col]);
+			const Form_pg_attribute attr = TupleDescAttr(tupdesc, AttrNumberGetAttrOffset(attno));
+
+			icstate->arrow_columns[i] = arrow_from_compressed(values[i],
+															  attr->atttypid,
+															  attr->attbyval,
+															  icstate->batch_mcxt,
+															  icstate->decompression_mcxt);
+
+			/* The number of elements in the arrow array should be the
+			 * same as the number of rows in the segment (count
+			 * column), except when we use the NULL compression method
+			 * to signify all values are NULLs. In this case the
+			 * arrow_column value is NULL.
+			 */
+			Assert(icstate->arrow_columns[i] == NULL ||
+				   num_rows == icstate->arrow_columns[i]->length);
 		}
 	}
-
-	if (icstate->is_segmentby_index || icstate->is_sbtree_index)
-	{
-		/* A segment index will index only the full segment. */
-		num_rows = 1;
-
-		/*
-		 * A sparse btree on a column without min/max metadata computes the
-		 * segment's min and max from the decompressed values (see phase 2).
-		 */
-		if (icstate->is_sbtree_index && icstate->sbtree_meta_base == 0)
-		{
-			for (int i = 0; i < natts; i++)
-			{
-				const AttrNumber attno = icstate->index_info->ii_IndexAttrNumbers[i];
-
-				icstate->arrow_columns[i] = NULL;
-
-				if (!bms_is_member(attno, segmentby_cols) && !isnull[i])
-				{
-					const Form_pg_attribute attr =
-						TupleDescAttr(tupdesc, AttrNumberGetAttrOffset(attno));
-
-					icstate->arrow_columns[i] = arrow_from_compressed(values[i],
-																	  attr->atttypid,
-																	  attr->attbyval,
-																	  icstate->batch_mcxt,
-																	  icstate->decompression_mcxt);
-				}
-			}
-		}
-
-#ifdef USE_ASSERT_CHECKING
-		/*
-		 * A segmentby index can only index segmentby columns. A sparse btree
-		 * index indexes the min/max metadata of any orderby or other
-		 * column, so this does not apply to it.
-		 */
-		if (icstate->is_segmentby_index)
-		{
-			for (int i = 0; i < natts; i++)
-			{
-				const AttrNumber attno pg_attribute_unused() =
-					icstate->index_info->ii_IndexAttrNumbers[i];
-				Assert(bms_is_member(attno, segmentby_cols));
-			}
-		}
-#endif
-	}
-	else
-	{
-		for (int i = 0; i < natts; i++)
-		{
-			const AttrNumber attno = icstate->index_info->ii_IndexAttrNumbers[i];
-
-			if (bms_is_member(attno, segmentby_cols))
-			{
-				/*
-				 * For a segmentby column, there is nothing to decompress, so just
-				 * return the non-compressed value.
-				 */
-			}
-			else if (!isnull[i])
-			{
-				const Form_pg_attribute attr =
-					TupleDescAttr(tupdesc, AttrNumberGetAttrOffset(attno));
-				icstate->arrow_columns[i] = arrow_from_compressed(values[i],
-																  attr->atttypid,
-																  attr->attbyval,
-																  icstate->batch_mcxt,
-																  icstate->decompression_mcxt);
-
-				/* The number of elements in the arrow array should be the
-				 * same as the number of rows in the segment (count
-				 * column), except when we use the NULL compression method
-				 * to signify all values are NULLs. In this case the
-				 * arrow_column value is NULL.
-				 */
-				Assert(icstate->arrow_columns[i] == NULL ||
-					   num_rows == icstate->arrow_columns[i]->length);
-			}
-			else
-			{
-				icstate->arrow_columns[i] = NULL;
-			}
-		}
-	}
-
-	Assert((!icstate->is_segmentby_index && num_rows > 0) ||
-		   (icstate->is_segmentby_index && num_rows == 1));
 
 	/*
 	 * Phase 2: Loop over all "unwrapped" rows in the arrow arrays, build
@@ -3869,69 +3899,6 @@ hypercore_index_build_callback(Relation index, ItemPointer tid, Datum *values, b
 				/* Segmentby columns are not compressed, so the datum in the
 				 * values array is already set and valid */
 			}
-			else if (icstate->is_sbtree_index && icstate->sbtree_meta_base > 0)
-			{
-				/*
-				 * Sparse btree with min/max metadata: read the segment's min
-				 * and max directly from the metadata columns in the values
-				 * array instead of decompressing.
-				 */
-				/*
-				 * The last two key columns of a sparse btree are the max and
-				 * the min of the value column, both read from the column's
-				 * metadata. Leading columns are segmentby columns, handled
-				 * above.
-				 */
-				const int meta_off = icstate->sbtree_meta_base;
-
-				if (colnum == sbtree_max_col)
-				{
-					values[colnum] = values[meta_off + 1]; /* max */
-					isnull[colnum] = isnull[meta_off + 1];
-				}
-				else if (colnum == sbtree_max_col + 1)
-				{
-					values[colnum] = values[meta_off]; /* min */
-					isnull[colnum] = isnull[meta_off];
-				}
-			}
-			else if (icstate->is_sbtree_index && icstate->arrow_columns[colnum] != NULL)
-			{
-				/*
-				 * Sparse btree on a column without min/max metadata (not an
-				 * orderby column): the segment's data is not sorted, so the
-				 * first/last values are not the min/max. Compute the true
-				 * min/max over the batch's values with a vectorized scan. The
-				 * max column gets the max and the min column the min.
-				 */
-				const Form_pg_attribute attr =
-					TupleDescAttr(tupdesc, AttrNumberGetAttrOffset(attno));
-				Datum minval, maxval;
-				bool allnull;
-
-				arrow_column_minmax(icstate->arrow_columns[colnum],
-									attr->atttypid,
-									icstate->sbtree_collation,
-									&minval,
-									&maxval,
-									&allnull);
-
-				if (allnull)
-				{
-					values[colnum] = 0;
-					isnull[colnum] = true;
-				}
-				else if (colnum == sbtree_max_col)
-				{
-					values[colnum] = maxval; /* key = max */
-					isnull[colnum] = false;
-				}
-				else
-				{
-					values[colnum] = minval; /* include = min */
-					isnull[colnum] = false;
-				}
-			}
 			else if (icstate->arrow_columns[colnum] != NULL)
 			{
 				const Form_pg_attribute attr =
@@ -3957,7 +3924,6 @@ hypercore_index_build_callback(Relation index, ItemPointer tid, Datum *values, b
 
 		ItemPointerData index_tid;
 		hypercore_tid_encode(&index_tid, tid, rownum + 1);
-		Assert(!icstate->is_segmentby_index || rownum == 0);
 
 		/* Reset memory for predicate checks */
 		MemoryContextReset(icstate->econtext->ecxt_per_tuple_memory);
@@ -3981,38 +3947,6 @@ hypercore_index_build_callback(Relation index, ItemPointer tid, Datum *values, b
 		MemoryContextSwitchTo(old_mcxt);
 		icstate->callback(index, &index_tid, values, isnull, tupleIsAlive, icstate->orig_state);
 		MemoryContextSwitchTo(icstate->batch_mcxt);
-
-		/*
-		 * A sparse btree entry holds the min and max of the segment's
-		 * non-NULL values, so a scan for NULL values cannot find a segment
-		 * that has both NULL and non-NULL values from that entry. Add a
-		 * second entry with a NULL max and the segment's min. All-NULL
-		 * segments already have a single entry with NULL max and min, so a
-		 * NULL max with a non-NULL min marks the extra entry.
-		 */
-		if (sbtree_some_nulls && !isnull[sbtree_max_col + 1])
-		{
-			const AttrNumber attno = icstate->index_info->ii_IndexAttrNumbers[sbtree_max_col];
-
-			values[sbtree_max_col] = (Datum) 0;
-			isnull[sbtree_max_col] = true;
-
-			if (icstate->predicate)
-			{
-				slot->tts_values[AttrNumberGetAttrOffset(attno)] = (Datum) 0;
-				slot->tts_isnull[AttrNumberGetAttrOffset(attno)] = true;
-				MemoryContextReset(icstate->econtext->ecxt_per_tuple_memory);
-
-				if (!ExecQual(icstate->predicate, icstate->econtext))
-				{
-					continue;
-				}
-			}
-
-			MemoryContextSwitchTo(old_mcxt);
-			icstate->callback(index, &index_tid, values, isnull, tupleIsAlive, icstate->orig_state);
-			MemoryContextSwitchTo(icstate->batch_mcxt);
-		}
 	}
 
 	MemoryContextSwitchTo(old_mcxt);
@@ -4176,6 +4110,7 @@ hypercore_index_build_range_scan(Relation relation, Relation indexRelation, Inde
 	HypercoreScanDescData *hscan = (HypercoreScanDescData *) scan;
 	EState *estate = CreateExecutorState();
 	Relation crel = hscan->compressed_rel;
+	const SegmentIndexKind segkind = segment_index_kind(indexRelation, relation);
 	IndexBuildCallbackState icstate = {
 		.callback = callback,
 		.orig_state = callback_state,
@@ -4199,8 +4134,8 @@ hypercore_index_build_range_scan(Relation relation, Relation indexRelation, Inde
 		 * predicate attributes (see below). */
 		.arrow_columns =
 			(ArrowArray **) palloc(sizeof(ArrowArray *) * RelationGetDescr(relation)->natts),
-		.is_segmentby_index = true,
-		.is_sbtree_index = ts_is_sbtree_index(indexRelation),
+		.is_segment_index = segkind == SEGMENT_INDEX_SEGMENTBY || segkind == SEGMENT_INDEX_SPARSE,
+		.range_meta_pos = -1,
 	};
 
 	/* IndexInfo copy to use when processing compressed relation. It will be
@@ -4219,13 +4154,11 @@ hypercore_index_build_range_scan(Relation relation, Relation indexRelation, Inde
 
 		compress_iinfo.ii_IndexAttrNumbers[i] = cattno;
 		icstate.arrow_columns[i] = NULL;
+	}
 
-		/* If the indexed column is not a segmentby column, then this is not a
-		 * segmentby index */
-		if (!bms_is_member(attno, icstate.segmentby_cols))
-		{
-			icstate.is_segmentby_index = false;
-		}
+	if (icstate.is_segment_index)
+	{
+		segment_index_init(&icstate.segidx, indexRelation, relation);
 	}
 
 	Assert(indexInfo->ii_NumIndexAttrs == compress_iinfo.ii_NumIndexAttrs);
@@ -4303,60 +4236,24 @@ hypercore_index_build_range_scan(Relation relation, Relation indexRelation, Inde
 	}
 
 	/*
-	 * For a sparse btree, the build does not decompress the column: the
-	 * segment's min/max metadata columns are read directly. Append the
-	 * min/max metadata attnos for each indexed column that has them so the
-	 * callback can read them from the values array.
+	 * The range column of a segment index gets its max and min from the
+	 * column's min/max metadata, if the metadata is ordered by the index's
+	 * collation. Append the metadata columns, min first, so that the
+	 * callback finds them in the values array. Otherwise the callback
+	 * decompresses the column.
 	 */
-	int sbtree_meta_base = 0;
-	int distinct_cols = 0;
-
-	if (icstate.is_sbtree_index)
+	if (icstate.is_segment_index && icstate.segidx.range_attno != InvalidAttrNumber)
 	{
-		const int nkeys = indexInfo->ii_NumIndexAttrs;
+		const AttrNumber attno = icstate.segidx.range_attno;
+		const ColumnCompressionSettings *column = &hcinfo->columns[AttrNumberGetAttrOffset(attno)];
+		const Oid attcollation =
+			TupleDescAttr(RelationGetDescr(relation), AttrNumberGetAttrOffset(attno))->attcollation;
 
-		/*
-		 * A sparse btree stores the max and min of its value column in its
-		 * last two key columns. Leading columns must be segmentby columns,
-		 * whose value is the same for all rows of a segment.
-		 */
-		Ensure(nkeys >= 2, "sparse btree index needs at least two key columns");
-
-		for (int i = 0; i < nkeys - 2; i++)
-		{
-			const AttrNumber attno = indexInfo->ii_IndexAttrNumbers[i];
-
-			if (attno == InvalidAttrNumber ||
-				!hcinfo->columns[AttrNumberGetAttrOffset(attno)].is_segmentby)
-			{
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("leading columns of a sparse btree index must be segmentby "
-								"columns")));
-			}
-		}
-
-		const AttrNumber attno = indexInfo->ii_IndexAttrNumbers[nkeys - 1];
-		const ColumnCompressionSettings *column =
-			attno == InvalidAttrNumber ? NULL : &hcinfo->columns[AttrNumberGetAttrOffset(attno)];
-
-		icstate.sbtree_collation = indexRelation->rd_indcollation[nkeys - 2];
-
-		/*
-		 * Append the value column's min/max metadata, so that the build fills
-		 * the max and min key values without decompressing. The metadata is
-		 * ordered by the column's collation. A column without metadata, or
-		 * with another collation in the index, is decompressed instead.
-		 */
-		if (column != NULL && !column->is_segmentby && hypercore_column_has_minmax(column) &&
-			icstate.sbtree_collation ==
-				TupleDescAttr(RelationGetDescr(relation), AttrNumberGetAttrOffset(attno))
-					->attcollation)
+		if (hypercore_column_has_minmax(column) && icstate.segidx.range_collation == attcollation)
 		{
 			Ensure(compress_iinfo.ii_NumIndexAttrs + 2 <= INDEX_MAX_KEYS,
-				   "too many index attributes in sparse btree index");
-			sbtree_meta_base = compress_iinfo.ii_NumIndexAttrs;
-			distinct_cols = 1;
+				   "too many index attributes in segment index");
+			icstate.range_meta_pos = compress_iinfo.ii_NumIndexAttrs;
 			compress_iinfo.ii_IndexAttrNumbers[compress_iinfo.ii_NumIndexAttrs++] =
 				column->cattnum_min;
 			compress_iinfo.ii_IndexAttrNumbers[compress_iinfo.ii_NumIndexAttrs++] =
@@ -4370,10 +4267,8 @@ hypercore_index_build_range_scan(Relation relation, Relation indexRelation, Inde
 	 * column. */
 	Ensure(compress_iinfo.ii_NumIndexAttrs < INDEX_MAX_KEYS,
 		   "too many predicate attributes in index");
+	icstate.count_pos = compress_iinfo.ii_NumIndexAttrs;
 	compress_iinfo.ii_IndexAttrNumbers[compress_iinfo.ii_NumIndexAttrs++] = hcinfo->count_cattno;
-
-	icstate.sbtree_meta_base = sbtree_meta_base;
-	icstate.sbtree_meta_cols = distinct_cols;
 
 	/*
 	 * An index that can only be scanned with bitmap scans, like BRIN, is
