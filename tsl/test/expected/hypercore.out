@@ -1016,3 +1016,32 @@ select * from quick_conv where device = 2 and time > '2022-06-01 23:58' order by
  Thu Jun 02 00:00:00 2022 PDT |      2 |     2
 
 drop table quick_conv, quick_conv_copy;
+-- A Hypercore TAM chunk with compressed and rowstore rows
+create table initplan_brin(time timestamptz not null, device int, temp float8);
+select create_hypertable('initplan_brin', by_range('time', interval '1 year'));
+ create_hypertable 
+-------------------
+ (10,t)
+
+alter table initplan_brin set (timescaledb.compress,
+      timescaledb.compress_segmentby = 'device');
+insert into initplan_brin
+select t, d, d * 1.5
+from generate_series('2025-01-01'::timestamptz, '2025-01-02', '1 hour') t,
+     generate_series(1, 3) d;
+select show_chunks('initplan_brin') as chunk \gset
+alter table :chunk set access method hypercore;
+insert into initplan_brin
+select t, 4, 6.0 from generate_series('2025-01-01'::timestamptz, '2025-01-02', '1 hour') t;
+-- The scan's target list references an InitPlan's result
+set enable_seqscan = off;
+select time, device from initplan_brin
+order by abs(temp - (select 2.0)), time limit 3;
+             time             | device 
+------------------------------+--------
+ Wed Jan 01 00:00:00 2025 PST |      1
+ Wed Jan 01 01:00:00 2025 PST |      1
+ Wed Jan 01 02:00:00 2025 PST |      1
+
+reset enable_seqscan;
+drop table initplan_brin;

@@ -14,7 +14,6 @@
 #include <parser/parsetree.h>
 #include <utils/lsyscache.h>
 #include <utils/rel.h>
-#include <utils/ruleutils.h>
 
 #include "annotations.h"
 #include "arrow_tts.h"
@@ -30,9 +29,6 @@ struct CaptureAttributesContext
 	TupleDesc tupdesc; /* Tuple descriptor for the relation */
 	Relation rel;	   /* Relation for the attributes */
 	Bitmapset *atts;   /* Attributes referenced */
-#ifdef TS_DEBUG
-	List *deparse_cxt; /* Deparse context for debug printouts */
-#endif
 };
 
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
@@ -100,11 +96,6 @@ collect_targets(List *targetlist, struct CaptureAttributesContext *context)
 	foreach (cell, targetlist)
 	{
 		TargetEntry *tle = lfirst(cell);
-#ifdef TS_DEBUG
-		char *exprstr = deparse_expression((Node *) tle->expr, context->deparse_cxt, false, false);
-		TS_DEBUG_LOG("target %s", exprstr);
-		pfree(exprstr);
-#endif
 
 		if (!tle->resjunk)
 		{
@@ -356,14 +347,8 @@ capture_ExecutorStart(QueryDesc *queryDesc, int eflags)
 		standard_ExecutorStart(queryDesc, eflags);
 	}
 
-	struct CaptureAttributesContext context = {
-		.rtable = queryDesc->plannedstmt->rtable,
-#ifdef TS_DEBUG
-		.deparse_cxt =
-			deparse_context_for_plan_tree(queryDesc->plannedstmt, queryDesc->plannedstmt->rtable),
-#endif
-		.atts = NULL
-	};
+	struct CaptureAttributesContext context = { .rtable = queryDesc->plannedstmt->rtable,
+												.atts = NULL };
 
 #ifdef TS_DEBUG
 	foreach (cell, queryDesc->plannedstmt->rtable)
@@ -386,15 +371,7 @@ capture_ExecutorStart(QueryDesc *queryDesc, int eflags)
 void
 tsl_attr_capture_planstate(PlanState *planstate, List *rtable)
 {
-	struct CaptureAttributesContext context = {
-		.rtable = rtable,
-#ifdef TS_DEBUG
-		.deparse_cxt =
-			deparse_context_for_plan_tree(castNode(PlannedStmt, planstate->state->es_plannedstmt),
-										  rtable),
-#endif
-		.atts = NULL
-	};
+	struct CaptureAttributesContext context = { .rtable = rtable, .atts = NULL };
 
 	capture_attributes(planstate, &context);
 }
