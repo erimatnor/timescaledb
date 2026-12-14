@@ -370,18 +370,53 @@ ts_insert_batch_row_index_rri(ResultRelInfo *rri, ResultRelInfo *row_rri)
 }
 
 /*
- * The result relation to insert the index entries of an inserted row with.
+ * Insert the index entries of an inserted row. A compressed row goes to the
+ * indexes with entries per row, and the first row of a segment also adds the
+ * segment's entries to the indexes with entries per segment. Returns the
+ * indexes to recheck, as ExecInsertIndexTuples() does.
  */
-ResultRelInfo *
-ts_insert_batch_index_rri(ResultRelInfo *rri, ResultRelInfo *row_rri, bool use_row_rri,
-						  TupleTableSlot *slot)
+List *
+ts_insert_batch_insert_index_tuples(ResultRelInfo *rri, ResultRelInfo *row_rri, bool use_row_rri,
+									TupleTableSlot *slot, EState *estate)
 {
-	if (use_row_rri && ts_cm_functions->tid_is_inner_segment_row(&slot->tts_tid))
+	const int32 segment_row = use_row_rri ? ts_cm_functions->tid_segment_row(&slot->tts_tid) : 0;
+	List *recheck_indexes = NIL;
+
+	if (segment_row == 0)
 	{
-		return row_rri;
+		if (rri->ri_NumIndices > 0)
+		{
+			recheck_indexes =
+				ExecInsertIndexTuplesCompat(rri, slot, estate, false, false, NULL, NIL, false);
+		}
+
+		return recheck_indexes;
 	}
 
-	return rri;
+	if (row_rri->ri_NumIndices > 0)
+	{
+		recheck_indexes =
+			ExecInsertIndexTuplesCompat(row_rri, slot, estate, false, false, NULL, NIL, false);
+	}
+
+	if (segment_row == 1)
+	{
+		for (int i = 0; i < rri->ri_NumIndices; i++)
+		{
+			Relation index = rri->ri_IndexRelationDescs[i];
+
+			if (index != NULL && ts_cm_functions->index_is_per_segment(index))
+			{
+				ts_cm_functions->segment_index_insert(index,
+													  rri->ri_IndexRelationInfo[i],
+													  rri->ri_RelationDesc,
+													  slot,
+													  estate);
+			}
+		}
+	}
+
+	return recheck_indexes;
 }
 
 /*
@@ -418,20 +453,8 @@ ts_insert_batch_flush(ModifyHypertableState *state)
 	for (int i = 0; i < batch->nused; i++)
 	{
 		TupleTableSlot *slot = batch->slots[i];
-		ResultRelInfo *index_rri = ts_insert_batch_index_rri(rri, &row_rri, use_row_rri, slot);
-		List *recheck_indexes = NIL;
-
-		if (index_rri->ri_NumIndices > 0)
-		{
-			recheck_indexes = ExecInsertIndexTuplesCompat(index_rri,
-														  slot,
-														  estate,
-														  false,
-														  false,
-														  NULL,
-														  NIL,
-														  false);
-		}
+		List *recheck_indexes =
+			ts_insert_batch_insert_index_tuples(rri, &row_rri, use_row_rri, slot, estate);
 
 		if (after_row_triggers)
 		{

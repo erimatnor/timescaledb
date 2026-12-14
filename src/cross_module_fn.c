@@ -560,7 +560,8 @@ TSDLLEXPORT CrossModuleFunctions ts_cm_functions_default = {
 	.attr_capture_planstate = NULL,
 	.hypercore_skip_compressed_in_scans = NULL,
 	.index_is_per_segment = NULL,
-	.tid_is_inner_segment_row = NULL,
+	.tid_segment_row = NULL,
+	.segment_index_insert = NULL,
 	.process_altertable_cmd = NULL,
 	.process_rename_cmd = NULL,
 

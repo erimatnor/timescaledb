@@ -48,6 +48,7 @@
 #include "hypercore/hypercore_handler.h"
 #include "hypercore/hypercore_proxy.h"
 #include "hypercore/sbtree.h"
+#include "hypercore/segment_index.h"
 #include "hypercore/zonemap.h"
 #include "hypertable.h"
 #include "license_guc.h"
@@ -88,8 +89,9 @@ CrossModuleFunctions tsl_cm_functions = {
 	.ddl_command_end = tsl_ddl_command_end,
 	.attr_capture_planstate = tsl_attr_capture_planstate,
 	.hypercore_skip_compressed_in_scans = hypercore_skip_compressed_in_scans,
-	.index_is_per_segment = hypercore_index_is_per_segment,
-	.tid_is_inner_segment_row = hypercore_tid_is_inner_segment_row,
+	.index_is_per_segment = segment_index_is_per_segment,
+	.tid_segment_row = hypercore_tid_segment_row,
+	.segment_index_insert = segment_index_insert,
 
 	/* bgw policies */
 	.policy_compression_add = policy_compression_add,

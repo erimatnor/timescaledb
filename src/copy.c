@@ -523,9 +523,6 @@ TSCopyMultiInsertBufferFlush(TSCopyMultiInsertInfo *miinfo, TSCopyMultiInsertBuf
 
 	for (i = 0; i < nused; i++)
 	{
-		ResultRelInfo *index_rri =
-			ts_insert_batch_index_rri(resultRelInfo, &row_rri, use_row_rri, slots[i]);
-
 		if (cstate != NULL)
 		{
 			cstate->cur_lineno = buffer->linenos[i];
@@ -538,14 +535,11 @@ TSCopyMultiInsertBufferFlush(TSCopyMultiInsertInfo *miinfo, TSCopyMultiInsertBuf
 		{
 			List *recheckIndexes;
 
-			recheckIndexes = ExecInsertIndexTuplesCompat(index_rri,
-														 buffer->slots[i],
-														 estate,
-														 false,
-														 false,
-														 NULL,
-														 NIL,
-														 false);
+			recheckIndexes = ts_insert_batch_insert_index_tuples(resultRelInfo,
+																 &row_rri,
+																 use_row_rri,
+																 buffer->slots[i],
+																 estate);
 
 			ExecARInsertTriggers(estate,
 								 resultRelInfo,

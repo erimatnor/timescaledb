@@ -26,5 +26,6 @@ extern void ts_insert_batch_flush_for_point(ModifyHypertableState *state, const 
 extern void ts_insert_batch_flush(ModifyHypertableState *state);
 extern void ts_insert_batch_end(ModifyHypertableState *state);
 extern bool ts_insert_batch_row_index_rri(ResultRelInfo *rri, ResultRelInfo *row_rri);
-extern ResultRelInfo *ts_insert_batch_index_rri(ResultRelInfo *rri, ResultRelInfo *row_rri,
-												bool use_row_rri, TupleTableSlot *slot);
+extern List *ts_insert_batch_insert_index_tuples(ResultRelInfo *rri, ResultRelInfo *row_rri,
+												 bool use_row_rri, TupleTableSlot *slot,
+												 EState *estate);

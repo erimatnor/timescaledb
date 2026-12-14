@@ -98,12 +98,14 @@ typedef struct CrossModuleFunctions
 
 	/*
 	 * Index insertion for rows of a table access method that compresses:
-	 * whether an index has one entry per compressed segment, and whether a
-	 * row is a compressed row other than the first of its segment, for which
-	 * such indexes add nothing.
+	 * whether an index has entries per compressed segment, the row number in
+	 * its segment of a compressed row (0 for other rows), and the insertion
+	 * of a segment's entries, given its first row.
 	 */
 	bool (*index_is_per_segment)(Relation index);
-	bool (*tid_is_inner_segment_row)(ItemPointer tid);
+	int32 (*tid_segment_row)(ItemPointer tid);
+	void (*segment_index_insert)(Relation index, IndexInfo *indexInfo, Relation heaprel,
+								 TupleTableSlot *slot, EState *estate);
 
 	/* gapfill */
 	PGFunction gapfill_marker;
