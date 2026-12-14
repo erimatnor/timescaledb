@@ -10,6 +10,7 @@
 #include <catalog/pg_attribute.h>
 #include <executor/execdebug.h>
 #include <executor/tuptable.h>
+#include <math.h>
 #include <storage/itemptr.h>
 #include <utils/datum.h>
 #include <utils/lsyscache.h>
