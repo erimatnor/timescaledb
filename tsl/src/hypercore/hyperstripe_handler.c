@@ -68,6 +68,7 @@
 #include "debug_assert.h"
 #include "hypercore_handler.h"
 #include "hyperstripe.h"
+#include "segment_index.h"
 #include "ts_catalog/array_utils.h"
 #include "ts_catalog/compression_settings.h"
 
@@ -2567,6 +2568,18 @@ hyperstripe_index_build_range_scan(Relation rel, Relation index, IndexInfo *inde
 	ExprState *predicate = ExecPrepareQual(indexInfo->ii_Predicate, estate);
 	Datum values[INDEX_MAX_KEYS];
 	bool isnull[INDEX_MAX_KEYS];
+	SegmentIndex segidx;
+
+	/*
+	 * Indexes on segmentby columns only are indexed per row: an index fetch
+	 * of a stripe row returns that row only (see segment_index.c).
+	 */
+	const bool per_segment = segment_index_kind(index, rel) == SEGMENT_INDEX_SPARSE;
+
+	if (per_segment)
+	{
+		segment_index_init(&segidx, index, rel);
+	}
 
 	econtext->ecxt_scantuple = slot;
 
@@ -2590,6 +2603,36 @@ hyperstripe_index_build_range_scan(Relation rel, Relation index, IndexInfo *inde
 			}
 
 			hs_slot_store_segment(slot, rel, footer, s, 1);
+
+			if (per_segment)
+			{
+				CHECK_FOR_INTERRUPTS();
+				MemoryContextReset(econtext->ecxt_per_tuple_memory);
+				ntuples += footer->segments[s].nrows;
+
+				/*
+				 * The predicate references only segmentby columns, so the
+				 * first row evaluates it for the segment.
+				 */
+				if (predicate == NULL || ExecQual(predicate, econtext))
+				{
+					SegmentIndexEntries entries;
+
+					segment_index_form_from_slot(&segidx, slot, &entries);
+
+					for (int e = 0; e < entries.nentries; e++)
+					{
+						callback(index,
+								 &slot->tts_tid,
+								 entries.values[e],
+								 entries.isnull[e],
+								 true,
+								 callback_state);
+					}
+				}
+
+				continue;
+			}
 
 			do
 			{
