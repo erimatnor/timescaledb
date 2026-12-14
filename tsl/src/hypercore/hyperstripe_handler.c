@@ -61,6 +61,7 @@
 
 #include "compat/compat.h"
 
+#include "arrow_cache.h"
 #include "arrow_tts.h"
 #include "chunk.h"
 #include "compression/compression.h"
@@ -1800,6 +1801,7 @@ typedef struct HyperstripeIndexFetch
 	IndexFetchTableData base;
 	IndexFetchTableData *heapfetch;
 	HyperstripeTidLookup lookup;
+	ArrowColumnCache *arrow_cache; /* Decompressed segments shared with the index AM */
 } HyperstripeIndexFetch;
 
 static IndexFetchTableData *
@@ -1837,7 +1839,33 @@ hyperstripe_index_fetch_end(IndexFetchTableData *scan)
 
 	heapam->index_fetch_end(fetch->heapfetch);
 	hs_tid_lookup_reset(&fetch->lookup);
+
+	/* Slots that use the shared cache keep it alive */
+	if (fetch->arrow_cache != NULL)
+	{
+		arrow_column_cache_unref(fetch->arrow_cache);
+	}
+
 	pfree(fetch);
+}
+
+/*
+ * Get a cache of decompressed segments to share with the slots that the
+ * index fetch stores rows in. See hypercore_index_fetch_get_arrow_cache().
+ */
+ArrowColumnCache *
+hyperstripe_index_fetch_get_arrow_cache(IndexFetchTableData *scan)
+{
+	HyperstripeIndexFetch *fetch = (HyperstripeIndexFetch *) scan;
+
+	Assert(REL_IS_HYPERSTRIPE(scan->rel));
+
+	if (fetch->arrow_cache == NULL)
+	{
+		fetch->arrow_cache = arrow_column_cache_create_shared();
+	}
+
+	return fetch->arrow_cache;
 }
 
 static bool
@@ -1846,6 +1874,11 @@ hyperstripe_index_fetch_tuple(IndexFetchTableData *scan, ItemPointer tid, Snapsh
 {
 	HyperstripeIndexFetch *fetch = (HyperstripeIndexFetch *) scan;
 	Relation rel = scan->rel;
+
+	if (fetch->arrow_cache != NULL)
+	{
+		arrow_slot_set_arrow_cache(slot, fetch->arrow_cache);
+	}
 
 	if (hs_tid_is_virtual(tid))
 	{
@@ -2819,6 +2852,12 @@ hyperstripe_handler(PG_FUNCTION_ARGS)
 void
 hyperstripe_alter_access_method_begin(Oid relid, bool to_other_am)
 {
+}
+
+ArrowColumnCache *
+hyperstripe_index_fetch_get_arrow_cache(IndexFetchTableData *scan)
+{
+	pg_unreachable();
 }
 
 void

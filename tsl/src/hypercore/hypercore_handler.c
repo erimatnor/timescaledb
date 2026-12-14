@@ -1884,6 +1884,16 @@ hypercore_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid, S
 		return false;
 	}
 
+	/*
+	 * A caller that does not ask to continue fetches a new TID, also if it
+	 * left the HOT chain of the last one before its end, as a caller that
+	 * only needs the first visible version does.
+	 */
+	if (!*call_again)
+	{
+		cscan->internal_call_again = false;
+	}
+
 	if (!is_compressed_tid(tid))
 	{
 		child_slot = arrow_slot_get_noncompressed_slot(slot);

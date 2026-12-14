@@ -16,6 +16,7 @@
 
 #include <postgres.h>
 #include <access/attnum.h>
+#include <access/relscan.h>
 #include <executor/tuptable.h>
 #include <nodes/execnodes.h>
 #include <utils/relcache.h>
@@ -106,6 +107,8 @@ typedef struct SegmentIndexEntries
 } SegmentIndexEntries;
 
 extern SegmentIndexKind segment_index_kind(Relation index, Relation heaprel);
+struct ArrowColumnCache;
+extern struct ArrowColumnCache *segment_index_fetch_arrow_cache(IndexFetchTableData *fetch);
 extern bool segment_index_is_per_segment(Relation index);
 extern void segment_index_sparse_range_attnums(Relation index, AttrNumber *max_attnum,
 											   AttrNumber *min_attnum);

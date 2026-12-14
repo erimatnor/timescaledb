@@ -103,6 +103,7 @@ extern void hyperstripe_estimate_tuple_counts(Relation rel, double *compressed_t
 
 struct ArrowColumnCache;
 extern struct ArrowColumnCache *hypercore_index_fetch_get_arrow_cache(IndexFetchTableData *scan);
+extern struct ArrowColumnCache *hyperstripe_index_fetch_get_arrow_cache(IndexFetchTableData *scan);
 
 static inline bool
 hypercore_column_has_minmax(const ColumnCompressionSettings *column)

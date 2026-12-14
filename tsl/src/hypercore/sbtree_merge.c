@@ -58,11 +58,13 @@
  * as it advances. A scan that reads the first rows of a segment then
  * decompresses only those.
  *
- * Segments are read through an arrow slot that shares its cache of
- * decompressed segments with the table fetch of the index scan, so the fetch
- * of a row finds the indexed column decompressed. An open run pins its cache
- * entry: the run's values can point into the entry's arrays, and the entry
- * stays cached until the run's rows are fetched.
+ * Segments are read through the table access method's index fetch into an
+ * arrow slot (see "Reading segments" in segment_index.c). The slot shares
+ * its cache of decompressed segments with the table fetch of the index
+ * scan, so the fetch of a row finds the indexed column decompressed. An
+ * open run pins its cache entry: the run's values can point into the
+ * entry's arrays, and the entry stays cached until the run's rows are
+ * fetched.
  *
  * NULL values have their own entries: a segment with NULL values in the
  * indexed column has an entry with a NULL max (and its min, if it also has
@@ -117,6 +119,7 @@
 #include "hypercore/hypercore_handler.h"
 #include "hypercore/sbtree.h"
 #include "hypercore/sbtree_merge.h"
+#include "hypercore/segment_index.h"
 
 /* An index entry: a compressed segment or a rowstore row */
 typedef struct SBTreeEntry
@@ -144,8 +147,10 @@ typedef struct SBTreeRowValue
  */
 typedef struct SBTreeRun
 {
-	ItemPointerData tid; /* Compressed relation TID or rowstore TID */
-	bool compressed;
+	ItemPointerData tid;   /* TID of a rowstore row */
+	bool compressed;	   /* The run holds rows of a segment */
+	BlockNumber tid_block; /* TID layout of the segment's rows (see arrow_tts.h) */
+	uint8 tid_row_bits;
 	int nvalues;
 	int pos;					  /* Current row, as a position in values */
 	SBTreeRowValue *values;		  /* Sorted in ascending order */
@@ -223,19 +228,15 @@ struct SBTreeMerge
 	bool is_first_orderby;	  /* Segments are sorted on the column */
 	bool orderby_desc;		  /* The segments are sorted in descending order */
 	AttrNumber attno;		  /* Column in the table */
-	AttrNumber cattno;		  /* Column in the compressed relation */
-	AttrNumber count_cattno;  /* Count column in the compressed relation */
 	SortSupportData ssup;	  /* Ascending comparator of the index's sort order */
 	SortSupportData ssup_out; /* Comparator in output order, set per scan */
 	SBTreeCompareKind compare_kind;
 	Oid collation;
 	bool index_desc;
 	bool index_nulls_first;
-	Relation crel;
-	IndexFetchTableData *cfetch;
-	TupleTableSlot *aslot;	 /* Arrow slot that segments are read through */
-	TupleTableSlot *cslot;	 /* Compressed child slot of aslot */
-	bool shares_arrow_cache; /* aslot uses the table fetch's arrow cache */
+	IndexFetchTableData *fetch; /* Table fetch of segments */
+	TupleTableSlot *aslot;		/* Arrow slot of the table that segments are read into */
+	bool shares_arrow_cache;	/* aslot uses the table fetch's arrow cache */
 
 	MemoryContext mcxt;		  /* Lives as long as the scan */
 	MemoryContext scan_mcxt;  /* Reset on rescan */
@@ -759,8 +760,6 @@ merge_init_rel(SBTreeMerge *merge, Relation heaprel)
 	merge->is_first_orderby = column->orderby_pos == 1;
 	merge->orderby_desc = column->orderby_desc;
 	merge->attno = attno;
-	merge->cattno = column->cattnum;
-	merge->count_cattno = hcinfo->count_cattno;
 	merge->collation = index->rd_indcollation[val];
 	merge->index_desc = (index->rd_indoption[val] & INDOPTION_DESC) != 0;
 	merge->index_nulls_first = (index->rd_indoption[val] & INDOPTION_NULLS_FIRST) != 0;
@@ -834,11 +833,8 @@ merge_init_rel(SBTreeMerge *merge, Relation heaprel)
 	}
 
 	MemoryContext oldmcxt = MemoryContextSwitchTo(merge->mcxt);
-	merge->crel = table_open(hcinfo->compressed_relid, AccessShareLock);
-	merge->cfetch = table_index_fetch_begin_compat(merge->crel, 0);
-	merge->aslot = MakeSingleTupleTableSlot(tupdesc, &TTSOpsArrowTuple);
-	merge->aslot->tts_tableOid = RelationGetRelid(heaprel);
-	merge->cslot = arrow_slot_get_compressed_slot(merge->aslot, RelationGetDescr(merge->crel));
+	merge->fetch = table_index_fetch_begin_compat(heaprel, 0);
+	merge->aslot = table_slot_create(heaprel, NULL);
 	MemoryContextSwitchTo(oldmcxt);
 
 	merge->rel_initialized = true;
@@ -923,29 +919,23 @@ inner_next_entry(SBTreeMerge *merge, ScanDirection dir, MemoryContext mcxt, SBTr
 	return false;
 }
 
+/*
+ * Read a segment into the arrow slot, if it is visible to the snapshot. The
+ * first visible version is enough: all versions of a segment have the same
+ * rows.
+ */
 static bool
-fetch_compressed(SBTreeMerge *merge, const ItemPointerData *tid, Snapshot snapshot,
-				 ItemPointerData *ctid)
+fetch_segment(SBTreeMerge *merge, const ItemPointerData *tid, Snapshot snapshot)
 {
 	bool call_again = false;
 	bool all_dead = false;
 
-	hypercore_tid_decode(ctid, tid);
-
-	if (!table_index_fetch_tuple(merge->cfetch,
-								 ctid,
-								 snapshot,
-								 merge->cslot,
-								 &call_again,
-								 &all_dead))
-	{
-		return false;
-	}
-
-	/* Store the segment in the arrow slot to read it from the arrow cache */
-	ExecStoreArrowTuple(merge->aslot, 1);
-
-	return true;
+	return table_index_fetch_tuple(merge->fetch,
+								   (ItemPointer) tid,
+								   snapshot,
+								   merge->aslot,
+								   &call_again,
+								   &all_dead);
 }
 
 /*
@@ -1476,18 +1466,14 @@ read_lazily(SBTreeMerge *merge, const SBTreeEntry *entry, int count, SBTreeRun *
 static SBTreeRun *
 open_segment(SBTreeMerge *merge, const SBTreeEntry *entry, Snapshot snapshot)
 {
-	const ItemPointerData *tid = &entry->tid;
-	ItemPointerData ctid;
-
-	if (!fetch_compressed(merge, tid, snapshot, &ctid))
+	if (!fetch_segment(merge, &entry->tid, snapshot))
 	{
 		/* The segment is not visible to the scan */
 		return NULL;
 	}
 
-	bool isnull;
-	const int32 count = DatumGetInt32(slot_getattr(merge->cslot, merge->count_cattno, &isnull));
-	Datum cdatum = slot_getattr(merge->cslot, merge->cattno, &isnull);
+	const ArrowTupleTableSlot *aslot = (const ArrowTupleTableSlot *) merge->aslot;
+	const int count = arrow_slot_total_row_count(merge->aslot);
 	MemoryContext run_mcxt =
 		AllocSetContextCreate(merge->scan_mcxt, "Sparse btree segment", ALLOCSET_DEFAULT_SIZES);
 	MemoryContext oldmcxt = MemoryContextSwitchTo(run_mcxt);
@@ -1500,13 +1486,18 @@ open_segment(SBTreeMerge *merge, const SBTreeEntry *entry, Snapshot snapshot)
 	{
 		/* The run of a NULL entry holds the segment's NULL values */
 		ArrowArray *arrow = NULL;
+		bool isnull = true;
 
-		if (!isnull && !merge->is_segmentby)
+		if (merge->is_segmentby)
+		{
+			(void) slot_getattr(merge->aslot, merge->attno, &isnull);
+		}
+		else
 		{
 			arrow = read_segment_column(merge);
 		}
 
-		if (isnull || !merge->is_segmentby)
+		if (isnull)
 		{
 			/* No array means that all values are NULL */
 			const uint64 *validity = arrow != NULL ? arrow->buffers[0] : NULL;
@@ -1526,10 +1517,13 @@ open_segment(SBTreeMerge *merge, const SBTreeEntry *entry, Snapshot snapshot)
 	}
 	else if (merge->is_segmentby)
 	{
-		/* All rows of the segment have the same, uncompressed value */
+		/* All rows of the segment have the same value */
+		bool isnull;
+		const Datum segval = slot_getattr(merge->aslot, merge->attno, &isnull);
+
 		if (!isnull)
 		{
-			Datum value = datumCopy(cdatum, merge->typbyval, merge->typlen);
+			Datum value = datumCopy(segval, merge->typbyval, merge->typlen);
 
 			if (row_passes_keys(merge, value))
 			{
@@ -1544,11 +1538,11 @@ open_segment(SBTreeMerge *merge, const SBTreeEntry *entry, Snapshot snapshot)
 			}
 		}
 	}
-	else if (!isnull && read_lazily(merge, entry, count, &direct))
+	else if (read_lazily(merge, entry, count, &direct))
 	{
 		nvalues = direct.nvalues;
 	}
-	else if (!isnull)
+	else
 	{
 		ArrowArray *arrow = read_segment_column(merge);
 
@@ -1645,11 +1639,10 @@ open_segment(SBTreeMerge *merge, const SBTreeEntry *entry, Snapshot snapshot)
 		arrow_column_cache_pin_entry(cache_entry);
 	}
 
-	ExecClearTuple(merge->aslot);
-
 	SBTreeRun *run = MemoryContextAllocZero(run_mcxt, sizeof(SBTreeRun));
-	run->tid = ctid;
 	run->compressed = true;
+	run->tid_block = aslot->tid_block;
+	run->tid_row_bits = aslot->tid_row_bits;
 	run->isnull = entry->maxnull;
 	run->values = values;
 	run->nvalues = nvalues;
@@ -2200,9 +2193,9 @@ sbtree_merge_rescan(SBTreeMerge *merge, ScanKey scankeys, int nscankeys)
 	merge->heap_size = 0;
 	merge->heap_capacity = 0;
 
-	if (merge->cfetch != NULL)
+	if (merge->fetch != NULL)
 	{
-		table_index_fetch_reset(merge->cfetch);
+		table_index_fetch_reset(merge->fetch);
 	}
 
 	merge_set_keys(merge, scankeys, nscankeys);
@@ -2222,11 +2215,10 @@ merge_start(SBTreeMerge *merge, IndexScanDesc scan, ScanDirection dir)
 	 * Share decompressed segments with the table fetch of the scan. There is
 	 * no table fetch when the caller only needs TIDs.
 	 */
-	if (!merge->shares_arrow_cache && scan->xs_heapfetch != NULL &&
-		REL_IS_HYPERCORE(scan->heapRelation))
+	if (!merge->shares_arrow_cache && scan->xs_heapfetch != NULL)
 	{
 		arrow_slot_set_arrow_cache(merge->aslot,
-								   hypercore_index_fetch_get_arrow_cache(scan->xs_heapfetch));
+								   segment_index_fetch_arrow_cache(scan->xs_heapfetch));
 		merge->shares_arrow_cache = true;
 	}
 
@@ -2355,7 +2347,7 @@ merge_next_row(SBTreeMerge *merge, Snapshot snapshot, ItemPointer tid, Datum *va
 
 	if (run->compressed)
 	{
-		hypercore_tid_encode(tid, &run->tid, run_row(run) + 1);
+		arrow_segment_row_tid(run->tid_block, run->tid_row_bits, run_row(run), tid);
 	}
 	else
 	{
@@ -2494,10 +2486,8 @@ sbtree_merge_end(SBTreeMerge *merge)
 	if (merge->rel_initialized)
 	{
 		release_runs(merge);
-		/* The compressed child slot is dropped with the arrow slot */
 		ExecDropSingleTupleTableSlot(merge->aslot);
-		table_index_fetch_end(merge->cfetch);
-		table_close(merge->crel, AccessShareLock);
+		table_index_fetch_end(merge->fetch);
 	}
 
 	MemoryContextDelete(merge->mcxt);

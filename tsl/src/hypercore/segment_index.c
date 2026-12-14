@@ -101,6 +101,20 @@
  * method's index fetch expands into the segment's rows. Such scans cannot be
  * index-only. Scans of SEGMENT_INDEX_SPARSE indexes return the TIDs of the
  * matching rows, in index order, and can be index-only.
+ *
+ * Reading segments
+ * ----------------
+ *
+ * The rows of segments have TIDs with the highest bit of the block number
+ * set (is_compressed_tid()), and rowstore rows have heap TIDs. An index
+ * access method reads a segment through the table access method's index
+ * fetch, by the TID of a row of the segment, into an arrow slot of the
+ * table: the fetch checks the segment's visibility to the snapshot, and the
+ * slot gives the segment's columns, rows, the TIDs of its rows and its
+ * system columns. Its segment key and xmin together identify the segment.
+ * An index access method that decompresses segments that the table fetch
+ * of the scan then reads again can share the fetch's cache of decompressed
+ * segments (segment_index_fetch_arrow_cache()).
  */
 #include <postgres.h>
 #include <access/genam.h>
@@ -117,6 +131,7 @@
 #include <utils/relcache.h>
 #include <utils/snapmgr.h>
 
+#include "arrow_cache.h"
 #include "arrow_tts.h"
 #include "hypercore_handler.h"
 #include "sbtree.h"
@@ -590,4 +605,21 @@ bool
 segment_index_is_null_entry(const SegmentIndex *si, const Datum *values, const bool *isnull)
 {
 	return si->range_attno != InvalidAttrNumber && isnull[si->max_pos] && !isnull[si->min_pos];
+}
+
+/*
+ * Get the cache of decompressed segments of a table access method's index
+ * fetch, to read segments through an arrow slot that the index fetch's
+ * slots share it with. The cache is created on first use.
+ */
+ArrowColumnCache *
+segment_index_fetch_arrow_cache(IndexFetchTableData *fetch)
+{
+	if (REL_IS_HYPERSTRIPE(fetch->rel))
+	{
+		return hyperstripe_index_fetch_get_arrow_cache(fetch);
+	}
+
+	Assert(REL_IS_HYPERCORE(fetch->rel));
+	return hypercore_index_fetch_get_arrow_cache(fetch);
 }

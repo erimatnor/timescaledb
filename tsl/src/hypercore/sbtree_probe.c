@@ -14,31 +14,35 @@
  * only says that the segment can contain c. The probe then checks that the
  * segment is visible to the snapshot and looks c up in the segment's values.
  *
- * Looking a value up needs the segment's values in order. Decoding the
+ * The segment is read through the table access method's index fetch into an
+ * arrow slot, which checks its visibility and decompresses the column (see
+ * "Reading segments" in segment_index.c).
+ *
+ * Looking a value up needs the segment's values in order. Decompressing the
  * column and sorting it costs more than everything else in a probe, and the
  * probes of a statement often hit the same segments, as when many rows are
  * inserted into one time range. The sorted values are therefore kept in a
- * cache for the rest of the transaction, keyed by the compressed tuple's
- * TID and validated against its xmin: the TID of a removed tuple can be
- * reused, but not by a tuple with the same xmin.
+ * cache for the rest of the transaction, keyed by the segment's key and
+ * validated against its xmin: a removed segment's key can be reused, but not
+ * by a segment with the same xmin.
  *
  * Only integer-like values (integers, dates and timestamps) are supported,
  * which is what time columns are. Other types use the ordered merge.
  */
 #include <postgres.h>
-#include <access/heapam.h>
-#include <access/htup_details.h>
 #include <access/nbtree.h>
 #include <access/relscan.h>
-#include <access/table.h>
+#include <access/sysattr.h>
+#include <access/tableam.h>
 #include <catalog/pg_type_d.h>
+#include <executor/tuptable.h>
 #include <miscadmin.h>
-#include <storage/bufmgr.h>
 #include <utils/hsearch.h>
 #include <utils/lsyscache.h>
 #include <utils/memutils.h>
 #include <utils/rel.h>
 
+#include "compat/compat.h"
 #include "hypercore/arrow_array.h"
 #include "hypercore/arrow_tts.h"
 #include "hypercore/hypercore_handler.h"
@@ -54,9 +58,9 @@ typedef struct ProbeValue
 
 typedef struct ProbeCacheKey
 {
-	Oid crelid;
-	AttrNumber cattno;
-	ItemPointerData ctid;
+	Oid relid;
+	AttrNumber attno;
+	uint64 segment_key;
 } ProbeCacheKey;
 
 /* The non-NULL values of a segment's column, in ascending order */
@@ -93,11 +97,7 @@ struct SBTreeProbe
 	Oid collation;
 	RegProcedure ge_proc;
 	int16 typlen;
-	bool typbyval;
-	Oid typid;
-	Oid crelid;
-	AttrNumber cattno;
-	AttrNumber count_cattno;
+	AttrNumber attno; /* The value column in the table */
 
 	/* The current probe */
 	bool active;
@@ -105,7 +105,8 @@ struct SBTreeProbe
 	bool skip_compressed; /* Return only rowstore rows */
 	int64 value;
 	Snapshot snapshot;
-	Relation crel;
+	IndexFetchTableData *fetch; /* Table fetch of segments, set up on first use */
+	TupleTableSlot *slot;		/* Arrow slot that segments are read into, with fetch */
 	ScanKeyData *keys;
 	ItemPointerData *matches; /* Matches of the current entry */
 	int nmatches;
@@ -190,7 +191,7 @@ sbtree_probe_supported(Relation index, Relation heaprel)
 {
 	const int nkeyatts = IndexRelationGetNumberOfKeyAttributes(index);
 
-	if (nkeyatts < 2 || !REL_IS_HYPERCORE(heaprel))
+	if (nkeyatts < 2 || !REL_IS_COLUMNAR_TAM(heaprel))
 	{
 		return false;
 	}
@@ -219,7 +220,6 @@ SBTreeProbe *
 sbtree_probe_create(Relation index, Relation heaprel, IndexScanDesc btree_scan)
 {
 	SBTreeProbe *probe = palloc0(sizeof(SBTreeProbe));
-	const HypercoreInfo *hcinfo = RelationGetHypercoreInfo(heaprel);
 
 	probe->index = index;
 	probe->heaprel = heaprel;
@@ -233,16 +233,9 @@ sbtree_probe_create(Relation index, Relation heaprel, IndexScanDesc btree_scan)
 													probe->opcintype,
 													BTGreaterEqualStrategyNumber));
 
-	const AttrNumber attno = index->rd_index->indkey.values[probe->nprefix];
-	const Form_pg_attribute attr =
-		TupleDescAttr(RelationGetDescr(heaprel), AttrNumberGetAttrOffset(attno));
-
-	probe->typid = attr->atttypid;
-	probe->typbyval = attr->attbyval;
-	probe->typlen = attr->attlen;
-	probe->crelid = hcinfo->compressed_relid;
-	probe->cattno = hcinfo->columns[AttrNumberGetAttrOffset(attno)].cattnum;
-	probe->count_cattno = hcinfo->count_cattno;
+	probe->attno = index->rd_index->indkey.values[probe->nprefix];
+	probe->typlen =
+		TupleDescAttr(RelationGetDescr(heaprel), AttrNumberGetAttrOffset(probe->attno))->attlen;
 
 	/* The prefix keys, the lower bound on the max and the span bound */
 	probe->keys = palloc(sizeof(ScanKeyData) * (probe->nprefix + 2));
@@ -334,9 +327,10 @@ sbtree_probe_begin(SBTreeProbe *probe, const ScanKeyData *prefix_keys, Datum val
 }
 
 /*
- * End the probe, which releases the buffer pin of the inner scan. Probes can
- * stay alive across statements (in the index's ii_AmCache), and a pin held
- * after the statement would leak.
+ * End the probe, which releases the buffer pin of the inner scan, the table
+ * fetch and its slot. Probes can stay alive across statements (in the
+ * index's ii_AmCache), and a pin, relation or tuple descriptor held after
+ * the statement would leak.
  */
 void
 sbtree_probe_end(SBTreeProbe *probe)
@@ -348,10 +342,16 @@ sbtree_probe_end(SBTreeProbe *probe)
 
 	btrescan(probe->bscan, NULL, 0, NULL, 0);
 
-	if (probe->crel != NULL)
+	if (probe->fetch != NULL)
 	{
-		table_close(probe->crel, NoLock);
-		probe->crel = NULL;
+		table_index_fetch_end(probe->fetch);
+		probe->fetch = NULL;
+	}
+
+	if (probe->slot != NULL)
+	{
+		ExecDropSingleTupleTableSlot(probe->slot);
+		probe->slot = NULL;
 	}
 
 	probe->active = false;
@@ -421,61 +421,42 @@ collect_values(const ArrowArray *arrow, int count, int typlen, ProbeValue *value
 }
 
 /*
- * Decode the value column of a compressed tuple into a cache entry.
+ * Collect the values of the value column of the segment in the slot into a
+ * cache entry.
  */
 static void
-decode_segment(SBTreeProbe *probe, HeapTuple tuple, ProbeCacheEntry *entry)
+decode_segment(SBTreeProbe *probe, ProbeCacheEntry *entry)
 {
-	TupleDesc ctupdesc = RelationGetDescr(probe->crel);
-	bool isnull;
-	const int32 count = DatumGetInt32(heap_getattr(tuple, probe->count_cattno, ctupdesc, &isnull));
-	const Datum cdatum = heap_getattr(tuple, probe->cattno, ctupdesc, &isnull);
+	const uint32 count = arrow_slot_total_row_count(probe->slot);
+	const ArrowArray *arrow = arrow_slot_get_array(probe->slot, probe->attno);
 
 	entry->nvalues = 0;
 	entry->values = NULL;
 
-	if (isnull || count <= 0)
+	/* No array means that all values are NULL */
+	if (arrow == NULL)
 	{
-		/* All values are NULL */
 		return;
 	}
 
-	/*
-	 * The decompression resets its temporary memory context, including its
-	 * children, so the array needs a context of its own.
-	 */
-	MemoryContext tmpcxt =
-		AllocSetContextCreate(CurrentMemoryContext, "Sparse btree probe", ALLOCSET_DEFAULT_SIZES);
-	MemoryContext arraycxt = AllocSetContextCreate(CurrentMemoryContext,
-												   "Sparse btree probe array",
-												   ALLOCSET_DEFAULT_SIZES);
-	ArrowArray *arrow =
-		arrow_from_compressed(cdatum, probe->typid, probe->typbyval, arraycxt, tmpcxt);
+	Assert(arrow->length == count);
+	ProbeValue *values = MemoryContextAlloc(probe_cache_mcxt, sizeof(ProbeValue) * count);
 
-	if (arrow != NULL)
+	switch (probe->typlen)
 	{
-		Assert(arrow->length == count);
-		ProbeValue *values = MemoryContextAlloc(probe_cache_mcxt, sizeof(ProbeValue) * count);
-
-		switch (probe->typlen)
-		{
-			case 2:
-				entry->nvalues = collect_values(arrow, count, 2, values);
-				break;
-			case 4:
-				entry->nvalues = collect_values(arrow, count, 4, values);
-				break;
-			default:
-				entry->nvalues = collect_values(arrow, count, 8, values);
-				break;
-		}
-
-		entry->values = values;
-		probe_cache_bytes += sizeof(ProbeValue) * count;
+		case 2:
+			entry->nvalues = collect_values(arrow, count, 2, values);
+			break;
+		case 4:
+			entry->nvalues = collect_values(arrow, count, 4, values);
+			break;
+		default:
+			entry->nvalues = collect_values(arrow, count, 8, values);
+			break;
 	}
 
-	MemoryContextDelete(arraycxt);
-	MemoryContextDelete(tmpcxt);
+	entry->values = values;
+	probe_cache_bytes += sizeof(ProbeValue) * count;
 }
 
 static void
@@ -498,61 +479,58 @@ add_match(SBTreeProbe *probe, const ItemPointerData *tid)
 static void
 probe_segment(SBTreeProbe *probe, const ItemPointerData *tid)
 {
-	ItemPointerData ctid;
-	HeapTupleData tuple;
-	bool all_dead;
+	bool call_again = false;
+	bool all_dead = false;
 
-	if (probe->crel == NULL)
+	if (probe->fetch == NULL)
 	{
-		probe->crel = table_open(probe->crelid, AccessShareLock);
+		MemoryContext oldmcxt = MemoryContextSwitchTo(probe->mcxt);
+
+		probe->fetch = table_index_fetch_begin_compat(probe->heaprel, 0);
+		probe->slot = table_slot_create(probe->heaprel, NULL);
+		MemoryContextSwitchTo(oldmcxt);
 	}
 
-	hypercore_tid_decode(&ctid, tid);
+	TupleTableSlot *slot = probe->slot;
 
-	/* Check the segment's visibility as heapam's index fetch does */
-	Buffer buffer = ReadBuffer(probe->crel, ItemPointerGetBlockNumber(&ctid));
-
-	LockBuffer(buffer, BUFFER_LOCK_SHARE);
-
-	if (!heap_hot_search_buffer(&ctid,
-								probe->crel,
-								buffer,
-								probe->snapshot,
-								&tuple,
-								&all_dead,
-								true))
+	/*
+	 * The first version of the segment that is visible to the snapshot is
+	 * enough: all versions of a segment have the same rows.
+	 */
+	if (!table_index_fetch_tuple(probe->fetch,
+								 (ItemPointer) tid,
+								 probe->snapshot,
+								 slot,
+								 &call_again,
+								 &all_dead))
 	{
-		UnlockReleaseBuffer(buffer);
 		return;
 	}
 
 	ProbeCacheKey key;
 	bool found;
+	bool isnull;
 
 	memset(&key, 0, sizeof(key));
-	key.crelid = probe->crelid;
-	key.cattno = probe->cattno;
-	key.ctid = ctid;
+	key.relid = RelationGetRelid(probe->heaprel);
+	key.attno = probe->attno;
+	key.segment_key = arrow_slot_segment_key(slot);
 
 	HTAB *cache = probe_cache_get();
 	ProbeCacheEntry *entry = hash_search(cache, &key, HASH_ENTER, &found);
+	const TransactionId xmin =
+		DatumGetTransactionId(slot_getsysattr(slot, MinTransactionIdAttributeNumber, &isnull));
 
 	if (!found)
 	{
-		/* No tuple has an invalid xmin, so this is decoded below */
+		/* No segment has an invalid xmin, so this is decoded below */
 		entry->xmin = InvalidTransactionId;
 		entry->nvalues = 0;
 		entry->values = NULL;
 	}
-	const TransactionId xmin = HeapTupleHeaderGetRawXmin(tuple.t_data);
 
 	if (!found || entry->xmin != xmin)
 	{
-		/* Decode a copy of the tuple, to not hold the buffer lock meanwhile */
-		HeapTuple copy = heap_copytuple(&tuple);
-
-		UnlockReleaseBuffer(buffer);
-
 		if (entry->values != NULL)
 		{
 			pfree(entry->values);
@@ -560,17 +538,13 @@ probe_segment(SBTreeProbe *probe, const ItemPointerData *tid)
 			entry->nvalues = 0;
 		}
 
-		decode_segment(probe, copy, entry);
+		decode_segment(probe, entry);
 		entry->xmin = xmin;
-		heap_freetuple(copy);
-	}
-	else
-	{
-		UnlockReleaseBuffer(buffer);
 	}
 
 	/* Find the rows with the value */
 	const ProbeValue *values = entry->values;
+	const uint64 *visible = arrow_slot_visible_rows(slot);
 	int lo = 0;
 	int hi = entry->nvalues;
 
@@ -592,9 +566,16 @@ probe_segment(SBTreeProbe *probe, const ItemPointerData *tid)
 	{
 		ItemPointerData rowtid;
 
-		hypercore_tid_encode(&rowtid, &ctid, values[i].row + 1);
+		if (visible != NULL && !arrow_row_is_valid(visible, values[i].row))
+		{
+			continue;
+		}
+
+		arrow_slot_segment_row_tid(slot, values[i].row, &rowtid);
 		add_match(probe, &rowtid);
 	}
+
+	ExecClearTuple(slot);
 
 	/*
 	 * Empty the cache when it gets too big. The matches are already

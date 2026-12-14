@@ -483,21 +483,58 @@ arrow_slot_get_qual_result(const TupleTableSlot *slot)
 }
 
 /*
+ * Get the TID of row "row" (0-based) of a segment with the given TID layout
+ * (see ArrowTupleTableSlot).
+ */
+static pg_attribute_always_inline void
+arrow_segment_row_tid(BlockNumber tid_block, uint8 tid_row_bits, uint32 row, ItemPointer tid)
+{
+	const uint32 mask = (UINT32_C(1) << tid_row_bits) - 1;
+
+	Assert(tid_row_bits > 0 && tid_row_bits <= 16);
+
+	ItemPointerSet(tid, tid_block + (row >> tid_row_bits), (OffsetNumber) ((row & mask) + 1));
+}
+
+/*
  * Set the slot's TID to the TID of its current row in the compressed
  * segment, from the segment's TID layout.
  */
 static pg_attribute_always_inline void
 arrow_slot_set_row_tid(ArrowTupleTableSlot *aslot)
 {
-	const uint32 row = aslot->tuple_index - 1;
-	const uint32 mask = (UINT32_C(1) << aslot->tid_row_bits) - 1;
-
 	Assert(aslot->tuple_index != InvalidTupleIndex);
-	Assert(aslot->tid_row_bits > 0 && aslot->tid_row_bits <= 16);
 
-	ItemPointerSet(&aslot->base.base.tts_tid,
-				   aslot->tid_block + (row >> aslot->tid_row_bits),
-				   (OffsetNumber) ((row & mask) + 1));
+	arrow_segment_row_tid(aslot->tid_block,
+						  aslot->tid_row_bits,
+						  aslot->tuple_index - 1,
+						  &aslot->base.base.tts_tid);
+}
+
+/*
+ * Get the TID of row "row" (0-based) of the segment that the slot holds.
+ */
+static inline void
+arrow_slot_segment_row_tid(const TupleTableSlot *slot, uint32 row, ItemPointer tid)
+{
+	const ArrowTupleTableSlot *aslot = (const ArrowTupleTableSlot *) slot;
+
+	Assert(TTS_IS_ARROWTUPLE(slot) && aslot->segment_stored);
+	arrow_segment_row_tid(aslot->tid_block, aslot->tid_row_bits, row, tid);
+}
+
+/*
+ * Get the key that identifies the segment that the slot holds among the
+ * segments of its relation. A segment that replaces a removed one can get
+ * its key, but not with the same xmin.
+ */
+static inline uint64
+arrow_slot_segment_key(const TupleTableSlot *slot)
+{
+	const ArrowTupleTableSlot *aslot = (const ArrowTupleTableSlot *) slot;
+
+	Assert(TTS_IS_ARROWTUPLE(slot) && aslot->segment_stored);
+	return aslot->segment_key;
 }
 
 /*

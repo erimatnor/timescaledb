@@ -975,17 +975,10 @@ sbtree_row_has_key(Relation index, TupleTableSlot *slot, const ScanKeyData *keys
 static bool
 sbtree_segment_is_visible(Relation heaprel, const ItemPointerData *tid, Snapshot dirty)
 {
-	const HypercoreInfo *hcinfo = RelationGetHypercoreInfo(heaprel);
-	Relation crel = table_open(hcinfo->compressed_relid, AccessShareLock);
-	TupleTableSlot *cslot = table_slot_create(crel, NULL);
-	ItemPointerData ctid;
+	TupleTableSlot *slot = table_slot_create(heaprel, NULL);
+	const bool visible = table_tuple_fetch_row_version(heaprel, (ItemPointer) tid, dirty, slot);
 
-	hypercore_tid_decode(&ctid, (ItemPointer) tid);
-
-	const bool visible = table_tuple_fetch_row_version(crel, &ctid, dirty, cslot);
-
-	ExecDropSingleTupleTableSlot(cslot);
-	table_close(crel, AccessShareLock);
+	ExecDropSingleTupleTableSlot(slot);
 	return visible;
 }
 
@@ -1090,7 +1083,8 @@ sbtree_check_unique_compressed(Relation index, Relation heaprel, const Datum *va
 	ScanKeyData keys[INDEX_MAX_KEYS];
 	FmgrInfo eqprocs[INDEX_MAX_KEYS];
 
-	if (!REL_IS_HYPERCORE(heaprel) || !sbtree_unique_scankeys(index, values, isnull, keys, eqprocs))
+	if (!REL_IS_COLUMNAR_TAM(heaprel) ||
+		!sbtree_unique_scankeys(index, values, isnull, keys, eqprocs))
 	{
 		return true;
 	}
@@ -2028,7 +2022,7 @@ sbtree_insert(Relation index, Datum *values, bool *isnull, ItemPointer ht_ctid, 
 	 *   be added meanwhile. The executor's hint misses key changes made by
 	 *   BEFORE UPDATE row triggers, so it is not trusted when there are any.
 	 */
-	if (checkUnique == UNIQUE_CHECK_YES && REL_IS_HYPERCORE(heapRel) &&
+	if (checkUnique == UNIQUE_CHECK_YES && REL_IS_COLUMNAR_TAM(heapRel) &&
 		!(indexUnchanged &&
 		  (heapRel->trigdesc == NULL || !heapRel->trigdesc->trig_update_before_row)))
 	{
@@ -2101,16 +2095,16 @@ sbtree_estimate_entries(PlannerInfo *root, RelOptInfo *rel, double *num_entries,
 	Relation heaprel = table_open(rte->relid, NoLock);
 	double compressed_tuples = 0;
 	double noncompressed_tuples = 0;
-	bool is_hypercore = REL_IS_HYPERCORE(heaprel);
+	bool is_columnar = REL_IS_COLUMNAR_TAM(heaprel);
 
-	if (is_hypercore)
+	if (is_columnar)
 	{
 		hypercore_estimate_tuple_counts(heaprel, &compressed_tuples, &noncompressed_tuples);
 	}
 
 	table_close(heaprel, NoLock);
 
-	if (!is_hypercore)
+	if (!is_columnar)
 	{
 		/* Every row has its own entry */
 		*num_entries = Max(table_rows, 1.0);
