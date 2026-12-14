@@ -151,37 +151,6 @@ probe_cache_get(void)
 	return probe_cache;
 }
 
-static bool
-type_is_supported(Oid typid)
-{
-	switch (typid)
-	{
-		case INT2OID:
-		case INT4OID:
-		case INT8OID:
-		case DATEOID:
-		case TIMESTAMPOID:
-		case TIMESTAMPTZOID:
-			return true;
-		default:
-			return false;
-	}
-}
-
-static pg_attribute_always_inline int64
-datum_to_int64(Datum value, int16 typlen)
-{
-	switch (typlen)
-	{
-		case 2:
-			return DatumGetInt16(value);
-		case 4:
-			return DatumGetInt32(value);
-		default:
-			return DatumGetInt64(value);
-	}
-}
-
 /*
  * Check whether probes can be used for the index: the value column must be
  * an integer-like column that is compressed.
@@ -209,7 +178,7 @@ sbtree_probe_supported(Relation index, Relation heaprel)
 		TupleDescAttr(RelationGetDescr(heaprel), AttrNumberGetAttrOffset(attno));
 
 	return !hcinfo->columns[AttrNumberGetAttrOffset(attno)].is_segmentby &&
-		   type_is_supported(attr->atttypid) && attr->atttypid == index->rd_opcintype[nprefix];
+		   sbtree_type_is_integer(attr->atttypid) && attr->atttypid == index->rd_opcintype[nprefix];
 }
 
 /*
@@ -318,7 +287,7 @@ sbtree_probe_begin(SBTreeProbe *probe, const ScanKeyData *prefix_keys, Datum val
 	probe->bscan->numberOfKeys = nkeys;
 	btrescan(probe->bscan, probe->keys, nkeys, NULL, 0);
 
-	probe->value = datum_to_int64(value, probe->typlen);
+	probe->value = sbtree_integer_value(probe->opcintype, value);
 	probe->snapshot = snapshot;
 	probe->compressed_only = compressed_only;
 	probe->nmatches = 0;
@@ -621,8 +590,8 @@ sbtree_probe_next(SBTreeProbe *probe, ItemPointer tid)
 		const Datum min = index_getattr(bscan->xs_itup, probe->val_attno + 1, itupdesc, &minnull);
 
 		/* Entries with a NULL max hold NULL values, which equal nothing */
-		if (maxnull || minnull || datum_to_int64(min, probe->typlen) > probe->value ||
-			datum_to_int64(max, probe->typlen) < probe->value)
+		if (maxnull || minnull || sbtree_integer_value(probe->opcintype, min) > probe->value ||
+			sbtree_integer_value(probe->opcintype, max) < probe->value)
 		{
 			continue;
 		}
@@ -630,7 +599,8 @@ sbtree_probe_next(SBTreeProbe *probe, ItemPointer tid)
 		if (!is_compressed_tid(&bscan->xs_heaptid))
 		{
 			/* A rowstore entry has its row's value as max and min */
-			if (!probe->compressed_only && datum_to_int64(max, probe->typlen) == probe->value)
+			if (!probe->compressed_only &&
+				sbtree_integer_value(probe->opcintype, max) == probe->value)
 			{
 				add_match(probe, &bscan->xs_heaptid);
 			}

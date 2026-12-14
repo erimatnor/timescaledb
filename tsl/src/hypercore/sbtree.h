@@ -7,10 +7,13 @@
 
 #include <postgres.h>
 #include <access/genam.h>
+#include <catalog/pg_type_d.h>
 #include <fmgr.h>
 #include <nodes/parsenodes.h>
 #include <optimizer/cost.h>
+#include <utils/date.h>
 #include <utils/relcache.h>
+#include <utils/timestamp.h>
 
 extern Datum ts_sbtree_handler(PG_FUNCTION_ARGS);
 extern bool ts_is_sbtree_am(Oid amoid);
@@ -19,6 +22,56 @@ extern void ts_sbtree_scan_set_segment_mode(IndexScanDesc scan);
 extern void ts_sbtree_scan_set_skip_compressed(IndexScanDesc scan);
 extern void ts_sbtree_scan_set_reverse_values(IndexScanDesc scan);
 extern IndexScanDesc sbtree_inner_beginscan(Relation rel, int nkeys);
+
+/*
+ * Check if a type is an integer type, or a date or timestamp type, whose
+ * values are stored as integers. The btree order of such a type is the
+ * order of its stored integers, so the index can compare and do arithmetic
+ * on them directly.
+ */
+static inline bool
+sbtree_type_is_integer(Oid typid)
+{
+	switch (typid)
+	{
+		case INT2OID:
+		case INT4OID:
+		case INT8OID:
+		case DATEOID:
+		case TIMESTAMPOID:
+		case TIMESTAMPTZOID:
+			return true;
+		default:
+			return false;
+	}
+}
+
+/*
+ * Get the stored integer of a value of a type that sbtree_type_is_integer()
+ * accepts: days for a date and microseconds for a timestamp, including the
+ * values for infinity.
+ */
+static inline int64
+sbtree_integer_value(Oid typid, Datum value)
+{
+	switch (typid)
+	{
+		case INT2OID:
+			return DatumGetInt16(value);
+		case INT4OID:
+			return DatumGetInt32(value);
+		case INT8OID:
+			return DatumGetInt64(value);
+		case DATEOID:
+			return DatumGetDateADT(value);
+		case TIMESTAMPOID:
+			return DatumGetTimestamp(value);
+		case TIMESTAMPTZOID:
+			return DatumGetTimestampTz(value);
+		default:
+			pg_unreachable();
+	}
+}
 
 /* The span bound of a sparse btree: the largest max minus min of an entry */
 typedef struct SBTreeSpan

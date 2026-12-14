@@ -304,41 +304,23 @@ static HTAB *span_cache = NULL;
 static SBTreeSpanKind
 span_kind(Oid typid)
 {
-	switch (typid)
+	if (sbtree_type_is_integer(typid))
 	{
-		case INT2OID:
-		case INT4OID:
-		case INT8OID:
-		case DATEOID:
-		case TIMESTAMPOID:
-		case TIMESTAMPTZOID:
-			return SBTREE_SPAN_INT;
-		case FLOAT4OID:
-		case FLOAT8OID:
-			return SBTREE_SPAN_FLOAT;
-		default:
-			return SBTREE_SPAN_NONE;
+		return SBTREE_SPAN_INT;
 	}
-}
 
-static int64
-span_int_value(Oid typid, Datum value)
-{
-	switch (typid)
+	if (typid == FLOAT4OID || typid == FLOAT8OID)
 	{
-		case INT2OID:
-			return DatumGetInt16(value);
-		case INT4OID:
-		case DATEOID:
-			return DatumGetInt32(value);
-		default:
-			return DatumGetInt64(value);
+		return SBTREE_SPAN_FLOAT;
 	}
+
+	return SBTREE_SPAN_NONE;
 }
 
 /*
- * Make a datum of the type from an integer value. Returns false if the
- * value is above the range of the type.
+ * Make a datum of the type from a stored integer (see
+ * sbtree_integer_value()). Returns false if the value is above the range of
+ * the type.
  */
 static bool
 span_int_datum(Oid typid, int64 value, Datum *result)
@@ -353,16 +335,30 @@ span_int_datum(Oid typid, int64 value, Datum *result)
 			*result = Int16GetDatum((int16) value);
 			return true;
 		case INT4OID:
-		case DATEOID:
 			if (value > PG_INT32_MAX)
 			{
 				return false;
 			}
 			*result = Int32GetDatum((int32) value);
 			return true;
-		default:
+		case DATEOID:
+			if (value > PG_INT32_MAX)
+			{
+				return false;
+			}
+			*result = DateADTGetDatum((DateADT) value);
+			return true;
+		case INT8OID:
 			*result = Int64GetDatum(value);
 			return true;
+		case TIMESTAMPOID:
+			*result = TimestampGetDatum((Timestamp) value);
+			return true;
+		case TIMESTAMPTZOID:
+			*result = TimestampTzGetDatum((TimestampTz) value);
+			return true;
+		default:
+			pg_unreachable();
 	}
 }
 
@@ -444,7 +440,9 @@ span_compute(Relation index, Relation heaprel, SBTreeSpanEntry *entry)
 		{
 			int64 span;
 
-			if (pg_sub_s64_overflow(span_int_value(typid, max), span_int_value(typid, min), &span))
+			if (pg_sub_s64_overflow(sbtree_integer_value(typid, max),
+									sbtree_integer_value(typid, min),
+									&span))
 			{
 				entry->bounded = false;
 			}
@@ -719,7 +717,7 @@ sbtree_span_add(const SBTreeSpan *span, Datum value, Datum *bound)
 	{
 		int64 result;
 
-		if (pg_add_s64_overflow(span_int_value(typid, value), span->ispan, &result))
+		if (pg_add_s64_overflow(sbtree_integer_value(typid, value), span->ispan, &result))
 		{
 			return false;
 		}
@@ -1946,8 +1944,8 @@ span_of_entry(Oid typid, Datum max, Datum min, SBTreeSpanEntry *span)
 	}
 	else if (kind == SBTREE_SPAN_INT)
 	{
-		if (pg_sub_s64_overflow(span_int_value(typid, max),
-								span_int_value(typid, min),
+		if (pg_sub_s64_overflow(sbtree_integer_value(typid, max),
+								sbtree_integer_value(typid, min),
 								&span->ispan))
 		{
 			span->bounded = false;
