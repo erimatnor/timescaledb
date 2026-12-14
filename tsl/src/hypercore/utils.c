@@ -154,22 +154,53 @@ hypercore_set_am(const RangeVar *rv, const char *amname)
 /*
  * Drop the chunk indexes that have another type on the target table access
  * method, before converting a chunk between heap and Hypercore.
- *
- * On Hypercore, the chunk index of a hypertable btree index is a sparse
- * btree index when the sparse btree supports the index definition (see
- * ts_chunk_index_use_sparse_btree()), and on heap it is a btree index. The
- * dropped indexes are created again with
- * hypercore_create_missing_chunk_indexes() after the conversion, which saves
- * rebuilding them on the new access method before they are replaced.
- *
- * Indexes created directly on the chunk are not changed.
  */
 void
 hypercore_drop_replaced_chunk_indexes(Oid relid, bool to_hypercore)
 {
+	const CompressionSettings *settings = NULL;
+
+	if (to_hypercore)
+	{
+		settings = ts_compression_settings_get(relid);
+
+		if (settings == NULL)
+		{
+			const Chunk *chunk = ts_chunk_get_by_relid(relid, false);
+
+			if (chunk != NULL)
+			{
+				settings = ts_compression_settings_get(chunk->hypertable_relid);
+			}
+		}
+	}
+
+	columnar_drop_replaced_chunk_indexes(relid, to_hypercore, settings);
+}
+
+/*
+ * Drop the chunk indexes that have another type on the target table access
+ * method, before converting a chunk between heap and a columnar table access
+ * method (Hypercore TAM or Hyperstripe).
+ *
+ * On a columnar access method, the chunk index of a hypertable btree index
+ * is a sparse btree index when the sparse btree supports the index
+ * definition with the chunk's compression settings (see
+ * ts_chunk_index_use_sparse_btree()), and on heap it is a btree index. The
+ * settings are those the chunk is converted with. The dropped indexes are
+ * created again with hypercore_create_missing_chunk_indexes() after the
+ * conversion, which saves rebuilding them on the new access method before
+ * they are replaced.
+ *
+ * Indexes created directly on the chunk are not changed.
+ */
+void
+columnar_drop_replaced_chunk_indexes(Oid relid, bool to_columnar,
+									 const CompressionSettings *settings)
+{
 	Chunk *chunk = ts_chunk_get_by_relid(relid, false);
 
-	if (chunk == NULL)
+	if (chunk == NULL || (to_columnar && settings == NULL))
 	{
 		return;
 	}
@@ -197,7 +228,7 @@ hypercore_drop_replaced_chunk_indexes(Oid relid, bool to_hypercore)
 		Relation chunk_indexrel = index_open(chunk_indexoid, AccessShareLock);
 		bool drop = false;
 
-		if (to_hypercore)
+		if (to_columnar)
 		{
 			if (chunk_indexrel->rd_rel->relam == BTREE_AM_OID)
 			{
@@ -209,7 +240,7 @@ hypercore_drop_replaced_chunk_indexes(Oid relid, bool to_hypercore)
 													ht_indexrel,
 													indexinfo,
 													OidIsValid(get_index_constraint(ht_indexoid)),
-													true);
+													settings);
 			}
 		}
 		else

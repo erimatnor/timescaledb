@@ -15,6 +15,8 @@
 #include "compat/compat.h"
 #include "export.h"
 
+struct CompressionSettings;
+
 typedef struct Chunk Chunk;
 typedef struct Hypertable Hypertable;
 
@@ -38,7 +40,8 @@ extern void ts_chunk_index_create_from_adjusted_index_info(int32 hypertable_id,
 extern TSDLLEXPORT bool ts_chunk_index_use_sparse_btree(Relation chunkrel, Oid hypertable_relid,
 														Relation template_indexrel,
 														const IndexInfo *indexinfo,
-														bool isconstraint, bool as_hypercore);
+														bool isconstraint,
+														const struct CompressionSettings *settings);
 extern TSDLLEXPORT void ts_chunk_index_create_all(int32 hypertable_id, Oid hypertable_relid,
 												  int32 chunk_id, Oid chunkrelid, Oid index_tblspc);
 extern TSDLLEXPORT void ts_chunk_index_move_all(Oid chunk_relid, Oid index_tblspc);

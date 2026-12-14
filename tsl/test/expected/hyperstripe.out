@@ -653,3 +653,92 @@ SELECT * FROM fcache_result EXCEPT SELECT * FROM fcache_expected;
 DROP VIEW fcache_result;
 DROP TABLE fcache_expected;
 DROP TABLE fcache;
+-- Chunk indexes of hypertable btree indexes are sparse btree indexes on
+-- hyperstripe, and btree indexes again on heap
+CREATE TABLE swap(time timestamptz NOT NULL, device int, temp float, UNIQUE (device, time));
+SELECT create_hypertable('swap', 'time') IS NOT NULL;
+ ?column? 
+----------
+ t
+
+CREATE INDEX swap_temp ON swap(temp);
+INSERT INTO swap
+SELECT t, d, d FROM generate_series('2024-01-01'::timestamptz, '2024-01-01 23:59:59', interval '10 seconds') t,
+     generate_series(1, 5) d;
+SELECT show_chunks('swap') AS swap_chunk \gset
+CREATE VIEW swap_indexes AS
+SELECT c.relname, a.amname FROM pg_index i
+JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am a ON a.oid = c.relam
+WHERE i.indrelid = (SELECT show_chunks('swap') LIMIT 1) ORDER BY 1;
+SELECT * FROM swap_indexes;
+            relname             | amname 
+--------------------------------+--------
+ 4_swap_device_time_key         | btree
+ _hyper_3_4_chunk_swap_temp     | btree
+ _hyper_3_4_chunk_swap_time_idx | btree
+
+ALTER TABLE :swap_chunk SET ACCESS METHOD hyperstripe;
+SELECT * FROM swap_indexes;
+            relname             |    amname    
+--------------------------------+--------------
+ 4_swap_device_time_key         | sparse_btree
+ _hyper_3_4_chunk_swap_temp     | sparse_btree
+ _hyper_3_4_chunk_swap_time_idx | sparse_btree
+
+SET enable_seqscan = off;
+EXPLAIN (costs off) SELECT * FROM swap WHERE time = '2024-01-01 12:00';
+--- QUERY PLAN ---
+ Index Scan using "4_swap_device_time_key" on _hyper_3_4_chunk
+   Index Cond: ("time" = 'Mon Jan 01 12:00:00 2024 UTC'::timestamp with time zone)
+
+SELECT count(*) FROM swap WHERE time = '2024-01-01 12:00';
+ count 
+-------
+     5
+
+\set ON_ERROR_STOP 0
+INSERT INTO swap VALUES ('2024-01-01 12:00', 1, 0);
+ERROR:  duplicate key value violates unique constraint "4_swap_device_time_key"
+\set ON_ERROR_STOP 1
+RESET enable_seqscan;
+-- A new hypertable index gets a sparse btree on the chunk
+CREATE INDEX swap_device_time ON swap(device, time);
+SELECT * FROM swap_indexes;
+              relname              |    amname    
+-----------------------------------+--------------
+ 4_swap_device_time_key            | sparse_btree
+ _hyper_3_4_chunk_swap_device_time | sparse_btree
+ _hyper_3_4_chunk_swap_temp        | sparse_btree
+ _hyper_3_4_chunk_swap_time_idx    | sparse_btree
+
+ALTER TABLE :swap_chunk SET ACCESS METHOD heap;
+SELECT * FROM swap_indexes;
+              relname              | amname 
+-----------------------------------+--------
+ 4_swap_device_time_key            | btree
+ _hyper_3_4_chunk_swap_device_time | btree
+ _hyper_3_4_chunk_swap_temp        | btree
+ _hyper_3_4_chunk_swap_time_idx    | btree
+
+SET timescaledb.compress_to_hyperstripe = on;
+SELECT compress_chunk(:'swap_chunk') IS NOT NULL;
+ ?column? 
+----------
+ t
+
+RESET timescaledb.compress_to_hyperstripe;
+SELECT * FROM swap_indexes;
+              relname              |    amname    
+-----------------------------------+--------------
+ 4_swap_device_time_key            | sparse_btree
+ _hyper_3_4_chunk_swap_device_time | sparse_btree
+ _hyper_3_4_chunk_swap_temp        | sparse_btree
+ _hyper_3_4_chunk_swap_time_idx    | sparse_btree
+
+SELECT count(*) FROM swap;
+ count 
+-------
+ 43200
+
+DROP VIEW swap_indexes;
+DROP TABLE swap;

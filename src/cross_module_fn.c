@@ -559,6 +559,7 @@ TSDLLEXPORT CrossModuleFunctions ts_cm_functions_default = {
 	.ddl_command_end = NULL,
 	.attr_capture_planstate = NULL,
 	.hypercore_skip_compressed_in_scans = NULL,
+	.hyperstripe_compression_settings = NULL,
 	.index_is_per_segment = NULL,
 	.tid_segment_row = NULL,
 	.segment_index_insert = NULL,

@@ -48,6 +48,7 @@ typedef struct CopyChunkState CopyChunkState;
 typedef struct ModifyHypertableState ModifyHypertableState;
 typedef struct RowCompressor RowCompressor;
 typedef struct BulkWriter BulkWriter;
+struct CompressionSettings;
 
 typedef struct CrossModuleFunctions
 {
@@ -95,6 +96,8 @@ typedef struct CrossModuleFunctions
 	void (*ddl_command_end)(EventTriggerData *trigdata);
 	void (*attr_capture_planstate)(PlanState *planstate, List *rtable);
 	void (*hypercore_skip_compressed_in_scans)(PlanState *planstate, List *scans);
+	/* Compression settings kept in a hyperstripe relation, or NULL */
+	struct CompressionSettings *(*hyperstripe_compression_settings)(Relation rel);
 
 	/*
 	 * Index insertion for rows of a table access method that compresses:

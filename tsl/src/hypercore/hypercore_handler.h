@@ -98,6 +98,7 @@ extern HypercoreInfo *hyperstripe_build_info(Relation rel);
 extern Datum hyperstripe_handler(PG_FUNCTION_ARGS);
 extern void hyperstripe_alter_access_method_begin(Oid relid, bool to_other_am);
 extern void hyperstripe_alter_access_method_finish(Oid relid, bool to_other_am);
+extern struct CompressionSettings *hyperstripe_compression_settings(Relation rel);
 extern void hyperstripe_estimate_tuple_counts(Relation rel, double *compressed_tuples,
 											  double *noncompressed_tuples);
 

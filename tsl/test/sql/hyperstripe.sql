@@ -369,3 +369,39 @@ SELECT * FROM fcache_result EXCEPT SELECT * FROM fcache_expected;
 DROP VIEW fcache_result;
 DROP TABLE fcache_expected;
 DROP TABLE fcache;
+
+-- Chunk indexes of hypertable btree indexes are sparse btree indexes on
+-- hyperstripe, and btree indexes again on heap
+CREATE TABLE swap(time timestamptz NOT NULL, device int, temp float, UNIQUE (device, time));
+SELECT create_hypertable('swap', 'time') IS NOT NULL;
+CREATE INDEX swap_temp ON swap(temp);
+INSERT INTO swap
+SELECT t, d, d FROM generate_series('2024-01-01'::timestamptz, '2024-01-01 23:59:59', interval '10 seconds') t,
+     generate_series(1, 5) d;
+SELECT show_chunks('swap') AS swap_chunk \gset
+CREATE VIEW swap_indexes AS
+SELECT c.relname, a.amname FROM pg_index i
+JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am a ON a.oid = c.relam
+WHERE i.indrelid = (SELECT show_chunks('swap') LIMIT 1) ORDER BY 1;
+SELECT * FROM swap_indexes;
+ALTER TABLE :swap_chunk SET ACCESS METHOD hyperstripe;
+SELECT * FROM swap_indexes;
+SET enable_seqscan = off;
+EXPLAIN (costs off) SELECT * FROM swap WHERE time = '2024-01-01 12:00';
+SELECT count(*) FROM swap WHERE time = '2024-01-01 12:00';
+\set ON_ERROR_STOP 0
+INSERT INTO swap VALUES ('2024-01-01 12:00', 1, 0);
+\set ON_ERROR_STOP 1
+RESET enable_seqscan;
+-- A new hypertable index gets a sparse btree on the chunk
+CREATE INDEX swap_device_time ON swap(device, time);
+SELECT * FROM swap_indexes;
+ALTER TABLE :swap_chunk SET ACCESS METHOD heap;
+SELECT * FROM swap_indexes;
+SET timescaledb.compress_to_hyperstripe = on;
+SELECT compress_chunk(:'swap_chunk') IS NOT NULL;
+RESET timescaledb.compress_to_hyperstripe;
+SELECT * FROM swap_indexes;
+SELECT count(*) FROM swap;
+DROP VIEW swap_indexes;
+DROP TABLE swap;

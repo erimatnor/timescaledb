@@ -89,6 +89,7 @@ CrossModuleFunctions tsl_cm_functions = {
 	.ddl_command_end = tsl_ddl_command_end,
 	.attr_capture_planstate = tsl_attr_capture_planstate,
 	.hypercore_skip_compressed_in_scans = hypercore_skip_compressed_in_scans,
+	.hyperstripe_compression_settings = hyperstripe_compression_settings,
 	.index_is_per_segment = segment_index_is_per_segment,
 	.tid_segment_row = hypercore_tid_segment_row,
 	.segment_index_insert = segment_index_insert,

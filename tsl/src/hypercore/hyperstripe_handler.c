@@ -72,6 +72,7 @@
 #include "segment_index.h"
 #include "ts_catalog/array_utils.h"
 #include "ts_catalog/compression_settings.h"
+#include "utils.h"
 
 #if PG18_GE
 
@@ -2318,19 +2319,52 @@ hs_conversion_begin(Oid relid)
 	table_close(rel, NoLock);
 }
 
+/*
+ * Start converting a chunk to or from hyperstripe. The chunk indexes that
+ * have another type on the target access method (sparse btree indexes on
+ * hyperstripe, btree indexes on heap) are dropped before the rewrite and
+ * created after it, instead of being rebuilt as they are.
+ */
 void
 hyperstripe_alter_access_method_begin(Oid relid, bool to_other_am)
 {
-	if (!to_other_am)
+	if (to_other_am)
 	{
-		hs_conversion_begin(relid);
+		columnar_drop_replaced_chunk_indexes(relid, false, NULL);
+		return;
+	}
+
+	hs_conversion_begin(relid);
+
+	/* The inferred settings decide which indexes become sparse btrees */
+	if (hs_conversion != NULL)
+	{
+		columnar_drop_replaced_chunk_indexes(relid, true, hs_conversion->settings);
 	}
 }
 
 void
 hyperstripe_alter_access_method_finish(Oid relid, bool to_other_am)
 {
-	/* The settings are in the relation's pages, so there is nothing to do */
+	/* The settings are in the relation's pages, so only indexes are left */
+	hypercore_create_missing_chunk_indexes(relid);
+}
+
+/*
+ * Get the compression settings of a hyperstripe relation, or NULL if it has
+ * none yet.
+ */
+CompressionSettings *
+hyperstripe_compression_settings(Relation rel)
+{
+	HyperstripeSettings hs;
+
+	if (!hs_read_settings(rel, &hs))
+	{
+		return NULL;
+	}
+
+	return hs_make_compression_settings(rel, &hs);
 }
 
 /* ------------------------------------------------------------------------
@@ -2863,6 +2897,12 @@ hyperstripe_index_fetch_get_arrow_cache(IndexFetchTableData *scan)
 void
 hyperstripe_alter_access_method_finish(Oid relid, bool to_other_am)
 {
+}
+
+CompressionSettings *
+hyperstripe_compression_settings(Relation rel)
+{
+	return NULL;
 }
 
 void

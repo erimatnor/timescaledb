@@ -31,6 +31,7 @@
 #include "compat/compat.h"
 #include "chunk.h"
 #include "chunk_index.h"
+#include "cross_module_fn.h"
 #include "guc.h"
 #include "hypertable.h"
 #include "hypertable_cache.h"
@@ -302,8 +303,8 @@ sparse_btree_am_oid(void)
  * columns are moved first.
  */
 static bool
-chunk_index_sparse_btree_order(Relation chunkrel, Oid hypertable_relid, Relation template_indexrel,
-							   const IndexInfo *indexinfo, int *order)
+chunk_index_sparse_btree_order(Relation chunkrel, const CompressionSettings *settings,
+							   Relation template_indexrel, const IndexInfo *indexinfo, int *order)
 {
 	const Form_pg_index index = template_indexrel->rd_index;
 	const int nkeys = indexinfo->ii_NumIndexKeyAttrs;
@@ -315,18 +316,6 @@ chunk_index_sparse_btree_order(Relation chunkrel, Oid hypertable_relid, Relation
 		!index->indimmediate || index->indnullsnotdistinct || indexinfo->ii_Expressions != NIL ||
 		indexinfo->ii_Predicate != NIL || indexinfo->ii_NumIndexAttrs != nkeys ||
 		nkeys + 1 > INDEX_MAX_KEYS || !OidIsValid(sbtree_amoid))
-	{
-		return false;
-	}
-
-	CompressionSettings *settings = ts_compression_settings_get(RelationGetRelid(chunkrel));
-
-	if (settings == NULL && OidIsValid(hypertable_relid))
-	{
-		settings = ts_compression_settings_get(hypertable_relid);
-	}
-
-	if (settings == NULL)
 	{
 		return false;
 	}
@@ -395,16 +384,48 @@ chunk_index_sparse_btree_order(Relation chunkrel, Oid hypertable_relid, Relation
 }
 
 /*
+ * Get the compression settings of a chunk on a columnar table access method,
+ * which decide its segments. Returns NULL for other access methods.
+ */
+static const CompressionSettings *
+chunk_index_columnar_settings(Relation chunkrel, Oid hypertable_relid)
+{
+	const Oid amoid = chunkrel->rd_rel->relam;
+
+	if (ts_is_hypercore_am(amoid))
+	{
+		CompressionSettings *settings = ts_compression_settings_get(RelationGetRelid(chunkrel));
+
+		if (settings == NULL && OidIsValid(hypertable_relid))
+		{
+			settings = ts_compression_settings_get(hypertable_relid);
+		}
+
+		return settings;
+	}
+
+	/* Hyperstripe keeps its settings in the relation, not in the catalog */
+	if (ts_is_hyperstripe_am(amoid) && ts_cm_functions->hyperstripe_compression_settings != NULL)
+	{
+		return ts_cm_functions->hyperstripe_compression_settings(chunkrel);
+	}
+
+	return NULL;
+}
+
+/*
  * Check if the chunk index of a hypertable btree index should be a sparse
  * btree index.
  *
- * The attribute numbers of the index info are the chunk's. With
- * as_hypercore, the chunk is about to be converted to Hypercore and is
- * treated as such.
+ * The attribute numbers of the index info are the chunk's. The settings are
+ * the compression settings that the chunk is about to be converted with, for
+ * a chunk being converted to a columnar table access method. Without them,
+ * the chunk's current access method decides.
  */
 TSDLLEXPORT bool
 ts_chunk_index_use_sparse_btree(Relation chunkrel, Oid hypertable_relid, Relation template_indexrel,
-								const IndexInfo *indexinfo, bool isconstraint, bool as_hypercore)
+								const IndexInfo *indexinfo, bool isconstraint,
+								const CompressionSettings *settings)
 {
 	int order[INDEX_MAX_KEYS];
 
@@ -413,7 +434,12 @@ ts_chunk_index_use_sparse_btree(Relation chunkrel, Oid hypertable_relid, Relatio
 		return false;
 	}
 
-	if (!as_hypercore && !ts_is_hypercore_am(chunkrel->rd_rel->relam))
+	if (settings == NULL)
+	{
+		settings = chunk_index_columnar_settings(chunkrel, hypertable_relid);
+	}
+
+	if (settings == NULL)
 	{
 		return false;
 	}
@@ -424,11 +450,7 @@ ts_chunk_index_use_sparse_btree(Relation chunkrel, Oid hypertable_relid, Relatio
 		return false;
 	}
 
-	return chunk_index_sparse_btree_order(chunkrel,
-										  hypertable_relid,
-										  template_indexrel,
-										  indexinfo,
-										  order);
+	return chunk_index_sparse_btree_order(chunkrel, settings, template_indexrel, indexinfo, order);
 }
 
 /*
@@ -495,7 +517,7 @@ chunk_index_create_sparse_btree(Oid hypertable_relid, Relation template_indexrel
 	int order[INDEX_MAX_KEYS];
 
 	if (!chunk_index_sparse_btree_order(chunkrel,
-										hypertable_relid,
+										chunk_index_columnar_settings(chunkrel, hypertable_relid),
 										template_indexrel,
 										indexinfo,
 										order))
@@ -670,7 +692,7 @@ chunk_index_create_from_indexinfo(int32 hypertable_id, Relation template_indexre
 																		template_indexrel,
 																		indexinfo,
 																		isconstraint,
-																		false))
+																		NULL))
 	{
 		ReleaseSysCache(tuple);
 		return chunk_index_create_sparse_btree(hypertable_relid,
