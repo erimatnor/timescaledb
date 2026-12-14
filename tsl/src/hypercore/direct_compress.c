@@ -15,9 +15,9 @@
  * Each slot gets the compressed TID of its row, so the caller inserts index
  * entries, fires AFTER ROW triggers and so on as for any other insert. Index
  * AMs with per-row entries, like btree, index each row by its compressed
- * TID, as an index build does. Sparse indexes, which have one entry per
- * segment, add the segment's entry when they get the segment's first row,
- * and ignore the other rows (see sbtree_insert() and zonemap_insert()).
+ * TID, as an index build does. Indexes with one entry per segment get only
+ * the segment's first row, through the segment index module (see
+ * segment_index_insert() and ts_insert_batch_insert_index_tuples()).
  *
  * Indexes that cannot work this way turn direct compression off: unique and
  * exclusion indexes, which would compare the rows of a segment with each

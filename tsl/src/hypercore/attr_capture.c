@@ -19,8 +19,7 @@
 #include "annotations.h"
 #include "arrow_tts.h"
 #include "attr_capture.h"
-#include "hypercore/sbtree.h"
-#include "hypercore/zonemap.h"
+#include "hypercore/segment_index.h"
 #include "nodes/arrow_index_scan/arrow_index_scan.h"
 #include "nodes/vector_agg/plan.h"
 #include <utils.h>
@@ -137,12 +136,14 @@ capture_index_attributes(ScanState *state, Relation indexrel, bool segment_scan)
 		return;
 	}
 
+	const SegmentIndexKind kind = segment_index_kind(indexrel, state->ss_currentRelation);
+
 	/*
-	 * A sparse btree scanned by a regular index scan returns one TID per row
+	 * A sparse index scanned by a regular index scan returns one TID per row
 	 * in index order, so no segment unwrapping must happen, also when the
 	 * indexed column is a segmentby column.
 	 */
-	if (!segment_scan && ts_is_sbtree_index(indexrel))
+	if (!segment_scan && kind == SEGMENT_INDEX_SPARSE)
 	{
 		arrow_slot_set_index_attrs(state->ss_ScanTupleSlot, NULL);
 		arrow_slot_set_index_is_segment(state->ss_ScanTupleSlot, false);
@@ -160,11 +161,11 @@ capture_index_attributes(ScanState *state, Relation indexrel, bool segment_scan)
 	arrow_slot_set_index_attrs(state->ss_ScanTupleSlot, attrs);
 
 	/*
-	 * Zonemap and sparse btree indexes reference whole segments (and rowstore
-	 * rows) regardless of which columns they cover, so mark them as segment
-	 * indexes to enable segment unwrapping during index scans.
+	 * Summary and sparse indexes reference whole segments (and rowstore rows)
+	 * regardless of which columns they cover, so mark them as segment indexes
+	 * to enable segment unwrapping during index scans.
 	 */
-	if (ts_is_zonemap_am(indexrel->rd_rel->relam) || ts_is_sbtree_index(indexrel))
+	if (kind == SEGMENT_INDEX_SUMMARY || kind == SEGMENT_INDEX_SPARSE)
 	{
 		arrow_slot_set_index_is_segment(state->ss_ScanTupleSlot, true);
 	}

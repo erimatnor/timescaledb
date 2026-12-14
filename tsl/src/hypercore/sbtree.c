@@ -77,13 +77,13 @@
 #include <utils/typcache.h>
 
 #include "compat/compat.h"
-#include "compression/compression.h"
 #include "hypercore/arrow_tts.h"
 #include "hypercore/hypercore_handler.h"
 #include "hypercore/sbtree.h"
 #include "hypercore/sbtree_merge.h"
 #include "hypercore/sbtree_probe.h"
 #include "hypercore/scan_cost.h"
+#include "hypercore/segment_index.h"
 
 int sbtree_moving_compressed_rows = 0;
 
@@ -135,6 +135,10 @@ typedef struct SBTreeScanState
 	 * scan keys on the prefix columns.
 	 */
 	int nprefix;
+
+	/* Index attribute numbers of the max and min of an entry's range */
+	AttrNumber max_attnum;
+	AttrNumber min_attnum;
 	SBTreeMerge *merge;
 
 	/* An equality probe on all key columns, instead of the merge */
@@ -377,17 +381,25 @@ span_float_value(Oid typid, Datum value)
 static Oid
 sbtree_value_type(Relation index)
 {
-	return index->rd_opcintype[IndexRelationGetNumberOfKeyAttributes(index) - 2];
+	AttrNumber max_attnum;
+	AttrNumber min_attnum;
+
+	segment_index_sparse_range_attnums(index, &max_attnum, &min_attnum);
+	return index->rd_opcintype[AttrNumberGetAttrOffset(max_attnum)];
 }
 
 static void
 span_compute(Relation index, Relation heaprel, SBTreeSpanEntry *entry)
 {
-	const int nkeyatts = IndexRelationGetNumberOfKeyAttributes(index);
 	const Oid typid = sbtree_value_type(index);
 	const SBTreeSpanKind kind = span_kind(typid);
 	const TupleDesc itupdesc = RelationGetDescr(index);
-	const Form_pg_attribute maxattr = TupleDescAttr(itupdesc, nkeyatts - 2);
+	AttrNumber max_attnum;
+	AttrNumber min_attnum;
+
+	segment_index_sparse_range_attnums(index, &max_attnum, &min_attnum);
+
+	const Form_pg_attribute maxattr = TupleDescAttr(itupdesc, AttrNumberGetAttrOffset(max_attnum));
 
 	entry->bounded = true;
 	entry->ispan = 0;
@@ -413,15 +425,15 @@ span_compute(Relation index, Relation heaprel, SBTreeSpanEntry *entry)
 		bool maxnull;
 		bool minnull;
 
-		if (!is_compressed_tid(&scan->xs_heaptid))
-		{
-			continue;
-		}
+		const Datum max = index_getattr(scan->xs_itup, max_attnum, itupdesc, &maxnull);
+		const Datum min = index_getattr(scan->xs_itup, min_attnum, itupdesc, &minnull);
 
-		const Datum max = index_getattr(scan->xs_itup, nkeyatts - 1, itupdesc, &maxnull);
-		const Datum min = index_getattr(scan->xs_itup, nkeyatts, itupdesc, &minnull);
-
-		if (maxnull || minnull)
+		/*
+		 * The bound covers max - min of every entry, so an entry with no
+		 * range, or with max equal to min, adds nothing, whether it is a
+		 * rowstore row's or a segment's.
+		 */
+		if (maxnull || minnull || datumIsEqual(max, min, maxattr->attbyval, maxattr->attlen))
 		{
 			continue;
 		}
@@ -1343,14 +1355,17 @@ sbtree_init_segment_mode(SBTreeScanState *state, Relation rel)
 	/* Resolve the type's comparison function for boundary checks */
 	if (rel->rd_index->indnatts > 0)
 	{
+		segment_index_sparse_range_attnums(rel, &state->max_attnum, &state->min_attnum);
+
+		const int maxpos = AttrNumberGetAttrOffset(state->max_attnum);
 		Relation heap_rel = RelationIdGetRelation(rel->rd_index->indrelid);
 		Form_pg_attribute attr =
 			TupleDescAttr(RelationGetDescr(heap_rel),
-						  AttrNumberGetAttrOffset(rel->rd_index->indkey.values[state->nprefix]));
+						  AttrNumberGetAttrOffset(rel->rd_index->indkey.values[maxpos]));
 		TypeCacheEntry *tce = lookup_type_cache(attr->atttypid, TYPECACHE_BTREE_OPFAMILY);
 
 		state->typid = attr->atttypid;
-		state->collation = rel->rd_indcollation[state->nprefix];
+		state->collation = rel->rd_indcollation[maxpos];
 		state->cmp_proc =
 			get_opfamily_proc(tce->btree_opf, tce->type_id, tce->type_id, BTORDER_PROC);
 		fmgr_info(state->cmp_proc, &state->cmp_finfo);
@@ -1629,13 +1644,12 @@ sbtree_gettuple(IndexScanDesc scan, ScanDirection dir)
 			 * values, as below. Both entries have the segment's prefix, so
 			 * the order is the same either way.
 			 */
-			(void)
-				index_getattr(state->btree_scan->xs_itup, state->nprefix + 1, itupdesc, &maxnull);
+			(void) index_getattr(state->btree_scan->xs_itup, state->max_attnum, itupdesc, &maxnull);
 
 			if (maxnull)
 			{
 				(void) index_getattr(state->btree_scan->xs_itup,
-									 state->nprefix + 2,
+									 state->min_attnum,
 									 itupdesc,
 									 &minnull);
 
@@ -1977,20 +1991,26 @@ sbtree_insert(Relation index, Datum *values, bool *isnull, ItemPointer ht_ctid, 
 	 * segment_index.c) can have a max above its min. Raise the stored span
 	 * bound first. Rowstore rows have equal max and min.
 	 */
-	const int maxcol = IndexRelationGetNumberOfKeyAttributes(index) - 2;
+	AttrNumber max_attnum;
+	AttrNumber min_attnum;
+
+	segment_index_sparse_range_attnums(index, &max_attnum, &min_attnum);
+
+	const int maxpos = AttrNumberGetAttrOffset(max_attnum);
+	const int minpos = AttrNumberGetAttrOffset(min_attnum);
 	const Oid valuetype = sbtree_value_type(index);
 	int16 typlen;
 	bool typbyval;
 
 	get_typlenbyval(valuetype, &typlen, &typbyval);
 
-	if (!isnull[maxcol] && !isnull[maxcol + 1] &&
-		!datumIsEqual(values[maxcol], values[maxcol + 1], typbyval, typlen))
+	if (!isnull[maxpos] && !isnull[minpos] &&
+		!datumIsEqual(values[maxpos], values[minpos], typbyval, typlen))
 	{
 		SBTreeSpanEntry span;
 
 		Ensure(checkUnique == UNIQUE_CHECK_NO, "unique sparse btree index cannot take segments");
-		span_of_entry(valuetype, values[maxcol], values[maxcol + 1], &span);
+		span_of_entry(valuetype, values[maxpos], values[minpos], &span);
 		span_ensure(index, heapRel, &span);
 	}
 

@@ -88,7 +88,6 @@
 #include "ts_catalog/compression_chunk_size.h"
 #include "ts_catalog/compression_settings.h"
 #include "utils.h"
-#include "zonemap.h"
 
 #if PG17_GE
 #include "import/analyze.h"
@@ -5082,16 +5081,20 @@ hypercore_alter_access_method_finish(Oid relid, bool to_other_am)
 }
 
 /*
- * Convert any index-only scans on segmentby indexes to regular index scans
- * since index-only scans are not supported on segmentby indexes.
+ * Convert index-only scans on indexes whose scans return segment TIDs into
+ * regular index scans.
  *
- * Indexes on segmentby columns are optimized to store only one index
- * reference per segment instead of one per value in each segment. This relies
- * on "unwrapping" the segment during scanning. However, with an
- * IndexOnlyScan, Hypercore's index_fetch_tuple() is not be called to fetch
- * the heap tuple (since the scan returns directly from the index), and there
- * is no opportunity to unwrap the tuple. Therefore, turn IndexOnlyScans into
- * regular IndexScans on segmentby indexes.
+ * Segmentby indexes store one entry per segment, and zonemap indexes keep
+ * one per segment by contract (see segment_index.c). Their scans return the
+ * TID of a segment, which index_fetch_tuple() "unwraps" into the segment's
+ * rows. An IndexOnlyScan returns tuples straight from the index, with no
+ * opportunity to unwrap, so it cannot use them.
+ *
+ * A sparse btree also stores one entry per segment, but its scan returns one
+ * TID per row and, when asked for index tuples, forms a tuple with the row's
+ * own values, so it supports index-only scans. Compressed TIDs are never
+ * all-visible in the visibility map, so compressed rows are always fetched
+ * from the table.
  */
 static void
 convert_index_only_scans(Relation rel, List *pathlist)
@@ -5101,55 +5104,21 @@ convert_index_only_scans(Relation rel, List *pathlist)
 	foreach (lc, pathlist)
 	{
 		Path *path = lfirst(lc);
-		bool is_segmentby_index = true;
 
 		if (path->pathtype == T_IndexOnlyScan)
 		{
 			IndexPath *ipath = (IndexPath *) path;
 			Relation irel = relation_open(ipath->indexinfo->indexoid, AccessShareLock);
-			const int2vector *indkeys = &irel->rd_index->indkey;
 
-			/*
-			 * A zonemap index stores one entry per segment (or rowstore
-			 * row), not one per row, so it cannot satisfy index-only scans.
-			 */
-			if (ts_is_zonemap_am(irel->rd_rel->relam))
+			switch (segment_index_kind(irel, rel))
 			{
-				path->pathtype = T_IndexScan;
-				relation_close(irel, AccessShareLock);
-				continue;
-			}
-
-			/*
-			 * A sparse btree index also stores one entry per segment, but
-			 * its scan returns one TID per row and, when asked for index
-			 * tuples, forms a tuple with the row's own values (see
-			 * sbtree_merge_next()), so it supports index-only scans.
-			 * Compressed TIDs are never all-visible in the visibility map,
-			 * so compressed rows are always fetched from the table.
-			 */
-			if (ts_is_sbtree_index(irel))
-			{
-				relation_close(irel, AccessShareLock);
-				continue;
-			}
-
-			for (int i = 0; i < indkeys->dim1; i++)
-			{
-				const AttrNumber attno = indkeys->values[i];
-				const HypercoreInfo *hcinfo = RelationGetHypercoreInfo(rel);
-				if (!hcinfo->columns[AttrNumberGetAttrOffset(attno)].is_segmentby)
-				{
-					is_segmentby_index = false;
+				case SEGMENT_INDEX_SEGMENTBY:
+				case SEGMENT_INDEX_SUMMARY:
+					path->pathtype = T_IndexScan;
 					break;
-				}
-			}
-
-			/* Convert this IndexOnlyScan to a regular IndexScan since
-			 * segmentby indexes do not support IndexOnlyScans */
-			if (is_segmentby_index)
-			{
-				path->pathtype = T_IndexScan;
+				case SEGMENT_INDEX_NONE:
+				case SEGMENT_INDEX_SPARSE:
+					break;
 			}
 
 			relation_close(irel, AccessShareLock);

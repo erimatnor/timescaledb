@@ -31,7 +31,9 @@
  *
  * - SEGMENT_INDEX_SPARSE: an index access method whose entries are defined
  *   per segment (the sparse btree). A table access method MUST store its
- *   entries per segment, as described below.
+ *   entries per segment, as described below. Its leading key columns must be
+ *   segmentby columns, so the max and min of its range are its last two key
+ *   columns (segment_index_sparse_range_attnums()).
  *
  * - SEGMENT_INDEX_SUMMARY: an index access method that keeps its own summary
  *   of each segment (the zonemap). It builds itself, without the table
@@ -88,11 +90,11 @@
  * Scan
  * ----
  *
- * For SEGMENT_INDEX_SEGMENTBY indexes stored per segment, see above. A
- * SEGMENT_INDEX_SPARSE index access method decides what its scans return:
- * the zonemap returns segment TIDs, which the table access method's index
- * fetch expands like those of a segmentby index; the sparse btree returns
- * the TIDs of the matching rows.
+ * Scans of SEGMENT_INDEX_SEGMENTBY indexes stored per segment and of
+ * SEGMENT_INDEX_SUMMARY indexes return segment TIDs, which the table access
+ * method's index fetch expands into the segment's rows. Such scans cannot be
+ * index-only. Scans of SEGMENT_INDEX_SPARSE indexes return the TIDs of the
+ * matching rows, in index order, and can be index-only.
  */
 #include <postgres.h>
 #include <access/genam.h>
@@ -156,6 +158,29 @@ segment_index_kind(Relation index, Relation heaprel)
 	}
 
 	return SEGMENT_INDEX_SEGMENTBY;
+}
+
+/*
+ * The index attribute numbers of the max and min of a SEGMENT_INDEX_SPARSE
+ * index's range column. All leading key columns of a sparse index are
+ * segmentby columns (see segment_index_init()), so these are its last two
+ * key columns. In a sparse index on a segmentby column, both hold the
+ * segment's value.
+ *
+ * Takes only the index, so that the index access method can read its
+ * entries without the table.
+ */
+void
+segment_index_sparse_range_attnums(Relation index, AttrNumber *max_attnum, AttrNumber *min_attnum)
+{
+	const int nkeyatts = IndexRelationGetNumberOfKeyAttributes(index);
+
+	Assert(nkeyatts >= 2);
+	Assert(index->rd_index->indkey.values[nkeyatts - 2] ==
+		   index->rd_index->indkey.values[nkeyatts - 1]);
+
+	*max_attnum = nkeyatts - 1;
+	*min_attnum = nkeyatts;
 }
 
 /*
@@ -297,6 +322,18 @@ segment_index_init(SegmentIndex *si, Relation index, Relation heaprel)
 		si->range_collation = index->rd_indcollation[si->max_pos];
 		si->range_notnull = attr->attnotnull;
 	}
+
+#ifdef USE_ASSERT_CHECKING
+	if (si->kind == SEGMENT_INDEX_SPARSE && si->range_attno != InvalidAttrNumber)
+	{
+		AttrNumber max_attnum;
+		AttrNumber min_attnum;
+
+		segment_index_sparse_range_attnums(index, &max_attnum, &min_attnum);
+		Assert(si->max_pos == AttrNumberGetAttrOffset(max_attnum));
+		Assert(si->min_pos == AttrNumberGetAttrOffset(min_attnum));
+	}
+#endif
 }
 
 /*
