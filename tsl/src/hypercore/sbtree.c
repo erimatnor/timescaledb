@@ -1959,95 +1959,6 @@ span_of_entry(Oid typid, Datum max, Datum min, SBTreeSpanEntry *span)
 	}
 }
 
-static void
-sbtree_btinsert_entry(Relation index, Datum *values, bool *isnull, ItemPointer tid,
-					  Relation heapRel, IndexInfo *indexInfo)
-{
-	Oid relam = sbtree_present_as_btree(index);
-
-	PG_TRY();
-	{
-		btinsert(index, values, isnull, tid, heapRel, UNIQUE_CHECK_NO, false, indexInfo);
-	}
-	PG_FINALLY();
-	{
-		sbtree_restore_am(index, relam);
-	}
-	PG_END_TRY();
-}
-
-/*
- * Insert the entries of a segment that direct compression added (see
- * direct_compress.c). The executor inserts each row of the segment, by its
- * compressed TID, and the segment's entries go in with its first row, which
- * has the TID that segment entries have. The other rows need no entries.
- *
- * The prefix values of the first row are the segment's, since the prefix
- * columns are segmentby columns. The max and min come from the segment.
- */
-static void
-sbtree_insert_segment(Relation index, Datum *values, bool *isnull, ItemPointer tid,
-					  Relation heapRel, IndexInfo *indexInfo)
-{
-	const int nkeyatts = IndexRelationGetNumberOfKeyAttributes(index);
-	const int maxcol = nkeyatts - 2;
-	const AttrNumber attno = index->rd_index->indkey.values[maxcol];
-	const HypercoreInfo *hcinfo = RelationGetHypercoreInfo(heapRel);
-	const ColumnCompressionSettings *column = &hcinfo->columns[AttrNumberGetAttrOffset(attno)];
-	const bool notnull =
-		TupleDescAttr(RelationGetDescr(heapRel), AttrNumberGetAttrOffset(attno))->attnotnull;
-	TupleTableSlot *slot = table_slot_create(heapRel, NULL);
-	Datum entry_values[INDEX_MAX_KEYS];
-	bool entry_isnull[INDEX_MAX_KEYS];
-	Datum min;
-	Datum max;
-	bool allnull;
-	bool somenulls = false;
-
-	if (!table_tuple_fetch_row_version(heapRel, tid, SnapshotAny, slot))
-	{
-		elog(ERROR, "compressed segment for sparse btree entry not found");
-	}
-
-	arrow_slot_get_column_minmax(slot, attno, index->rd_indcollation[maxcol], &min, &max, &allnull);
-
-	if (!allnull && !column->is_segmentby && !notnull)
-	{
-		bool cisnull;
-		TupleTableSlot *cslot = arrow_slot_get_compressed_slot(slot, NULL);
-		Datum cdatum = slot_getattr(cslot, column->cattnum, &cisnull);
-
-		somenulls = !cisnull && compressed_data_has_nulls(cdatum);
-	}
-
-	memcpy(entry_values, values, sizeof(Datum) * maxcol);
-	memcpy(entry_isnull, isnull, sizeof(bool) * maxcol);
-	entry_values[maxcol] = max;
-	entry_values[maxcol + 1] = min;
-	entry_isnull[maxcol] = entry_isnull[maxcol + 1] = allnull;
-
-	if (!allnull)
-	{
-		SBTreeSpanEntry span;
-
-		span_of_entry(sbtree_value_type(index), max, min, &span);
-		span_ensure(index, heapRel, &span);
-	}
-
-	sbtree_btinsert_entry(index, entry_values, entry_isnull, tid, heapRel, indexInfo);
-
-	/* A segment with both NULL and non-NULL values also gets an entry with
-	 * a NULL max and its min, like in a build. */
-	if (somenulls)
-	{
-		entry_values[maxcol] = (Datum) 0;
-		entry_isnull[maxcol] = true;
-		sbtree_btinsert_entry(index, entry_values, entry_isnull, tid, heapRel, indexInfo);
-	}
-
-	ExecDropSingleTupleTableSlot(slot);
-}
-
 static bool
 sbtree_insert(Relation index, Datum *values, bool *isnull, ItemPointer ht_ctid, Relation heapRel,
 			  IndexUniqueCheck checkUnique, bool indexUnchanged, struct IndexInfo *indexInfo)
@@ -2061,19 +1972,26 @@ sbtree_insert(Relation index, Datum *values, bool *isnull, ItemPointer ht_ctid, 
 		elog(ERROR, "deferred unique checks are not supported by sparse btree indexes");
 	}
 
-	if (is_compressed_tid(ht_ctid))
+	/*
+	 * The entry of a segment that a writer of segments inserts (see
+	 * segment_index.c) can have a max above its min. Raise the stored span
+	 * bound first. Rowstore rows have equal max and min.
+	 */
+	const int maxcol = IndexRelationGetNumberOfKeyAttributes(index) - 2;
+	const Oid valuetype = sbtree_value_type(index);
+	int16 typlen;
+	bool typbyval;
+
+	get_typlenbyval(valuetype, &typlen, &typbyval);
+
+	if (!isnull[maxcol] && !isnull[maxcol + 1] &&
+		!datumIsEqual(values[maxcol], values[maxcol + 1], typbyval, typlen))
 	{
-		ItemPointerData ctid;
+		SBTreeSpanEntry span;
 
-		Ensure(checkUnique == UNIQUE_CHECK_NO,
-			   "unique sparse btree index cannot take directly compressed rows");
-
-		if (hypercore_tid_decode(&ctid, ht_ctid) == 1)
-		{
-			sbtree_insert_segment(index, values, isnull, ht_ctid, heapRel, indexInfo);
-		}
-
-		return false;
+		Ensure(checkUnique == UNIQUE_CHECK_NO, "unique sparse btree index cannot take segments");
+		span_of_entry(valuetype, values[maxcol], values[maxcol + 1], &span);
+		span_ensure(index, heapRel, &span);
 	}
 
 	/*

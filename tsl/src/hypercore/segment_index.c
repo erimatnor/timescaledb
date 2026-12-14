@@ -403,12 +403,47 @@ segment_index_insert(Relation index, IndexInfo *indexInfo, Relation heaprel, Tup
 	Assert(!index->rd_index->indisunique && indexInfo->ii_Predicate == NIL);
 	econtext->ecxt_scantuple = slot;
 
-	/*
-	 * The first row's keys are the segment's. A sparse btree forms the
-	 * segment's entries from the segment that the TID points at.
-	 */
-	FormIndexDatum(indexInfo, slot, estate, values, isnull);
-	index_insert(index, values, isnull, &slot->tts_tid, heaprel, UNIQUE_CHECK_NO, false, indexInfo);
+	if (segment_index_kind(index, heaprel) != SEGMENT_INDEX_SPARSE)
+	{
+		/* The first row's keys are the segment's */
+		FormIndexDatum(indexInfo, slot, estate, values, isnull);
+		index_insert(index,
+					 values,
+					 isnull,
+					 &slot->tts_tid,
+					 heaprel,
+					 UNIQUE_CHECK_NO,
+					 false,
+					 indexInfo);
+		return;
+	}
+
+	SegmentIndex si;
+	SegmentIndexEntries entries;
+	TupleTableSlot *segslot = table_slot_create(heaprel, NULL);
+
+	segment_index_init(&si, index, heaprel);
+
+	if (!table_tuple_fetch_row_version(heaprel, &slot->tts_tid, SnapshotAny, segslot))
+	{
+		elog(ERROR, "segment for index \"%s\" not found", RelationGetRelationName(index));
+	}
+
+	segment_index_form_from_slot(&si, segslot, &entries);
+
+	for (int i = 0; i < entries.nentries; i++)
+	{
+		index_insert(index,
+					 entries.values[i],
+					 entries.isnull[i],
+					 &slot->tts_tid,
+					 heaprel,
+					 UNIQUE_CHECK_NO,
+					 false,
+					 indexInfo);
+	}
+
+	ExecDropSingleTupleTableSlot(segslot);
 }
 
 /*
