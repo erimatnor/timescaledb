@@ -2176,7 +2176,12 @@ hyperstripe_tuple_lock(Relation rel, ItemPointer tid, Snapshot snapshot, TupleTa
 											flags,
 											tmfd));
 
-	if (result == TM_Ok)
+	/*
+	 * Heap stores the tuple also when the result is not TM_Ok, e.g.,
+	 * TM_Invisible, where ExecOnConflictLockRow() reads its xmin to report a
+	 * row affected twice by ON CONFLICT DO UPDATE.
+	 */
+	if (!TTS_EMPTY(child))
 	{
 		slot->tts_tableOid = RelationGetRelid(rel);
 		arrow_slot_store_noncompressed(slot);

@@ -93,6 +93,12 @@ INSERT INTO :chunk VALUES ('2024-01-01 12:00:05', 7, 1, 'a')
 ON CONFLICT (device, time) DO UPDATE SET note = 'b';
 INSERT INTO :chunk VALUES ('2024-01-01 12:00:05', 7, 1, 'a')
 ON CONFLICT (device, time) DO UPDATE SET note = 'b';
+-- A key repeated in one statement is an error
+\set ON_ERROR_STOP 0
+INSERT INTO :chunk VALUES ('2024-01-01 12:00:05', 7, 1, 'c'),
+       ('2024-01-01 12:00:05', 7, 1, 'd')
+ON CONFLICT (device, time) DO UPDATE SET note = excluded.note;
+\set ON_ERROR_STOP 1
 SELECT device, note FROM readings WHERE device = 7;
 DELETE FROM readings WHERE device = 7;
 
