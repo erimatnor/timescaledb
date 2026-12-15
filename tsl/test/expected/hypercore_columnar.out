@@ -130,9 +130,9 @@ execute segment_filter(3);
 execute segment_filter(4);
  location | temp 
 ----------+------
+        3 | 12.1
         4 |  6.6
         9 | 23.0
-        3 | 12.1
 
 explain (costs off) execute segment_filter(3);
 --- QUERY PLAN ---

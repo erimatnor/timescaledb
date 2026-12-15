@@ -97,10 +97,9 @@ collect_targets(List *targetlist, struct CaptureAttributesContext *context)
 	{
 		TargetEntry *tle = lfirst(cell);
 
-		if (!tle->resjunk)
-		{
-			capture_expr((Node *) tle->expr, context);
-		}
+		/* The scan also computes junk entries, like a sort key that is not
+		 * in the query's output */
+		capture_expr((Node *) tle->expr, context);
 	}
 }
 
@@ -183,6 +182,7 @@ collect_refs_and_targets(ScanState *state, struct CaptureAttributesContext *cont
 	{
 		IndexScan *iscan = castNode(IndexScan, state->ps.plan);
 		collect_references(iscan->indexqualorig, context);
+		collect_references(iscan->indexorderbyorig, context);
 	}
 
 	/* For custom scan nodes, qualifiers are removed and stored into
