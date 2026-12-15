@@ -80,6 +80,207 @@ pg_attribute_unused() static void assertions(void)
 					 "Simple8bRle variable-length slots must be 8-byte aligned");
 }
 
+/*
+ * Read one row of a compressed array of varlena elements without reading
+ * the rest of the array.
+ *
+ * The nulls and sizes in front of the elements give the offset of the row's
+ * element, so two reads are enough: the front of the array, and the
+ * element. The reader copies a byte range of the compressed value, which
+ * has "total" bytes with its varlena header. Returns false if the value is
+ * not an array that can be read this way. The result is allocated in the
+ * current memory context.
+ */
+bool
+tsl_array_compressed_fetch_row(ArrayReadBytes read, void *arg, uint32 total, uint32 row,
+							   Datum *value, bool *isnull)
+{
+	const uint32 fixed = offsetof(ArrayCompressed, alignment_sentinel);
+	uint32 front_len = Min(total, 1024);
+	Simple8bRleSerialized *nulls = NULL;
+	Simple8bRleSerialized *sizes = NULL;
+	char *front;
+	uint32 pos = 0;
+
+	if (total <= fixed)
+	{
+		return false;
+	}
+
+	for (;;)
+	{
+		uint32 need = fixed;
+		bool complete = false;
+
+		/* The buffer mirrors the value, so that what is aligned in the
+		 * value is aligned in the buffer. The varlena header is not read. */
+		front = palloc(front_len);
+
+		if (front_len < fixed || !read(arg, VARHDRSZ, front_len - VARHDRSZ, front + VARHDRSZ))
+		{
+			pfree(front);
+			return false;
+		}
+
+		const ArrayCompressed *header = (const ArrayCompressed *) front;
+
+		if (header->compression_algorithm != COMPRESSION_ALGORITHM_ARRAY)
+		{
+			pfree(front);
+			return false;
+		}
+
+		Simple8bRleSerialized **parts[2] = { header->has_nulls ? &nulls : NULL, &sizes };
+
+		pos = fixed;
+		complete = true;
+
+		for (int i = 0; i < 2; i++)
+		{
+			if (parts[i] == NULL)
+			{
+				continue;
+			}
+
+			need = pos + sizeof(Simple8bRleSerialized);
+
+			if (need > front_len)
+			{
+				complete = false;
+				break;
+			}
+
+			Simple8bRleSerialized *s = (Simple8bRleSerialized *) (front + pos);
+
+			CheckCompressedData(s->num_elements <= GLOBAL_MAX_ROWS_PER_COMPRESSION);
+			CheckCompressedData(s->num_elements > 0);
+			CheckCompressedData(s->num_blocks > 0);
+			CheckCompressedData(s->num_elements >= s->num_blocks);
+			need = pos + simple8brle_serialized_total_size(s);
+
+			if (need > front_len)
+			{
+				complete = false;
+				break;
+			}
+
+			*parts[i] = s;
+			pos = need;
+		}
+
+		if (complete)
+		{
+			break;
+		}
+
+		pfree(front);
+		nulls = NULL;
+		sizes = NULL;
+
+		if (front_len >= total)
+		{
+			return false;
+		}
+
+		front_len = Min(total, Max(need + 64, front_len * 2));
+	}
+
+	Simple8bRleDecompressionIterator nulls_iter;
+	Simple8bRleDecompressionIterator sizes_iter;
+	uint64 offset = 0;
+	uint64 size = 0;
+	bool null = false;
+
+	if (nulls != NULL)
+	{
+		simple8brle_decompression_iterator_init_forward(&nulls_iter, nulls);
+	}
+
+	simple8brle_decompression_iterator_init_forward(&sizes_iter, sizes);
+
+	for (uint32 i = 0; i <= row; i++)
+	{
+		null = false;
+
+		if (nulls != NULL)
+		{
+			Simple8bRleDecompressResult r =
+				simple8brle_decompression_iterator_try_next_forward(&nulls_iter);
+
+			if (r.is_done)
+			{
+				pfree(front);
+				return false;
+			}
+
+			null = (r.val & 1) != 0;
+		}
+
+		if (!null)
+		{
+			Simple8bRleDecompressResult r =
+				simple8brle_decompression_iterator_try_next_forward(&sizes_iter);
+
+			if (r.is_done)
+			{
+				pfree(front);
+				return false;
+			}
+
+			size = r.val;
+
+			if (i < row)
+			{
+				offset += size;
+			}
+		}
+	}
+
+	pfree(front);
+
+	if (null)
+	{
+		*value = (Datum) 0;
+		*isnull = true;
+		return true;
+	}
+
+	CheckCompressedData(size > 0 && (uint64) pos + offset + size <= (uint64) total);
+
+	char *elem = palloc(size);
+
+	if (!read(arg, pos + offset, size, elem))
+	{
+		pfree(elem);
+		return false;
+	}
+
+	/* Alignment padding in front of the element is zero, and the first byte
+	 * of a varlena header is not */
+	uint32 pad = 0;
+
+	while (pad < size && elem[pad] == 0)
+	{
+		pad++;
+	}
+
+	CheckCompressedData(pad < size);
+
+	const Size len = size - pad;
+
+	if (pad > 0)
+	{
+		memmove(elem, elem + pad, len);
+	}
+
+	CheckCompressedData(VARATT_IS_4B_U(elem) || (VARATT_IS_1B(elem) && !VARATT_IS_1B_E(elem)));
+	CheckCompressedData(VARSIZE_ANY(elem) == len);
+
+	*value = PointerGetDatum(elem);
+	*isnull = false;
+	return true;
+}
+
 typedef struct ArrayCompressedData
 {
 	Oid element_type;

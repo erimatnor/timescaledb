@@ -295,6 +295,7 @@ TSDLLEXPORT bool ts_guc_enable_hypercore_sparse_btree = true;
 TSDLLEXPORT bool ts_guc_enable_arrow_index_scan = true;
 TSDLLEXPORT bool ts_guc_enable_arrow_scan_segment_summary = true;
 TSDLLEXPORT int ts_guc_hypercore_arrow_cache_max_entries;
+TSDLLEXPORT int ts_guc_hypercore_point_read_rows = 0;
 TSDLLEXPORT int ts_guc_hypercore_direct_compress_min_rows = 10;
 TSDLLEXPORT int ts_guc_enable_transparent_decompression = 1;
 
@@ -1945,6 +1946,23 @@ _guc_init(void)
 							/* valueAddr= */ &ts_guc_hypercore_arrow_cache_max_entries,
 							/* bootValue= */ 1000,
 							/* minValue= */ 1,
+							/* maxValue= */ INT_MAX,
+							/* context= */ PGC_USERSET,
+							/* flags= */ 0,
+							/* check_hook= */ NULL,
+							/* assign_hook= */ NULL,
+							/* show_hook= */ NULL);
+
+	DefineCustomIntVariable(/* name= */ MAKE_EXTOPTION("hypercore_point_read_rows"),
+							/* short_desc= */
+							"Rows of a segment to read without decompressing the segment",
+							/* long_desc= */
+							"Prototype. The number of rows that a scan reads one at a time "
+							"from a segment of variable-length values before it decompresses "
+							"the whole column. Zero disables it.",
+							/* valueAddr= */ &ts_guc_hypercore_point_read_rows,
+							/* bootValue= */ 0,
+							/* minValue= */ 0,
 							/* maxValue= */ INT_MAX,
 							/* context= */ PGC_USERSET,
 							/* flags= */ 0,

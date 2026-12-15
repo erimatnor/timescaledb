@@ -81,6 +81,17 @@ typedef struct ArrowSlotStorageOps
 							  MemoryContext tmpcxt, bool *isnull, bool *copied);
 
 	/*
+	 * Read a byte range of the compressed data of a non-segmentby column
+	 * without reading the rest. Optional. The size is that of the plain
+	 * varlena that compressed_value() returns, or zero if the backend cannot
+	 * read ranges of the value, and offsets are counted from its varlena
+	 * header.
+	 */
+	uint32 (*compressed_value_size)(ArrowTupleTableSlot *aslot, int16 attoff);
+	bool (*compressed_value_read)(ArrowTupleTableSlot *aslot, int16 attoff, uint32 offset,
+								  uint32 len, char *dst);
+
+	/*
 	 * Min and max of a column from the segment's metadata, with the column's
 	 * collation. Return false if the column has no such metadata.
 	 */
@@ -212,6 +223,11 @@ typedef struct ArrowTupleTableSlot
 	 */
 	bool single_pass;
 	struct ArrowColumnCacheEntry *segment; /* Arrays of the current segment */
+
+	/* Rows read one at a time from the segment with this key, see
+	 * arrow_slot_point_read() */
+	uint64 point_read_key;
+	int point_read_count;
 } ArrowTupleTableSlot;
 
 struct HypercoreInfo;

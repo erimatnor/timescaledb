@@ -426,6 +426,8 @@ extern int hs_footer_find_segment(const HyperstripeFooter *footer, uint64 rowid)
 extern int hs_chunk_blocks(const HyperstripeFooter *footer, int segment, int data_index,
 						   BlockNumber *last_block, BlockNumber *blocks);
 extern void hs_prefetch_footer(Relation rel, const HyperstripeDirEntry *entry);
+extern void hs_read_stream(Relation rel, uint32 stripe_id, const HyperstripeRun *runs, int nruns,
+						   uint64 offset, uint32 len, char *dst);
 extern struct varlena *hs_read_chunk(Relation rel, const HyperstripeFooter *footer, int segment,
 									 int data_index, MemoryContext mcxt);
 extern MinimalTuple hs_footer_segment_meta(const HyperstripeFooter *footer, int segment);

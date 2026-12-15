@@ -381,6 +381,60 @@ heap_pair_compressed_value(ArrowTupleTableSlot *aslot, int16 attoff, MemoryConte
 	return value;
 }
 
+/*
+ * A value that is stored out of line and not TOAST-compressed can be read in
+ * slices.
+ */
+static uint32
+heap_pair_compressed_value_size(ArrowTupleTableSlot *aslot, int16 attoff)
+{
+	HeapPairStorage *hp = heap_pair_storage(aslot);
+	bool isnull;
+	Datum value = slot_getattr(hp->compressed_slot, compressed_attnum(aslot, attoff), &isnull);
+	struct varatt_external toast_pointer;
+
+	if (isnull || !VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(value)))
+	{
+		return 0;
+	}
+
+	VARATT_EXTERNAL_GET_POINTER(toast_pointer, DatumGetPointer(value));
+
+	if (VARATT_EXTERNAL_IS_COMPRESSED(toast_pointer))
+	{
+		return 0;
+	}
+
+	return VARATT_EXTERNAL_GET_EXTSIZE(toast_pointer) + VARHDRSZ;
+}
+
+static bool
+heap_pair_compressed_value_read(ArrowTupleTableSlot *aslot, int16 attoff, uint32 offset, uint32 len,
+								char *dst)
+{
+	HeapPairStorage *hp = heap_pair_storage(aslot);
+	bool isnull;
+	Datum value = slot_getattr(hp->compressed_slot, compressed_attnum(aslot, attoff), &isnull);
+
+	if (isnull || offset < VARHDRSZ)
+	{
+		return false;
+	}
+
+	struct varlena *slice =
+		detoast_attr_slice((struct varlena *) DatumGetPointer(value), offset - VARHDRSZ, len);
+	const bool ok = VARSIZE(slice) - VARHDRSZ == len;
+
+	if (ok)
+	{
+		memcpy(dst, VARDATA(slice), len);
+	}
+
+	pfree(slice);
+
+	return ok;
+}
+
 static bool
 heap_pair_column_minmax(ArrowTupleTableSlot *aslot, AttrNumber attno, Datum *minval, Datum *maxval,
 						bool *isnull)
@@ -507,6 +561,8 @@ const ArrowSlotStorageOps ArrowSlotHeapPairStorage = {
 	.clear = heap_pair_clear,
 	.segmentby_value = heap_pair_segmentby_value,
 	.compressed_value = heap_pair_compressed_value,
+	.compressed_value_size = heap_pair_compressed_value_size,
+	.compressed_value_read = heap_pair_compressed_value_read,
 	.column_minmax = heap_pair_column_minmax,
 	.column_bloom = heap_pair_column_bloom,
 	.getsysattr = heap_pair_getsysattr,

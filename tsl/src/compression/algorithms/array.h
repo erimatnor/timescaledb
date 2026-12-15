@@ -30,6 +30,10 @@ typedef struct ArrayDecompressionIterator ArrayDecompressionIterator;
 extern const Compressor array_compressor;
 
 extern bool array_compressed_has_nulls(const CompressedDataHeader *header);
+/* Copy len bytes at an offset of a compressed value, counted from its varlena header */
+typedef bool (*ArrayReadBytes)(void *arg, uint32 offset, uint32 len, char *dst);
+extern bool tsl_array_compressed_fetch_row(ArrayReadBytes read, void *arg, uint32 total, uint32 row,
+										   Datum *value, bool *isnull);
 extern Compressor *array_compressor_for_type(Oid element_type);
 extern ArrayCompressor *array_compressor_alloc(Oid type_to_compress);
 extern void array_compressor_append_null(ArrayCompressor *compressor);

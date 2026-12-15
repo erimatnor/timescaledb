@@ -23,6 +23,7 @@
 #include "arrow_array.h"
 #include "arrow_cache.h"
 #include "arrow_tts.h"
+#include "compression/algorithms/array.h"
 #include "compression/compression.h"
 #include "hypercore_handler.h"
 #include "utils/palloc.h"
@@ -70,6 +71,8 @@ tts_arrow_init(TupleTableSlot *slot)
 	aslot->acache = &aslot->arrow_cache;
 	aslot->single_pass = false;
 	aslot->segment = NULL;
+	aslot->point_read_key = 0;
+	aslot->point_read_count = 0;
 	aslot->segmentby_attrs = NULL;
 	aslot->tuple_index = InvalidTupleIndex;
 	aslot->total_row_count = 0;
@@ -558,6 +561,88 @@ is_used_attr(const TupleTableSlot *slot, const int16 attoff)
 	return aslot->referenced_attrs == NULL || aslot->referenced_attrs[attoff];
 }
 
+typedef struct PointReadArg
+{
+	ArrowTupleTableSlot *aslot;
+	int16 attoff;
+} PointReadArg;
+
+static bool
+point_read_bytes(void *arg, uint32 offset, uint32 len, char *dst)
+{
+	PointReadArg *pr = arg;
+
+	return pr->aslot->storage_ops->compressed_value_read(pr->aslot, pr->attoff, offset, len, dst);
+}
+
+/*
+ * Read a variable-length attribute of the slot's compressed row without
+ * decompressing the column of the whole segment.
+ *
+ * An index scan that fetches a few rows from a segment of large values, such
+ * as vectors, would otherwise read and decode every value of the segment for
+ * each of them. A scan that reads many rows of a segment is better off with
+ * the decompressed column, so the slot reads at most
+ * hypercore_point_read_rows rows of a segment this way.
+ */
+static bool
+arrow_slot_point_read(TupleTableSlot *slot, const int16 attoff)
+{
+	ArrowTupleTableSlot *aslot = (ArrowTupleTableSlot *) slot;
+
+	if (ts_guc_hypercore_point_read_rows == 0 ||
+		aslot->storage_ops->compressed_value_read == NULL || aslot->segmentby_attrs[attoff] ||
+		TupleDescAttr(slot->tts_tupleDescriptor, attoff)->attlen != -1)
+	{
+		return false;
+	}
+
+	if (aslot->arrow_cache_entry != NULL &&
+		arrow_column_cache_entry_decoded_rows(aslot->arrow_cache_entry,
+											  AttrOffsetGetAttrNumber(attoff)) >=
+			aslot->tuple_index)
+	{
+		return false;
+	}
+
+	if (aslot->point_read_key != aslot->segment_key)
+	{
+		aslot->point_read_key = aslot->segment_key;
+		aslot->point_read_count = 0;
+	}
+
+	if (aslot->point_read_count >= ts_guc_hypercore_point_read_rows)
+	{
+		return false;
+	}
+
+	const uint32 total = aslot->storage_ops->compressed_value_size(aslot, attoff);
+
+	if (total == 0)
+	{
+		return false;
+	}
+
+	PointReadArg arg = { .aslot = aslot, .attoff = attoff };
+	MemoryContext oldmcxt = MemoryContextSwitchTo(arrow_slot_per_segment_memory_context(slot));
+	const bool found = tsl_array_compressed_fetch_row(point_read_bytes,
+													  &arg,
+													  total,
+													  aslot->tuple_index - 1,
+													  &slot->tts_values[attoff],
+													  &slot->tts_isnull[attoff]);
+	MemoryContextSwitchTo(oldmcxt);
+
+	if (found)
+	{
+		aslot->point_read_count++;
+		aslot->valid_attrs[attoff] = true;
+		aslot->valid_attrs_set = true;
+	}
+
+	return found;
+}
+
 /*
  * Set the value of an attribute of the slot's compressed row, through the
  * attribute's reader if it can read the row.
@@ -574,7 +659,7 @@ get_attr_value(TupleTableSlot *slot, const int16 attoff)
 		aslot->valid_attrs[attoff] = true;
 		aslot->valid_attrs_set = true;
 	}
-	else
+	else if (!arrow_slot_point_read(slot, attoff))
 	{
 		set_attr_value(slot, attoff, aslot->tuple_index);
 	}

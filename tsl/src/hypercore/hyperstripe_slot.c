@@ -235,6 +235,59 @@ stripe_compressed_value(ArrowTupleTableSlot *aslot, int16 attoff, MemoryContext 
 	return PointerGetDatum(chunk);
 }
 
+/* Smaller chunks are read whole */
+#define STRIPE_MIN_RANGE_READ_SIZE 8192
+
+static const HyperstripeChunk *
+stripe_chunk(ArrowTupleTableSlot *aslot, int16 attoff)
+{
+	StripeStorage *ss = stripe_storage(aslot);
+	const int data_index = attoff < ss->footer->natts_table ? ss->footer->data_index[attoff] : -1;
+
+	if (data_index < 0)
+	{
+		return NULL;
+	}
+
+	return &ss->footer->chunks[ss->segment * ss->footer->ndata + data_index];
+}
+
+static uint32
+stripe_compressed_value_size(ArrowTupleTableSlot *aslot, int16 attoff)
+{
+	const HyperstripeChunk *chunk = stripe_chunk(aslot, attoff);
+
+	if (chunk == NULL || chunk->len < STRIPE_MIN_RANGE_READ_SIZE)
+	{
+		return 0;
+	}
+
+	return chunk->len;
+}
+
+static bool
+stripe_compressed_value_read(ArrowTupleTableSlot *aslot, int16 attoff, uint32 offset, uint32 len,
+							 char *dst)
+{
+	StripeStorage *ss = stripe_storage(aslot);
+	const HyperstripeChunk *chunk = stripe_chunk(aslot, attoff);
+
+	if (chunk == NULL || (uint64) offset + len > chunk->len)
+	{
+		return false;
+	}
+
+	hs_read_stream(ss->rel,
+				   ss->footer->entry.stripe_id,
+				   ss->footer->runs,
+				   ss->footer->nruns,
+				   chunk->offset + offset,
+				   len,
+				   dst);
+
+	return true;
+}
+
 static bool
 stripe_column_minmax(ArrowTupleTableSlot *aslot, AttrNumber attno, Datum *minval, Datum *maxval,
 					 bool *isnull)
@@ -355,6 +408,8 @@ const ArrowSlotStorageOps ArrowSlotStripeStorage = {
 	.clear = stripe_clear,
 	.segmentby_value = stripe_segmentby_value,
 	.compressed_value = stripe_compressed_value,
+	.compressed_value_size = stripe_compressed_value_size,
+	.compressed_value_read = stripe_compressed_value_read,
 	.column_minmax = stripe_column_minmax,
 	.column_bloom = stripe_column_bloom,
 	.getsysattr = stripe_getsysattr,

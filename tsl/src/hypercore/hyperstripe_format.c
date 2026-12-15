@@ -917,7 +917,7 @@ hs_prefetch_footer(Relation rel, const HyperstripeDirEntry *entry)
 /*
  * Copy bytes of a stripe's stream into dst.
  */
-static void
+void
 hs_read_stream(Relation rel, uint32 stripe_id, const HyperstripeRun *runs, int nruns, uint64 offset,
 			   uint32 len, char *dst)
 {
