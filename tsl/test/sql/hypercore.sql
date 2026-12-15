@@ -639,16 +639,63 @@ select time, device from initplan_brin
 order by abs(temp - (select 2.0)), time limit 3;
 reset enable_seqscan;
 
--- Building an index from a block range is not supported, since block
--- numbers only address the non-compressed rows
+-- An index can be built from a block range. The blocks of the chunk are
+-- those with its non-compressed rows followed by those with its compressed
+-- rows, as for ANALYZE.
+reset role;
+create function index_build_range_scan(
+       index regclass, start_blockno bigint, numblocks bigint,
+       out rows bigint, out compressed_rows bigint)
+as :TSL_MODULE_PATHNAME, 'ts_test_hypercore_index_build_range_scan' language c;
+set role :ROLE_DEFAULT_PERM_USER;
+
+create index initplan_brin_temp on initplan_brin using hash (temp);
+select i.indexrelid::regclass as hash_index
+from pg_index i join pg_class c on c.oid = i.indexrelid join pg_am a on a.oid = c.relam
+where i.indrelid = :'chunk'::regclass and a.amname = 'hash' \gset
+-- Enough non-compressed rows to fill several blocks
+insert into initplan_brin
+select t, 5, 7.5 from generate_series('2025-01-03'::timestamptz, '2025-01-04', '1 minute') t;
+
+select count(*) from initplan_brin;
+select * from index_build_range_scan(:'hash_index', 0, null);
+
+-- Every row is scanned once when scanning block by block, and the
+-- compressed rows come after the non-compressed ones
+select sum(rows) as rows, sum(compressed_rows) as compressed_rows,
+       count(*) filter (where compressed_rows = 0) > 1 as many_noncompressed_blocks,
+       count(*) filter (where compressed_rows > 0) as compressed_blocks,
+       min(blockno) filter (where compressed_rows > 0) as first_compressed,
+       max(blockno) as last_block
+from generate_series(0, 99) blockno, index_build_range_scan(:'hash_index', blockno, 1)
+where rows > 0 \gset
+select :rows as rows, :compressed_rows as compressed_rows, :'many_noncompressed_blocks' as many_noncompressed_blocks,
+       :compressed_blocks as compressed_blocks, :first_compressed = :last_block as compressed_last;
+
+-- Ranges of only non-compressed blocks, only compressed blocks, and both
+select * from index_build_range_scan(:'hash_index', 0, :first_compressed);
+select * from index_build_range_scan(:'hash_index', :first_compressed, 1);
+select * from index_build_range_scan(:'hash_index', :first_compressed, null);
+select r.rows < :rows as some_rows, r.compressed_rows
+from index_build_range_scan(:'hash_index', :first_compressed - 1, 2) r;
+-- A range can end or start after the last block
+select * from index_build_range_scan(:'hash_index', 0, 1000);
+select * from index_build_range_scan(:'hash_index', :last_block + 1, 1);
+select * from index_build_range_scan(:'hash_index', 1000, null);
+reset role;
+drop function index_build_range_scan;
+set role :ROLE_DEFAULT_PERM_USER;
+
+-- BRIN summarizes block ranges of the non-compressed rows. It does not
+-- index compressed rows, since their TIDs do not have the block numbers
+-- that they are scanned under.
 set timescaledb.hypercore_indexam_whitelist = 'btree, hash, zonemap, sparse_btree, brin';
-create index initplan_brin_time on initplan_brin using brin (time);
+create index initplan_brin_time on initplan_brin using brin (time) with (pages_per_range = 1);
 select i.indexrelid::regclass as brin_index
 from pg_index i join pg_class c on c.oid = i.indexrelid join pg_am a on a.oid = c.relam
 where i.indrelid = :'chunk'::regclass and a.amname = 'brin' \gset
 select brin_desummarize_range(:'brin_index', 0);
-\set ON_ERROR_STOP 0
 select brin_summarize_range(:'brin_index', 0);
-\set ON_ERROR_STOP 1
+select brin_summarize_new_values(:'brin_index');
 reset timescaledb.hypercore_indexam_whitelist;
 drop table initplan_brin;
