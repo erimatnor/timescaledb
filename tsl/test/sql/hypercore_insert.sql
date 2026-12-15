@@ -169,7 +169,32 @@ insert into :hypertable(created_at, location_id, device_id, temp, humidity)
 values ('2022-06-01 00:00:03', 21, 1, 1.0, 1.0)
 on conflict (created_at) do update set location_id = 22;
 
-select * from :hypertable where location_id between 11 and 22
+-- Upserting the same key twice in one statement is an error. Locking
+-- the row the first upsert wrote gives TM_Invisible, and PostgreSQL
+-- reads the locked slot to report it, so it must hold the row.
+select created_at
+from :chunk1 where _timescaledb_debug.is_compressed_tid(ctid)
+order by created_at limit 1 \gset
+
+\set ON_ERROR_STOP 0
+insert into :hypertable(created_at, location_id, device_id, temp, humidity)
+values ('2022-06-01 00:00:03', 23, 1, 1.0, 1.0),
+       ('2022-06-01 00:00:03', 23, 1, 1.0, 1.0)
+on conflict (created_at) do update set location_id = 24;
+
+insert into :chunk1(created_at, location_id, device_id, temp, humidity)
+values ('2022-06-01 00:00:02', 23, 1, 1.0, 1.0),
+       ('2022-06-01 00:00:02', 23, 1, 1.0, 1.0)
+on conflict (created_at) do update set location_id = 24;
+
+-- The first upsert decompresses the conflicting row
+insert into :hypertable(created_at, location_id, device_id, temp, humidity)
+values (:'created_at', 23, 1, 1.0, 1.0),
+       (:'created_at', 23, 1, 1.0, 1.0)
+on conflict (created_at) do update set location_id = 24;
+\set ON_ERROR_STOP 1
+
+select * from :hypertable where location_id between 11 and 24
 order by location_id;
 
 drop table :hypertable;

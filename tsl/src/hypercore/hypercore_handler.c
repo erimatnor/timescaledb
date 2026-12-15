@@ -3107,7 +3107,12 @@ hypercore_tuple_lock(Relation relation, ItemPointer tid, Snapshot snapshot, Tupl
 												  tmfd);
 		relation->rd_tableam = oldtam;
 
-		if (result == TM_Ok)
+		/*
+		 * Heap stores the tuple also when the result is not TM_Ok, e.g.,
+		 * TM_Invisible, where ExecOnConflictLockRow() reads its xmin to
+		 * report a row affected twice by ON CONFLICT DO UPDATE.
+		 */
+		if (!TTS_EMPTY(child_slot))
 		{
 			slot->tts_tableOid = RelationGetRelid(relation);
 			ExecStoreArrowTuple(slot, InvalidTupleIndex);
