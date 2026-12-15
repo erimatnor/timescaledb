@@ -6,6 +6,9 @@
 #include <postgres.h>
 #include <access/heapam.h>
 #include <access/htup_details.h>
+#include <access/tableam.h>
+#include <catalog/index.h>
+#include <funcapi.h>
 #include <utils/snapmgr.h>
 
 #include "compat/compat.h"
@@ -114,4 +117,70 @@ ts_test_hypercore(PG_FUNCTION_ARGS)
 	Oid relid = PG_GETARG_OID(0);
 	test_rescan_hypercore(relid);
 	PG_RETURN_VOID();
+}
+
+typedef struct RangeScanCounts
+{
+	int64 rows;
+	int64 compressed_rows;
+} RangeScanCounts;
+
+static void
+count_index_build_row(Relation index, ItemPointer tid, Datum *values, bool *isnull,
+					  bool tupleIsAlive, void *state)
+{
+	RangeScanCounts *counts = state;
+
+	counts->rows++;
+
+	if (is_compressed_tid(tid))
+	{
+		counts->compressed_rows++;
+	}
+}
+
+TS_FUNCTION_INFO_V1(ts_test_hypercore_index_build_range_scan);
+
+/*
+ * Count the rows that an index build gets from a block range of the index's
+ * table, and how many of them are compressed. A NULL number of blocks scans
+ * to the end of the relation.
+ */
+Datum
+ts_test_hypercore_index_build_range_scan(PG_FUNCTION_ARGS)
+{
+	Oid indexrelid = PG_GETARG_OID(0);
+	BlockNumber start_blockno = (BlockNumber) PG_GETARG_INT64(1);
+	BlockNumber numblocks = PG_ARGISNULL(2) ? InvalidBlockNumber : (BlockNumber) PG_GETARG_INT64(2);
+	Relation rel = table_open(IndexGetRelation(indexrelid, false), ShareLock);
+	Relation index = index_open(indexrelid, AccessShareLock);
+	RangeScanCounts counts = { 0 };
+	TupleDesc tupdesc;
+	Datum values[2];
+	bool nulls[2] = { false, false };
+
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+	{
+		elog(ERROR, "function returning record called in context that cannot accept type record");
+	}
+
+	table_index_build_range_scan(rel,
+								 index,
+								 BuildIndexInfo(index),
+								 /* allow_sync = */ false,
+								 /* anyvisible = */ false,
+								 /* progress = */ false,
+								 start_blockno,
+								 numblocks,
+								 count_index_build_row,
+								 &counts,
+								 NULL);
+
+	index_close(index, AccessShareLock);
+	table_close(rel, ShareLock);
+
+	values[0] = Int64GetDatum(counts.rows);
+	values[1] = Int64GetDatum(counts.compressed_rows);
+
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(BlessTupleDesc(tupdesc), values, nulls)));
 }

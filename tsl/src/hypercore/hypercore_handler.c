@@ -3967,6 +3967,53 @@ hypercore_index_build_callback(Relation index, ItemPointer tid, Datum *values, b
 }
 
 /*
+ * Limit the sub-scans of an index build to a block range of the relation.
+ *
+ * The blocks of a Hypercore relation are those of the non-compressed
+ * relation followed by those of the compressed relation. That is the size
+ * that hypercore_relation_size() reports and the order in which ANALYZE
+ * samples blocks. A block of the compressed relation stands for the rows of
+ * the compressed tuples on it.
+ *
+ * A TID of a compressed row does not have the block number that its row is
+ * scanned under here. The ranges therefore suit callers that sample the
+ * relation by block, but not an index that maps entries to block ranges by
+ * TID, like BRIN, for which compressed rows are not indexed at all.
+ *
+ * Sets whether each sub-scan has blocks in the range. Heap must not scan a
+ * sub-scan without blocks, since it has no way to say that a scan is empty.
+ */
+static void
+hypercore_scan_set_block_range(HypercoreScanDesc scan, BlockNumber start_blockno,
+							   BlockNumber numblocks, bool *scan_noncompressed,
+							   bool *scan_compressed)
+{
+	HeapScanDesc uscan = (HeapScanDesc) scan->uscan_desc;
+	HeapScanDesc cscan = (HeapScanDesc) scan->cscan_desc;
+	const uint64 nblocks = uscan->rs_nblocks;
+	const uint64 total = nblocks + cscan->rs_nblocks;
+	const uint64 start = start_blockno;
+	const uint64 end = (numblocks == InvalidBlockNumber) ? total : Min(start + numblocks, total);
+	const uint64 nend = Min(end, nblocks);
+	const uint64 cstart = Max(start, nblocks);
+
+	*scan_noncompressed = start < nend;
+	*scan_compressed = cstart < end;
+
+	if (*scan_noncompressed)
+	{
+		heap_setscanlimits(&uscan->rs_base, (BlockNumber) start, (BlockNumber) (nend - start));
+	}
+
+	if (*scan_compressed)
+	{
+		heap_setscanlimits(&cscan->rs_base,
+						   (BlockNumber) (cstart - nblocks),
+						   (BlockNumber) (end - cstart));
+	}
+}
+
+/*
  * Build an index over a Hypercore table.
  *
  * The task of this function is to scan all tuples in the table and then,
@@ -4018,18 +4065,19 @@ hypercore_index_build_range_scan(Relation relation, Relation indexRelation, Inde
 	}
 
 	/*
-	 * Block numbers address only the non-compressed relation, so a block
-	 * range cannot select the compressed rows that a build of the range
-	 * would have to include. Heap's build cannot limit a scan that it is
-	 * given to a range either.
+	 * Heap limits a scan to a block range only before the scan starts and
+	 * only without synchronized scanning, which rules out a parallel scan.
 	 */
-	if (start_blockno != 0 || numblocks != InvalidBlockNumber)
+	const bool block_range = start_blockno != 0 || numblocks != InvalidBlockNumber;
+
+	if (block_range && (scan != NULL || allow_sync))
 	{
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("cannot build index \"%s\" from a block range of hypercore relation \"%s\"",
 						RelationGetRelationName(indexRelation),
-						RelationGetRelationName(relation))));
+						RelationGetRelationName(relation)),
+				 errdetail("A block range needs a serial scan that is not synchronized.")));
 	}
 
 	for (int i = 0; i < indexInfo->ii_NumIndexAttrs; i++)
@@ -4134,11 +4182,23 @@ hypercore_index_build_range_scan(Relation relation, Relation indexRelation, Inde
 	 * The heap index builds below scan the relations with the scans started
 	 * above, which already obey allow_sync. Heap asserts that allow_sync is
 	 * set when it gets a scan, as for a parallel build, so pass true. Index
-	 * AMs like BRIN build with allow_sync false.
+	 * AMs like BRIN build with allow_sync false. For the same reason, a block
+	 * range is set on the scans here and heap is given the whole relation.
 	 */
 	HypercoreScanDescData *hscan = (HypercoreScanDescData *) scan;
 	EState *estate = CreateExecutorState();
 	Relation crel = hscan->compressed_rel;
+	bool scan_noncompressed = true;
+	bool scan_compressed = true;
+
+	if (block_range)
+	{
+		hypercore_scan_set_block_range(hscan,
+									   start_blockno,
+									   numblocks,
+									   &scan_noncompressed,
+									   &scan_compressed);
+	}
 	const SegmentIndexKind segkind = segment_index_kind(indexRelation, relation);
 	IndexBuildCallbackState icstate = {
 		.callback = callback,
@@ -4308,7 +4368,7 @@ hypercore_index_build_range_scan(Relation relation, Relation indexRelation, Inde
 	 * block number set. Index only the non-compressed rows, as such an index
 	 * on an empty compressed chunk would.
 	 */
-	if (indexRelation->rd_indam->amgettuple != NULL)
+	if (indexRelation->rd_indam->amgettuple != NULL && scan_compressed)
 	{
 		/* Call heap's index_build_range_scan() on the compressed relation.
 		 * The custom callback we give it will "unwrap" the compressed
@@ -4342,24 +4402,32 @@ hypercore_index_build_range_scan(Relation relation, Relation indexRelation, Inde
 	bms_free(icstate.segmentby_cols);
 	bms_free(icstate.orderby_cols);
 
-	const TableAmRoutine *oldtam = switch_to_heapam(relation);
-	double ntuples =
-		relation->rd_tableam->index_build_range_scan(relation,
-													 indexRelation,
-													 indexInfo,
-													 /* allow_sync = */ true,
-													 anyvisible,
-													 progress,
-													 /* start_blockno = */ 0,
-													 /* numblocks = */ InvalidBlockNumber,
-													 callback,
-													 callback_state,
-													 hscan->uscan_desc);
-	relation->rd_tableam = oldtam;
-	/* Heap's index_build_range_scan() should have ended the scan, so set the
-	 * scan descriptor to NULL here in order to not try to close it again in
-	 * our own table_endscan(). */
-	hscan->uscan_desc = NULL;
+	double ntuples = 0;
+
+	/* A sub-scan that heap did not scan, and so did not end, ends with the
+	 * scan below. */
+	if (scan_noncompressed)
+	{
+		const TableAmRoutine *oldtam = switch_to_heapam(relation);
+
+		ntuples = relation->rd_tableam->index_build_range_scan(relation,
+															   indexRelation,
+															   indexInfo,
+															   /* allow_sync = */ true,
+															   anyvisible,
+															   progress,
+															   /* start_blockno = */ 0,
+															   /* numblocks = */ InvalidBlockNumber,
+															   callback,
+															   callback_state,
+															   hscan->uscan_desc);
+		relation->rd_tableam = oldtam;
+		/* Heap's index_build_range_scan() should have ended the scan, so set
+		 * the scan descriptor to NULL here in order to not try to close it
+		 * again in our own table_endscan(). */
+		hscan->uscan_desc = NULL;
+	}
+
 	table_endscan(scan);
 
 	if (need_unregister_snapshot)
